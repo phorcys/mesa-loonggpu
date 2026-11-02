@@ -1337,6 +1337,13 @@ can_optimize_varying(struct linkage_info *linkage, gl_varying_slot location)
          return options_tess_levels;
    }
 
+   /* Drivers with a fixed vertex-position input ring keep POS stores
+    * verbatim through the whole VS->GS link. */
+   if (location == VARYING_SLOT_POS &&
+       linkage->producer_builder.shader->options->io_options &
+          nir_io_dont_optimize_pos)
+      return options_disable_all;
+
    /* All other shader pairs, which are (VS, TCS), (TCS, TES), (VS, TES),
     * (TES, GS), and (VS, GS) can compact and optimize all varyings.
     */
