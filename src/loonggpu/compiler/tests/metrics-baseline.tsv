@@ -1,0 +1,17 @@
+name	code_size	sgpr	vgpr	checks	spill_bytes	retries	jit_ms
+basic	896	25	17	15	0	0	11.5
+basic.comp	152	32	6	4	0	0	9.34
+batch	416	28	11	6	0	0	10.44
+break_in_loop	408	10	10	5	0	0	10.95
+discard_arms	368	13	7	5	0	0	10.12
+divergent_loop	272	10	9	5	0	0	10.23
+find_lsb	384	24	9	7	0	0	10.55
+hailstone_xfb	600	24	14	7	0	0	12.26
+nested_masks	568	24	6	14	0	0	10.72
+pressure_spill	12624	24	235	223	2336	1	1225.5
+run_shape	784	20	46	13	0	0	24.96
+shared	200	32	5	4	0	0	9.43
+ssbo	320	24	10	8	0	0	10.23
+texture_grad	1280	25	40	13	0	0	11.33
+two_breaks	856	10	23	5	0	0	12.28
+wqm_arms	360	10	9	5	0	0	20.51
