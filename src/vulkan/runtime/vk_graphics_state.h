@@ -943,6 +943,13 @@ struct vk_dynamic_graphics_state {
        */
       bool alpha_to_one_enable;
 
+      /** Sample shading enable
+       *
+       * Part of the static multisample state; mirrored here so a driver can
+       * read it at draw time.  There is no MESA_VK_DYNAMIC_MS_* bit for it.
+       */
+      bool sample_shading_enable;
+
       /** Custom sample locations enable
        *
        * MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS_ENABLE
