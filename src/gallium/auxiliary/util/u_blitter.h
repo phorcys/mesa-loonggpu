@@ -172,6 +172,9 @@ struct pipe_context *util_blitter_get_pipe(struct blitter_context *blitter)
 void util_blitter_set_texture_multisample(struct blitter_context *blitter,
                                           bool supported);
 
+void util_blitter_set_txf_txq(struct blitter_context *blitter,
+                              bool supported);
+
 /* The default function to draw a rectangle. This can only be used
  * inside of the draw_rectangle callback if the driver overrides it. */
 void util_blitter_draw_rectangle(struct blitter_context *blitter,
@@ -208,6 +211,28 @@ void util_blitter_clear(struct blitter_context *blitter,
                         const union pipe_color_union *color,
                         double depth, unsigned stencil,
                         bool msaa);
+
+/**
+ * Clear a specified set of currently bound buffers to specified values,
+ * restricted to the given scissor rectangle.
+ *
+ * Unlike util_blitter_clear this binds the scissor-enabled rasterizer state
+ * and installs @scissor for the duration of the meta draw, so only the pixels
+ * inside the rectangle are written.  @scissor is in the coordinate space of
+ * pipe_context::set_scissor_states (Y=0=top).  The caller must have saved its
+ * own scissor state with util_blitter_save_scissor(); it is restored before
+ * this returns.
+ *
+ * The same states as util_blitter_clear must be saved.
+ */
+void util_blitter_clear_scissor(struct blitter_context *blitter,
+                                unsigned width, unsigned height,
+                                unsigned num_layers,
+                                unsigned clear_buffers,
+                                const union pipe_color_union *color,
+                                double depth, unsigned stencil,
+                                const struct pipe_scissor_state *scissor,
+                                bool msaa);
 
 /**
  * Check if the blitter (with the help of the driver) can blit between
