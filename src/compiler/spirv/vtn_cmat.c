@@ -98,6 +98,27 @@ vtn_cast_pointer_to_byte_pointer(struct vtn_builder *b, struct vtn_pointer *p)
    return vtn_cast_pointer(b, p, t);
 }
 
+/* SPV_KHR_cooperative_matrix lets the pointer of a load or store point at a
+ * VECTOR of the matrix' component type, the "multicomponent" form.  The Stride
+ * operand is then in units of that vector, while the backend lowerings address
+ * scalar elements, so scale it by the component count.  A scalar pointee is
+ * left alone. */
+static nir_def *
+vtn_cmat_scalar_stride(struct vtn_builder *b, struct vtn_pointer *ptr,
+                       nir_def *stride)
+{
+   /* ptr->type->pointed is the pointee for a regular pointer and NULL for an
+    * untyped one (already cast to a byte pointer by the caller). */
+   const struct vtn_type *pointee = ptr->type->pointed;
+
+   if (!pointee || !glsl_type_is_vector(pointee->type))
+      return stride;
+
+   unsigned components = glsl_get_vector_elements(pointee->type);
+
+   return components > 1 ? nir_imul_imm(&b->nb, stride, components) : stride;
+}
+
 void
 vtn_handle_cooperative_instruction(struct vtn_builder *b, SpvOp opcode,
                                    const uint32_t *w, unsigned count)
@@ -124,7 +145,8 @@ vtn_handle_cooperative_instruction(struct vtn_builder *b, SpvOp opcode,
       }
 
       nir_deref_instr *dst = vtn_create_cmat_temporary(b, dst_type->type, "cmat_bitcast");
-      nir_cmat_load(&b->nb, &dst->def, vtn_pointer_to_ssa(b, src), stride,
+      nir_def *scalar_stride = vtn_cmat_scalar_stride(b, src, stride);
+      nir_cmat_load(&b->nb, &dst->def, vtn_pointer_to_ssa(b, src), scalar_stride,
                     .matrix_layout = vtn_matrix_layout_to_glsl(layout));
       vtn_push_var_ssa(b, w[2], dst->var);
       break;
@@ -142,7 +164,8 @@ vtn_handle_cooperative_instruction(struct vtn_builder *b, SpvOp opcode,
       nir_def *stride = count > 4 ? vtn_get_nir_ssa(b, w[4]) : nir_imm_zero(&b->nb, 1, 32);
 
       nir_deref_instr *src = vtn_get_cmat_deref(b, w[2]);
-      nir_cmat_store(&b->nb, vtn_pointer_to_ssa(b, dest), &src->def, stride,
+      nir_def *scalar_stride = vtn_cmat_scalar_stride(b, dest, stride);
+      nir_cmat_store(&b->nb, vtn_pointer_to_ssa(b, dest), &src->def, scalar_stride,
                      .matrix_layout = vtn_matrix_layout_to_glsl(layout));
 
       SpvMemoryAccessMask access = SpvMemoryAccessMaskNone;
