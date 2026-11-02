@@ -6680,8 +6680,21 @@ ast_function_definition::hir(ir_exec_list *instructions,
       }
    }
 
-   /* Convert the body of the function to HIR. */
+   /* Convert the body of the function to HIR.
+    *
+    * The body is parsed as a compound statement that does not open a scope, so
+    * its outermost declarations share the parameters' scope.  That is the
+    * GLSL ES 3.00 rule, where a local variable may not hide a function
+    * parameter.  GLSL ES 1.00 has no such restriction and requires the
+    * opposite, so the body gets a scope of its own for ES 1.00 only.
+    */
+   const bool body_scope_of_its_own =
+      state->es_shader && !state->is_version(300, 0);
+   if (body_scope_of_its_own)
+      state->symbols->push_scope();
    this->body->hir(&signature->body, state);
+   if (body_scope_of_its_own)
+      state->symbols->pop_scope();
    signature->is_defined = true;
 
    state->symbols->pop_scope();
