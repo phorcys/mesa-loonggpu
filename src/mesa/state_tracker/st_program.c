@@ -661,6 +661,21 @@ static const struct nir_shader_compiler_options draw_nir_options = {
 static struct nir_shader *
 get_nir_shader(struct st_context *st, struct gl_program *prog, bool is_draw)
 {
+   /* A vertex shader that feeds a geometry stage can be left with no outputs
+    * at all once varying optimisation culls the ones the geometry stage does
+    * not read.  glRasterPos and GL_SELECT/GL_FEEDBACK run the vertex shader on
+    * its own and read its built-in outputs back, so hand them the base NIR,
+    * which is captured before that culling.
+    */
+   if (is_draw && prog->info.stage == MESA_SHADER_VERTEX &&
+       !prog->info.outputs_written && prog->base_serialized_nir) {
+      struct blob_reader blob_reader;
+
+      blob_reader_init(&blob_reader, prog->base_serialized_nir,
+                       prog->base_serialized_nir_size);
+      return nir_deserialize(NULL, &draw_nir_options, &blob_reader);
+   }
+
    if ((!is_draw || !st->ctx->Const.PackedDriverUniformStorage) && prog->nir) {
       nir_shader *nir = prog->nir;
 
@@ -901,6 +916,21 @@ st_create_common_variant(struct st_context *st,
 
    if (key->is_draw_shader) {
       NIR_PASS(_, state.ir.nir, gl_nir_lower_images, NULL, false);
+
+      /* The feedback path reads varyings back through result_to_output, which
+       * has to describe the vertex this shader writes.  The draw shader can
+       * carry outputs the pipeline variant lost, so remap from the NIR the
+       * draw module is given.
+       */
+      if (prog->info.stage == MESA_SHADER_VERTEX &&
+          state.ir.nir->info.outputs_written != prog->info.outputs_written) {
+         uint64_t saved_outputs = prog->info.outputs_written;
+
+         prog->info.outputs_written = state.ir.nir->info.outputs_written;
+         st_prepare_vertex_program(prog);
+         prog->info.outputs_written = saved_outputs;
+      }
+
       v->base.driver_shader = draw_create_vertex_shader(st->draw, &state);
    }
    else
