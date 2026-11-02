@@ -1083,6 +1083,18 @@ if (!isnormal(dst))
 
 binop("fcopysign_pco", tfloat, "", "bit_size == 64 ? copysign(src0, src1) : copysignf(src0, src1)")
 
+# Min/max with NaN propagation: the result is a NaN operand rather than the
+# other operand the way NIR's fmin/fmax (minimumNumber) return it.  These exist
+# for values the compiler builds itself where the difference cannot be observed
+# - the texture LOD metric, whose every input already turns the whole result
+# into a NaN when any of them is one - so no shader can reach them.  Using them
+# where the NaN behavior is observable would be a miscompile, which is why only
+# the immediate hardware instruction is selected for them.
+binop("fmin_raw_pco", tfloat, "",
+      "isnan(src0) ? src0 : (isnan(src1) ? src1 : fminf(src0, src1))")
+binop("fmax_raw_pco", tfloat, "",
+      "isnan(src0) ? src0 : (isnan(src1) ? src1 : fmaxf(src0, src1))")
+
 binop_horiz("vec2", 2, tuint, 1, tuint, 1, tuint, """
 dst.x = src0.x;
 dst.y = src1.x;
