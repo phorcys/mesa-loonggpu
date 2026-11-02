@@ -1,0 +1,18 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) buffer Out { uint values[]; };
+
+/* A divergent if/else whose arms store.  The store is what keeps the branch:
+ * an arm without a side effect is if-converted into a select, and then there
+ * is no region to gate.  if_else_ref.comp computes the same pixels with a
+ * select, so the images must be identical. */
+void main() {
+   uvec2 id = gl_GlobalInvocationID.xy;
+   uint width = gl_NumWorkGroups.x * 8u;
+   uint index = id.y * width + id.x;
+   uint v = id.x * 16u + id.y;
+   if (v > 60u)
+      values[index] = ((v + 1u) & 0xffu) | (0x40u << 8) | (0x10u << 16);
+   else
+      values[index] = ((v + 2u) & 0xffu) | (0x80u << 8) | (0x20u << 16);
+}

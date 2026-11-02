@@ -1,0 +1,28 @@
+#version 450
+// Four independent reads per invocation, whose results meet in one sum: the
+// shape a wait placement has to batch.  The selector emits one wait after each
+// read, so a placement that cannot let one wait cover several latencies leaves
+// four stalls; the sink gathers the reads and one wait covers all four.
+//
+// The buffer is split into four quarters: an invocation reads one word from
+// each and writes the first, and only the first quarter's invocations write, so
+// every word is written by exactly one invocation and no read races a write.
+// One storage buffer only, so every compile harness can build it.
+//
+// The check count in the compiler metrics baseline is the point of the case: if
+// the placement ever stops batching these reads, the shader grows a check per
+// read.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Buf { uint v[]; };
+layout(std140, binding = 2) uniform Params { uint n; };
+void main() {
+   uint q = n / 4u;
+   uint i = gl_GlobalInvocationID.x;
+   if (q == 0u || i >= q)
+      return;
+   uint a = v[i];
+   uint b = v[i + q];
+   uint c = v[i + 2u * q];
+   uint d = v[i + 3u * q];
+   v[i] = a * 3u + b * 5u + c * 7u + d * 11u;
+}

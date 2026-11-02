@@ -1,0 +1,52 @@
+[require]
+GLSL >= 1.50
+SIZE 128 128
+
+[vertex shader]
+void main() {}
+
+[geometry shader]
+layout(points) in;
+layout(points, max_vertices = 3) out;
+out float gl_ClipDistance[8];
+out vec4 color;
+uniform int count;
+uniform vec4 value;
+void main() {
+  for (int i = 0; i < count; ++i) {
+    gl_Position = vec4(-0.75 + 0.75 * float(i), 0.0, 0.0, 1.0);
+    color = value;
+    gl_PointSize = 8.0;
+    for (int k = 0; k < 8; ++k)
+      gl_ClipDistance[k] = k == 7 ? gl_Position.x : 0.5;
+    EmitVertex();
+  }
+  EndPrimitive();
+}
+
+[fragment shader]
+in vec4 color;
+in float gl_ClipDistance[8];
+void main() {
+  bool ok = true;
+  for (int k = 0; k < 8; ++k) ok = ok && gl_ClipDistance[k] >= 0.0;
+  gl_FragColor = ok ? color : vec4(1.0, 0.0, 0.0, 1.0);
+}
+
+[test]
+clear color 0.0 0.0 0.0 0.0
+clear
+uniform vec4 value 0.0 1.0 0.0 1.0
+uniform int count 3
+enable GL_PROGRAM_POINT_SIZE
+enable GL_CLIP_DISTANCE0
+enable GL_CLIP_DISTANCE1
+enable GL_CLIP_DISTANCE2
+enable GL_CLIP_DISTANCE3
+enable GL_CLIP_DISTANCE4
+enable GL_CLIP_DISTANCE5
+enable GL_CLIP_DISTANCE6
+enable GL_CLIP_DISTANCE7
+draw arrays GL_POINTS 0 1
+relative probe rgba (0.125, 0.5) (0.0, 0.0, 0.0, 0.0)
+relative probe rgba (0.875, 0.5) (0.0, 1.0, 0.0, 1.0)

@@ -1,0 +1,23 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) buffer Out { uint values[]; };
+
+/* A per-lane break in the loop body with work after the break's if.  The
+ * condition depends on the lane's own accumulator, so different lanes leave on
+ * different iterations.  per_lane_break_ref.comp runs the same body under a
+ * stop flag (no break statement), which is the shape the loop plan already
+ * handles; the images must be identical. */
+void main() {
+   uvec2 id = gl_GlobalInvocationID.xy;
+   uint width = gl_NumWorkGroups.x * 8u;
+   uint index = id.y * width + id.x;
+   uint n = 3u + (id.x & 3u) + (id.y & 1u);
+   uint acc = id.x * 16u + id.y;
+   for (uint i = 0u; i < n; ++i) {
+      acc = acc * 5u + 3u;
+      if (acc > 300u)
+         break;
+      acc = acc ^ 0x5au;
+   }
+   values[index] = acc;
+}

@@ -1,0 +1,25 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) buffer Out { uint values[]; };
+
+/* Two per-lane breaks in one loop, with work after each.  Each break removes
+ * its lanes from the loop's value; a lane can leave at either point, and the
+ * code between the two breaks runs only for the lanes that survived the first.
+ * two_breaks_ref.comp is the two-flag form. */
+void main() {
+   uvec2 id = gl_GlobalInvocationID.xy;
+   uint width = gl_NumWorkGroups.x * 8u;
+   uint index = id.y * width + id.x;
+   uint n = 3u + (id.x & 3u) + (id.y & 1u);
+   uint acc = id.x * 16u + id.y;
+   for (uint i = 0u; i < n; ++i) {
+      acc = acc * 5u + 3u;
+      if (acc > 500u)
+         break;
+      acc = acc ^ 0x33u;
+      if (acc < 40u && (id.x & 1u) == 0u)
+         break;
+      acc = acc + 7u;
+   }
+   values[index] = acc;
+}
