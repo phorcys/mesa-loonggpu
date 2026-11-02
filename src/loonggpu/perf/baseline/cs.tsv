@@ -1,0 +1,7 @@
+name	code_size	sgpr	vgpr	checks	spill_bytes	retries	count	local	ns_dispatch	ns_item	mismatches
+copy	208	24	6	6	0	0	65536	64	201471.8	3.0742	0
+hash	3216	24	13	11	0	0	65536	64	323054.5	4.9294	0
+branchy	848	24	14	7	0	0	65536	64	753484.1	11.4973	0
+lds	400	28	9	12	0	0	65536	64	203705.9	3.1083	0
+pressure	3784	24	50	11	0	0	65536	64	371439.5	5.6677	0
+batch	672	24	12	7	0	0	16384	64	102979.1	6.2853	0

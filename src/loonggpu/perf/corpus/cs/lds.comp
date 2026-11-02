@@ -1,0 +1,22 @@
+#version 450
+/* Shared-memory round trip with a barrier: the LDS carrier in its natural
+ * shape.  Each invocation writes its own word, barriers, then reads a neighbour
+ * and its own word back. */
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer In { uint a[]; };
+layout(std430, binding = 1) buffer Out { uint b[]; };
+layout(std140, binding = 2) uniform Params { uint n; uint seed; uint p0; uint p1; };
+shared uint tile[64];
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  uint lane = gl_LocalInvocationID.x;
+  if (i >= n) return;
+  tile[lane] = a[i] * 3u + seed;
+  barrier();
+  uint mine = tile[lane];
+  uint other = tile[(lane + 1u) & 63u];
+  barrier();
+  tile[lane] = mine ^ other;
+  barrier();
+  b[i] = tile[lane] + mine;
+}

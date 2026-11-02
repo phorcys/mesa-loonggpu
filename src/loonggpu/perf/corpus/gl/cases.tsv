@@ -1,0 +1,26 @@
+# LCO GPU shader corpus - graphics path.
+# One row per case.  Columns:
+#   name    program name the tools report
+#   vs/fs   shader files in this directory
+#   mode    fs   = one full-screen triangle (fragment-heavy)
+#           mesh = a grid of quads from gl_VertexID, count cells (vertex-heavy)
+#           inst = one small quad per instance, count instances
+#   width height   framebuffer size; the fragment count is width*height
+#   count   mesh cells / instances, 0 when unused
+#   flags   none | mrt4 | depth (and any combination, comma separated)
+name	vs	fs	mode	width	height	count	flags
+canary	screen.vert	flat.frag	fs	640	360	0	none
+pbr_lights	screen.vert	pbr_lights.frag	fs	640	360	0	none
+ssao	screen.vert	ssao.frag	fs	640	360	0	none
+shadow_pcf	screen.vert	shadow_pcf.frag	fs	640	360	0	none
+terrain_splat	screen.vert	terrain_splat.frag	fs	640	360	0	none
+raymarch	screen.vert	raymarch.frag	fs	640	360	0	none
+post_blur	screen.vert	post_blur.frag	fs	640	360	0	none
+water	screen.vert	water.frag	fs	640	360	0	none
+loop_branch	screen.vert	loop_branch.frag	fs	640	360	0	none
+math_heavy	screen.vert	math_heavy.frag	fs	640	360	0	none
+spill_fs	screen.vert	spill_fs.frag	fs	640	360	0	none
+mrt4	screen.vert	mrt4.frag	fs	640	360	0	mrt4
+discard	screen.vert	discard.frag	fs	640	360	0	none
+skinning	skinning.vert	flat.frag	mesh	640	360	8192	none
+displace	displace.vert	flat.frag	mesh	640	360	16384	none

@@ -1,0 +1,40 @@
+#version 450
+/* Register pressure: 40 values live at once, all read at the end.  This is the
+ * kernel that makes the spiller run in a compute shader, i.e. the LDS carrier
+ * (lco_spill.c), and the output is a checksum so a lost store/reload shows. */
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer In { uint a[]; };
+layout(std430, binding = 1) buffer Out { uint b[]; };
+layout(std140, binding = 2) uniform Params { uint n; uint seed; uint p0; uint p1; };
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= n) return;
+  uint s = a[i] + seed;
+  uint v0 = s + 1u,  v1 = s * 3u + 2u,  v2 = s ^ 5u,   v3 = s + 7u;
+  uint v4 = s * 11u, v5 = s ^ 13u,      v6 = s + 17u,  v7 = s * 19u;
+  uint v8 = s ^ 23u, v9 = s + 29u,      v10 = s * 31u, v11 = s ^ 37u;
+  uint v12 = s + 41u, v13 = s * 43u,    v14 = s ^ 47u, v15 = s + 53u;
+  uint v16 = s * 59u, v17 = s ^ 61u,    v18 = s + 67u, v19 = s * 71u;
+  uint v20 = s ^ 73u, v21 = s + 79u,    v22 = s * 83u, v23 = s ^ 89u;
+  uint v24 = s + 97u, v25 = s * 101u,   v26 = s ^ 103u, v27 = s + 107u;
+  uint v28 = s * 109u, v29 = s ^ 113u,  v30 = s + 127u, v31 = s * 131u;
+  uint v32 = s ^ 137u, v33 = s + 139u,  v34 = s * 149u, v35 = s ^ 151u;
+  uint v36 = s + 157u, v37 = s * 163u,  v38 = s ^ 167u, v39 = s + 173u;
+  for (uint k = 0u; k < 8u; ++k) {
+    uint m = k * 7u + 3u;
+    v0 = v0 * m + v1; v1 = v1 * m + v2; v2 = v2 * m + v3; v3 = v3 * m + v4;
+    v4 = v4 * m + v5; v5 = v5 * m + v6; v6 = v6 * m + v7; v7 = v7 * m + v8;
+    v8 = v8 * m + v9; v9 = v9 * m + v10; v10 = v10 * m + v11; v11 = v11 * m + v12;
+    v12 = v12 * m + v13; v13 = v13 * m + v14; v14 = v14 * m + v15; v15 = v15 * m + v16;
+    v16 = v16 * m + v17; v17 = v17 * m + v18; v18 = v18 * m + v19; v19 = v19 * m + v20;
+    v20 = v20 * m + v21; v21 = v21 * m + v22; v22 = v22 * m + v23; v23 = v23 * m + v24;
+    v24 = v24 * m + v25; v25 = v25 * m + v26; v26 = v26 * m + v27; v27 = v27 * m + v28;
+    v28 = v28 * m + v29; v29 = v29 * m + v30; v30 = v30 * m + v31; v31 = v31 * m + v32;
+    v32 = v32 * m + v33; v33 = v33 * m + v34; v34 = v34 * m + v35; v35 = v35 * m + v36;
+    v36 = v36 * m + v37; v37 = v37 * m + v38; v38 = v38 * m + v39; v39 = v39 * m + v0;
+  }
+  b[i] = v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9
+       + v10 + v11 + v12 + v13 + v14 + v15 + v16 + v17 + v18 + v19
+       + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 + v28 + v29
+       + v30 + v31 + v32 + v33 + v34 + v35 + v36 + v37 + v38 + v39;
+}

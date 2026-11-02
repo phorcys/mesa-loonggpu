@@ -1,0 +1,15 @@
+# LCO GPU shader corpus - compute path.
+# One row per kernel.  Columns:
+#   name       program name the tools report
+#   source     GLSL compute shader in this directory (glslc -> SPIR-V)
+#   verify     the CPU reference the output must match (vk_compute --verify)
+#   count      work items the dispatch covers (one invocation per element)
+#   local      workgroup size the shader declares (local_size_x)
+#   iterations dispatches per timed submission
+name	source	verify	count	local	iterations
+copy	copy.comp	copy	65536	64	64
+hash	hash.comp	hash	65536	64	64
+branchy	branchy.comp	branchy	65536	64	64
+lds	lds.comp	lds	65536	64	64
+pressure	pressure.comp	pressure	65536	64	64
+batch	batch.comp	batch	16384	64	64
