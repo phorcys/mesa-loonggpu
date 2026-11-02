@@ -76,6 +76,12 @@ if with_gallium_asahi
 else
   driver_asahi = declare_dependency()
 endif
+if with_gallium_loong
+  subdir('winsys/loong/drm')
+  subdir('drivers/loong')
+else
+  driver_loong = declare_dependency()
+endif
 if with_gallium_r300 or with_gallium_radeonsi or with_gallium_r600
   subdir('winsys/radeon/drm')
 endif

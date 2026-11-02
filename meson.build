@@ -127,6 +127,7 @@ if with_tools.contains('all')
     'intel',
     'intel-ui',
     'lima',
+    'loonggpu',
     'nir',
     'nouveau',
     'panfrost',
@@ -207,7 +208,7 @@ elif gallium_drivers.contains('all')
    gallium_drivers = [
      'r300', 'r600', 'radeonsi', 'crocus', 'v3d', 'vc4', 'freedreno', 'etnaviv', 'i915',
      'nouveau', 'svga', 'tegra', 'virgl', 'lima', 'panfrost', 'llvmpipe', 'softpipe', 'iris',
-     'zink', 'd3d12', 'asahi', 'rocket', 'ethosu'
+     'zink', 'd3d12', 'asahi', 'loong', 'rocket', 'ethosu'
    ]
 endif
 
@@ -231,6 +232,7 @@ with_gallium_i915 = gallium_drivers.contains('i915')
 with_gallium_svga = gallium_drivers.contains('svga')
 with_gallium_virgl = gallium_drivers.contains('virgl')
 with_gallium_lima = gallium_drivers.contains('lima')
+with_gallium_loong = gallium_drivers.contains('loong')
 with_gallium_zink = gallium_drivers.contains('zink')
 with_gallium_d3d12 = gallium_drivers.contains('d3d12')
 with_gallium_asahi = gallium_drivers.contains('asahi')
@@ -297,7 +299,8 @@ elif _vulkan_drivers.contains('all')
    _vulkan_drivers = ['amd', 'intel', 'intel_hasvk', 'swrast',
                       'freedreno', 'panfrost', 'virtio', 'broadcom',
                       'imagination', 'microsoft-experimental',
-                      'nouveau', 'asahi', 'gfxstream', 'kosmickrisp']
+                      'nouveau', 'asahi', 'gfxstream', 'kosmickrisp',
+                      'loongvk']
 endif
 
 with_intel_vk = _vulkan_drivers.contains('intel')
@@ -315,6 +318,7 @@ with_nouveau_vk = _vulkan_drivers.contains('nouveau')
 with_asahi_vk = _vulkan_drivers.contains('asahi')
 with_gfxstream_vk = _vulkan_drivers.contains('gfxstream')
 with_kosmickrisp_vk = _vulkan_drivers.contains('kosmickrisp')
+with_loongvk = _vulkan_drivers.contains('loongvk')
 with_any_vk = _vulkan_drivers.length() != 0
 
 with_llvm = with_llvm \
@@ -990,6 +994,8 @@ with_gfx_compute = [
   with_any_opengl,
   with_any_vk,
   with_clc,
+  with_tools.contains('loonggpu'),
+  with_gallium_loong,
   with_gallium_va and with_video_encode,
   with_gallium_mediafoundation and with_video_encode,
 ].contains(true)
@@ -1884,6 +1890,7 @@ endif
 # bar are both on use 2.4.3 for both of them
 dep_libdrm_amdgpu = null_dep
 dep_libdrm_intel = null_dep
+dep_libdrm_loonggpu = null_dep
 
 _drm_ver = '2.4.109'
 
@@ -1895,6 +1902,10 @@ _libdrm_checks = {
   'amdgpu': {
     'version': '2.4.133',
     'enabled': (with_amd_vk and not with_platform_windows) or with_gallium_radeonsi,
+  },
+  'loonggpu': {
+    'version': '2.4.135',
+    'enabled': with_gallium_loong or with_loongvk,
   },
 }
 
@@ -1917,12 +1928,13 @@ with_gallium_drisw_kms = false
 if system_has_kms_drm
   dep_libdrm = dependency(
     'libdrm', version : '>=' + _drm_ver,
-    required : with_dri2 or with_dri or with_gbm,
+    required : with_dri2 or with_dri or with_gbm or with_gallium_loong or with_loongvk,
     allow_fallback: allow_fallback_for_libdrm,
     default_options : {
       'auto_features' : 'disabled',
       'intel' : _libdrm_checks['intel']['enabled'].to_string('enabled', 'disabled'),
       'amdgpu' : _libdrm_checks['amdgpu']['enabled'].to_string('enabled', 'disabled'),
+      'loonggpu' : _libdrm_checks['loonggpu']['enabled'].to_string('enabled', 'disabled'),
     },
   )
 else
