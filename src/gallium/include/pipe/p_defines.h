@@ -898,6 +898,7 @@ struct pipe_caps {
    bool start_instance;
    bool query_timestamp;
    bool texture_multisample;
+   bool no_msaa_resolve_scaled;
    bool cube_map_array;
    bool texture_buffer_objects;
    bool buffer_sampler_view_rgba_only;
@@ -1051,6 +1052,12 @@ struct pipe_caps {
    bool device_protected_context;
    bool allow_glthread_buffer_subdata_opt;
    bool null_textures;
+   /* The driver implements pipe_context::image_copy_buffer, so the state
+    * tracker can move pixel data between a buffer and an image with that
+    * instead of its own fragment-shader draw (st_pbo_draw).  Set by drivers
+    * whose hardware has a copy engine; the meta path stays the fallback for
+    * every shape the direct copy cannot express. */
+   bool pbo_image_copy;
    bool astc_void_extents_need_denorm_flush;
    bool validate_all_dirty_states;
    bool has_const_bw;
