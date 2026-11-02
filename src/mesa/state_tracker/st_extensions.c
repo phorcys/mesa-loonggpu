@@ -1431,6 +1431,11 @@ void st_init_extensions(struct pipe_screen *screen,
          get_max_samples_for_formats(screen, ARRAY_SIZE(depth_formats),
                                      depth_formats, consts->MaxSamples,
                                      PIPE_BIND_SAMPLER_VIEW);
+      /* get_max_samples_for_formats() starts at two samples; a driver that
+       * supports single-sample depth textures still reports the GL 3.2
+       * minimum of one. */
+      consts->MaxDepthTextureSamples =
+         MAX2(consts->MaxDepthTextureSamples, 1);
 
       consts->MaxIntegerSamples =
          get_max_samples_for_formats(screen, ARRAY_SIZE(int_formats),
@@ -1515,14 +1520,16 @@ void st_init_extensions(struct pipe_screen *screen,
    if (consts->MaxSamples >= 2) {
       /* Real MSAA support */
       extensions->EXT_framebuffer_multisample = GL_TRUE;
-      extensions->EXT_framebuffer_multisample_blit_scaled = GL_TRUE;
+      extensions->EXT_framebuffer_multisample_blit_scaled =
+         !screen->caps.no_msaa_resolve_scaled;
    }
    else if (consts->MaxSamples > 0 &&
             screen->caps.fake_sw_msaa) {
       /* fake MSAA support */
       consts->FakeSWMSAA = GL_TRUE;
       extensions->EXT_framebuffer_multisample = GL_TRUE;
-      extensions->EXT_framebuffer_multisample_blit_scaled = GL_TRUE;
+      extensions->EXT_framebuffer_multisample_blit_scaled =
+         !screen->caps.no_msaa_resolve_scaled;
       extensions->ARB_texture_multisample = GL_TRUE;
    }
 
