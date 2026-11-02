@@ -47,7 +47,11 @@
 static const struct standalone_options *options;
 
 static const struct nir_shader_compiler_options nir_vs_options = { 0 };
+static const struct nir_shader_compiler_options nir_tcs_options = { 0 };
+static const struct nir_shader_compiler_options nir_tes_options = { 0 };
+static const struct nir_shader_compiler_options nir_gs_options = { 0 };
 static const struct nir_shader_compiler_options nir_fs_options = { 0 };
+static const struct nir_shader_compiler_options nir_cs_options = { 0 };
 
 static void
 initialize_context(struct gl_context *ctx, gl_api api)
@@ -57,17 +61,99 @@ initialize_context(struct gl_context *ctx, gl_api api)
 
    ctx->Version = 450;
 
+   /* Every stage that can be linked needs an options block: gl_nir_link_glsl()
+    * inlines functions, and nir_functions.c dereferences shader->options
+    * unconditionally, so a stage without one crashes the standalone
+    * compiler. */
    ctx->screen->nir_options[MESA_SHADER_VERTEX] = &nir_vs_options;
+   ctx->screen->nir_options[MESA_SHADER_TESS_CTRL] = &nir_tcs_options;
+   ctx->screen->nir_options[MESA_SHADER_TESS_EVAL] = &nir_tes_options;
+   ctx->screen->nir_options[MESA_SHADER_GEOMETRY] = &nir_gs_options;
    ctx->screen->nir_options[MESA_SHADER_FRAGMENT] = &nir_fs_options;
+   ctx->screen->nir_options[MESA_SHADER_COMPUTE] = &nir_cs_options;
 
 
    /* The standalone compiler needs to claim support for almost
     * everything in order to compile the built-in functions.
     */
-   ctx->Const.GLSLVersion = options->glsl_version;
+   /* Advertise up to GLSL 4.60 regardless of the command-line default so
+    * shaders carry their own #version; the API profile is chosen from the
+    * command-line version (CORE above 130, COMPAT below). */
+   ctx->Const.GLSLVersion = 460;
    ctx->Extensions.ARB_ES3_compatibility = true;
    ctx->Extensions.ARB_ES3_1_compatibility = true;
    ctx->Extensions.ARB_ES3_2_compatibility = true;
+
+   /* Claim the GLSL-relevant extensions the offline compiler is expected to
+    * accept. */
+#define ENABLE_GL_EXT(name) ctx->Extensions.name = true
+   ENABLE_GL_EXT(ARB_arrays_of_arrays);
+   ENABLE_GL_EXT(ARB_base_instance);
+   ENABLE_GL_EXT(ARB_bindless_texture);
+   ENABLE_GL_EXT(ARB_clip_control);
+   ENABLE_GL_EXT(ARB_compatibility);
+   ENABLE_GL_EXT(ARB_compute_shader);
+   ENABLE_GL_EXT(ARB_conservative_depth);
+   ENABLE_GL_EXT(ARB_cull_distance);
+   ENABLE_GL_EXT(ARB_derivative_control);
+   ENABLE_GL_EXT(ARB_draw_instanced);
+   ENABLE_GL_EXT(ARB_enhanced_layouts);
+   ENABLE_GL_EXT(ARB_explicit_attrib_location);
+   ENABLE_GL_EXT(ARB_explicit_uniform_location);
+   ENABLE_GL_EXT(ARB_gl_spirv);
+   ENABLE_GL_EXT(ARB_gpu_shader5);
+   ENABLE_GL_EXT(ARB_gpu_shader_fp64);
+   ENABLE_GL_EXT(ARB_gpu_shader_int64);
+   ENABLE_GL_EXT(ARB_sample_shading);
+   ENABLE_GL_EXT(ARB_shader_atomic_counter_ops);
+   ENABLE_GL_EXT(ARB_shader_atomic_counters);
+   ENABLE_GL_EXT(ARB_shader_ballot);
+   ENABLE_GL_EXT(ARB_shader_bit_encoding);
+   ENABLE_GL_EXT(ARB_shader_clock);
+   ENABLE_GL_EXT(ARB_shader_draw_parameters);
+   ENABLE_GL_EXT(ARB_shader_group_vote);
+   ENABLE_GL_EXT(ARB_shader_image_load_store);
+   ENABLE_GL_EXT(ARB_shader_image_size);
+   ENABLE_GL_EXT(ARB_shader_stencil_export);
+   ENABLE_GL_EXT(ARB_shader_storage_buffer_object);
+   ENABLE_GL_EXT(ARB_shader_texture_image_samples);
+   ENABLE_GL_EXT(ARB_shader_texture_lod);
+   ENABLE_GL_EXT(ARB_shader_viewport_layer_array);
+   ENABLE_GL_EXT(ARB_shading_language_420pack);
+   ENABLE_GL_EXT(ARB_shading_language_packing);
+   ENABLE_GL_EXT(ARB_sparse_texture);
+   ENABLE_GL_EXT(ARB_stencil_texturing);
+   ENABLE_GL_EXT(ARB_tessellation_shader);
+   ENABLE_GL_EXT(ARB_texture_buffer_object);
+   ENABLE_GL_EXT(ARB_texture_cube_map_array);
+   ENABLE_GL_EXT(ARB_texture_gather);
+   ENABLE_GL_EXT(ARB_texture_query_levels);
+   ENABLE_GL_EXT(ARB_texture_query_lod);
+   ENABLE_GL_EXT(ARB_uniform_buffer_object);
+   ENABLE_GL_EXT(ARB_vertex_attrib_64bit);
+   ENABLE_GL_EXT(ARB_vertex_type_10f_11f_11f_rev);
+   ENABLE_GL_EXT(EXT_gpu_shader4);
+   ENABLE_GL_EXT(EXT_shader_image_load_formatted);
+   ENABLE_GL_EXT(EXT_shader_integer_mix);
+   ENABLE_GL_EXT(EXT_texture_array);
+   ENABLE_GL_EXT(EXT_texture_buffer_object);
+   ENABLE_GL_EXT(EXT_texture_integer);
+   ENABLE_GL_EXT(OES_texture_3D);
+   ENABLE_GL_EXT(OES_texture_cube_map_array);
+   ENABLE_GL_EXT(ARB_fragment_program);
+   ENABLE_GL_EXT(ARB_vertex_program);
+   ENABLE_GL_EXT(ARB_fragment_program_shadow);
+   ENABLE_GL_EXT(ARB_texture_rg);
+   ENABLE_GL_EXT(ARB_viewport_array);
+   ENABLE_GL_EXT(EXT_provoking_vertex);
+   ENABLE_GL_EXT(ARB_shader_precision);
+   ENABLE_GL_EXT(ARB_fragment_layer_viewport);
+   ENABLE_GL_EXT(NV_compute_shader_derivatives);
+   ENABLE_GL_EXT(NV_shader_atomic_float);
+   ENABLE_GL_EXT(MESA_shader_integer_functions);
+   ENABLE_GL_EXT(ARB_compute_variable_group_size);
+   ENABLE_GL_EXT(KHR_shader_subgroup);
+#undef ENABLE_GL_EXT
    ctx->Const.MaxComputeWorkGroupCount[0] = 65535;
    ctx->Const.MaxComputeWorkGroupCount[1] = 65535;
    ctx->Const.MaxComputeWorkGroupCount[2] = 65535;
@@ -88,7 +174,29 @@ initialize_context(struct gl_context *ctx, gl_api api)
    ctx->Const.Program[MESA_SHADER_COMPUTE].MaxAtomicBuffers = 8;
    ctx->Const.Program[MESA_SHADER_COMPUTE].MaxAtomicCounters = 8;
    ctx->Const.Program[MESA_SHADER_COMPUTE].MaxImageUniforms = 8;
+   /* ast_to_hir checks Const.MaxImageUnits, the global unit count, not the
+    * per-stage MaxImageUniforms above; without it the front end rejects every
+    * image declaration. */
+   ctx->Const.MaxImageUnits = 8;
    ctx->Const.Program[MESA_SHADER_COMPUTE].MaxUniformBlocks = 12;
+   /* The standalone context installs none of the per-stage limits the state
+    * tracker normally provides, so the linker rejects a compute shader that
+    * declares a storage block unless the limit is set here. */
+   ctx->Const.Program[MESA_SHADER_COMPUTE].MaxShaderStorageBlocks = 12;
+   /* The graphics stages need the same limits: gl_nir_lower_buffers() aborts
+    * on a block the linker has already dropped for a zero limit. */
+   ctx->Const.Program[MESA_SHADER_VERTEX].MaxUniformBlocks = 12;
+   ctx->Const.Program[MESA_SHADER_VERTEX].MaxShaderStorageBlocks = 12;
+   ctx->Const.Program[MESA_SHADER_GEOMETRY].MaxUniformBlocks = 12;
+   ctx->Const.Program[MESA_SHADER_GEOMETRY].MaxShaderStorageBlocks = 12;
+   ctx->Const.Program[MESA_SHADER_FRAGMENT].MaxUniformBlocks = 12;
+   ctx->Const.Program[MESA_SHADER_FRAGMENT].MaxShaderStorageBlocks = 12;
+   /* The link checks the *combined* counts too, and this context leaves them
+    * at zero: without this even a single block is rejected with "Too many
+    * combined shader storage blocks (1/0)" while the per-stage limit above is
+    * satisfied. */
+   ctx->Const.MaxCombinedUniformBlocks = 12;
+   ctx->Const.MaxCombinedShaderStorageBlocks = 12;
 
    switch (ctx->Const.GLSLVersion) {
    case 100:
