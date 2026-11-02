@@ -127,6 +127,7 @@ if with_tools.contains('all')
     'intel',
     'intel-ui',
     'lima',
+    'loonggpu',
     'nir',
     'nouveau',
     'panfrost',
@@ -153,7 +154,6 @@ with_opengl = get_option('opengl')
 with_gles1 = get_option('gles1').allowed()
 with_gles2 = get_option('gles2').allowed()
 
-pre_args += '-DHAVE_OPENGL=@0@'.format(with_opengl.to_int())
 pre_args += '-DHAVE_OPENGL_ES_1=@0@'.format(with_gles1.to_int())
 pre_args += '-DHAVE_OPENGL_ES_2=@0@'.format(with_gles2.to_int())
 
@@ -207,7 +207,7 @@ elif gallium_drivers.contains('all')
    gallium_drivers = [
      'r300', 'r600', 'radeonsi', 'crocus', 'v3d', 'vc4', 'freedreno', 'etnaviv', 'i915',
      'nouveau', 'svga', 'tegra', 'virgl', 'lima', 'panfrost', 'llvmpipe', 'softpipe', 'iris',
-     'zink', 'd3d12', 'asahi', 'rocket', 'ethosu'
+     'zink', 'd3d12', 'asahi', 'loong', 'rocket', 'ethosu'
    ]
 endif
 
@@ -231,6 +231,7 @@ with_gallium_i915 = gallium_drivers.contains('i915')
 with_gallium_svga = gallium_drivers.contains('svga')
 with_gallium_virgl = gallium_drivers.contains('virgl')
 with_gallium_lima = gallium_drivers.contains('lima')
+with_gallium_loong = gallium_drivers.contains('loong')
 with_gallium_zink = gallium_drivers.contains('zink')
 with_gallium_d3d12 = gallium_drivers.contains('d3d12')
 with_gallium_asahi = gallium_drivers.contains('asahi')
@@ -297,7 +298,8 @@ elif _vulkan_drivers.contains('all')
    _vulkan_drivers = ['amd', 'intel', 'intel_hasvk', 'swrast',
                       'freedreno', 'panfrost', 'virtio', 'broadcom',
                       'imagination', 'microsoft-experimental',
-                      'nouveau', 'asahi', 'gfxstream', 'kosmickrisp']
+                      'nouveau', 'asahi', 'gfxstream', 'kosmickrisp',
+                      'loonggpu']
 endif
 
 with_intel_vk = _vulkan_drivers.contains('intel')
@@ -315,6 +317,7 @@ with_nouveau_vk = _vulkan_drivers.contains('nouveau')
 with_asahi_vk = _vulkan_drivers.contains('asahi')
 with_gfxstream_vk = _vulkan_drivers.contains('gfxstream')
 with_kosmickrisp_vk = _vulkan_drivers.contains('kosmickrisp')
+with_loonggpu = _vulkan_drivers.contains('loonggpu')
 with_any_vk = _vulkan_drivers.length() != 0
 
 with_llvm = with_llvm \
@@ -990,6 +993,8 @@ with_gfx_compute = [
   with_any_opengl,
   with_any_vk,
   with_clc,
+  with_tools.contains('loonggpu'),
+  with_gallium_loong,
   with_gallium_va and with_video_encode,
   with_gallium_mediafoundation and with_video_encode,
 ].contains(true)
@@ -1917,7 +1922,7 @@ with_gallium_drisw_kms = false
 if system_has_kms_drm
   dep_libdrm = dependency(
     'libdrm', version : '>=' + _drm_ver,
-    required : with_dri2 or with_dri or with_gbm,
+    required : with_dri2 or with_dri or with_gbm or with_gallium_loong or with_loonggpu,
     allow_fallback: allow_fallback_for_libdrm,
     default_options : {
       'auto_features' : 'disabled',
@@ -2177,7 +2182,15 @@ else
 endif
 
 yacc_is_bison = true
-needs_flex_bison = with_any_opengl or with_freedreno_vk or with_intel_tools or with_gallium
+# LCO's offline GLSL tests also run in Vulkan-only and compiler-tools builds.
+with_lco_glsl_tests = with_tests and (
+  with_loonggpu or with_gallium_loong or with_tools.contains('loonggpu')
+)
+with_glsl = with_gallium or with_lco_glsl_tests
+# The standalone compiler uses desktop GL context helpers to parse GLSL 4.x.
+# Enable those helpers for the tests without enabling an OpenGL driver or API.
+pre_args += '-DHAVE_OPENGL=@0@'.format((get_option('opengl') or with_lco_glsl_tests).to_int())
+needs_flex_bison = with_any_opengl or with_freedreno_vk or with_intel_tools or with_glsl
 
 if build_machine.system() == 'windows'
   # Prefer the winflexbison versions, they're much easier to install and have

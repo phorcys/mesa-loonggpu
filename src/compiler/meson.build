@@ -68,7 +68,7 @@ subdir('spirv')
 if with_clc
   subdir('clc')
 endif
-if with_gallium
+if with_glsl
   subdir('glsl')
 endif
 subdir('isaspec')

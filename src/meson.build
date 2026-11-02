@@ -121,6 +121,9 @@ endif
 if with_gallium_asahi or with_asahi_vk or with_tools.contains('asahi')
   subdir('asahi')
 endif
+if with_tools.contains('loonggpu') or with_gallium_loong or with_loonggpu
+  subdir('loonggpu')
+endif
 if with_kosmickrisp_vk
   subdir('kosmickrisp')
 endif

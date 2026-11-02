@@ -118,6 +118,7 @@ if with_gfx_compute
     'cso_cache/cso_hash.h',
     'draw/draw_cliptest_tmp.h',
     'draw/draw_context.c',
+    'draw/draw_tex_sample.c',
     'draw/draw_context.h',
     'draw/draw_decompose_tmp.h',
     'draw/draw_fs.c',
