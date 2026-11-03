@@ -106,11 +106,25 @@ struct loong_drm_winsys {
    unsigned pending_result_count; /* includes pre-ioctl reservations */
    pthread_cond_t cleanup_cond;
    bool cleanup_worker_active;
-   /* Set once by the library shutdown hook: the detached cleanup worker must
+   /* Set once by the library shutdown hook: the cleanup worker must
     * leave the deferred work queued and exit, because the loader is about to
     * unmap the text it is executing. */
    bool cleanup_stop;
 };
+
+/* A session can drop its final reference before the cleanup thread returns.
+ * Keep join handles independently of the weak session registry so dlclose can
+ * wait for that return path too. ws is cleared under cleanup_threads_lock
+ * before the worker drops its session reference; NULL marks a joinable tail.
+ */
+struct loong_drm_cleanup_thread {
+   pthread_t thread;
+   struct loong_drm_winsys *ws;
+   struct loong_drm_cleanup_thread *next;
+};
+
+static pthread_mutex_t cleanup_threads_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct loong_drm_cleanup_thread *cleanup_threads;
 
 /* How many VAs one BO may be mapped into at once.  The driver's own users map
  * a BO once; the array exists so that "a BO outlived its mapping" is a
@@ -1043,19 +1057,18 @@ loong_drm_bo_try_release(struct loong_drm_bo *bo)
 static void *
 loong_drm_cleanup_worker(void *opaque)
 {
-   struct loong_drm_winsys *ws = opaque;
+   struct loong_drm_cleanup_thread *worker = opaque;
+   struct loong_drm_winsys *ws = worker->ws;
    for (;;) {
       pthread_mutex_lock(&ws->cleanup_lock);
-      /* Shutdown (library unload) wins over pending work: the deferred lists
-       * keep their own winsys references, so leaving them queued here leaks
-       * nothing that outlives the process, while continuing to poll would run
-       * this code after the loader unmapped it. */
+      /* Unknown execution outcomes do not permit reclaiming deferred BOs.
+       * Leave them owned by the session when unload stops polling.
+       */
       if (ws->cleanup_stop) {
          ws->cleanup_worker_active = false;
          pthread_cond_broadcast(&ws->cleanup_cond);
          pthread_mutex_unlock(&ws->cleanup_lock);
-         loong_drm_ws_unref(ws);
-         return NULL;
+         break;
       }
       struct loong_drm_bo *bo = ws->cleanup_bos;
       struct loong_drm_fence *fence = ws->pending_results;
@@ -1064,8 +1077,7 @@ loong_drm_cleanup_worker(void *opaque)
          ws->cleanup_worker_active = false;
          pthread_cond_broadcast(&ws->cleanup_cond);
          pthread_mutex_unlock(&ws->cleanup_lock);
-         loong_drm_ws_unref(ws);
-         return NULL;
+         break;
       }
       if (bo) {
          ws->cleanup_bos = bo->cleanup_next;
@@ -1126,6 +1138,33 @@ loong_drm_cleanup_worker(void *opaque)
          loong_drm_fence_reference(&ref, NULL);
       }
    }
+   pthread_mutex_lock(&cleanup_threads_lock);
+   worker->ws = NULL;
+   pthread_mutex_unlock(&cleanup_threads_lock);
+   loong_drm_ws_unref(ws);
+   return NULL;
+}
+
+/* Join outside the registry lock: the return path can still be clearing ws.
+ * An entry with ws == NULL no longer acquires any session's cleanup_lock.
+ */
+static void
+loong_drm_cleanup_reap(void)
+{
+   for (;;) {
+      pthread_mutex_lock(&cleanup_threads_lock);
+      struct loong_drm_cleanup_thread **link = &cleanup_threads;
+      while (*link && (*link)->ws)
+         link = &(*link)->next;
+      struct loong_drm_cleanup_thread *worker = *link;
+      if (worker)
+         *link = worker->next;
+      pthread_mutex_unlock(&cleanup_threads_lock);
+      if (!worker)
+         return;
+      pthread_join(worker->thread, NULL);
+      FREE(worker);
+   }
 }
 
 /* cleanup_lock held. Starting before ioctl makes thread creation failure a
@@ -1133,80 +1172,71 @@ loong_drm_cleanup_worker(void *opaque)
 static int
 loong_drm_cleanup_start_locked(struct loong_drm_winsys *ws)
 {
+   if (ws->cleanup_stop)
+      return -ECANCELED;
    if (ws->cleanup_worker_active) return 0;
-   pthread_t worker;
+   loong_drm_cleanup_reap();
+   struct loong_drm_cleanup_thread *worker = CALLOC_STRUCT(loong_drm_cleanup_thread);
+   if (!worker)
+      return -ENOMEM;
+   worker->ws = ws;
    loong_drm_ws_ref(ws);
-   int error = pthread_create(&worker, NULL, loong_drm_cleanup_worker, ws);
+   /* The worker first acquires cleanup_lock, still held by this caller, so its
+    * registry entry and active flag are published before it can finish.
+    */
+   pthread_mutex_lock(&cleanup_threads_lock);
+   int error = pthread_create(&worker->thread, NULL, loong_drm_cleanup_worker,
+                              worker);
+   if (!error) {
+      worker->next = cleanup_threads;
+      cleanup_threads = worker;
+      ws->cleanup_worker_active = true;
+   }
+   pthread_mutex_unlock(&cleanup_threads_lock);
    if (error) {
       loong_drm_ws_unref(ws);
+      FREE(worker);
       return -error;
    }
-   ws->cleanup_worker_active = true;
-   pthread_detach(worker);
    return 0;
 }
 
-/* Library shutdown: wake one session's cleanup worker and wait for it to
- * publish cleanup_worker_active = false.  The wait is bounded - a worker parked
- * in a kernel ioctl cannot be joined - because the process is exiting either
- * way, and returning means the loader may unmap the library's text. */
+/* Stop polling; the caller joins the independent thread handle. */
 static void
 loong_drm_cleanup_stop_session(struct loong_drm_winsys *ws)
 {
    pthread_mutex_lock(&ws->cleanup_lock);
    ws->cleanup_stop = true;
    pthread_cond_broadcast(&ws->cleanup_cond);
-   struct timespec deadline;
-   clock_gettime(CLOCK_REALTIME, &deadline);
-   deadline.tv_sec += 3;
-   while (ws->cleanup_worker_active) {
-      if (pthread_cond_timedwait(&ws->cleanup_cond, &ws->cleanup_lock,
-                                 &deadline) == ETIMEDOUT)
-         break;
-   }
    pthread_mutex_unlock(&ws->cleanup_lock);
 }
 
 
-/* Detached cleanup workers poll fences and BO releases; the winsys registry is
- * weak, so a worker can still be running when the loader unmaps this library
- * at process exit, and it then jumps into unmapped code.  Stop every session
- * here, while the text is still mapped. */
+/* dlclose can run while the process continues. Neither an idle flag nor a
+ * timed wait establishes that a thread has left the driver's executable text.
+ * Join every worker, including tails whose sessions have already been freed.
+ */
 __attribute__((destructor)) static void
 loong_drm_winsys_shutdown(void)
 {
-   simple_mtx_lock(&loong_drm_session_lock);
-   unsigned count = 0;
-   for (struct loong_drm_winsys *ws = loong_drm_sessions; ws;
-        ws = ws->session_next)
-      count++;
-   if (count == 0) {
-      simple_mtx_unlock(&loong_drm_session_lock);
-      return;
-   }
-   struct loong_drm_winsys *stack_snapshot[8];
-   struct loong_drm_winsys **snapshot = stack_snapshot;
-   if (count > ARRAY_SIZE(stack_snapshot))
-      snapshot = calloc(count, sizeof(*snapshot));
-   if (snapshot == NULL) {
-      simple_mtx_unlock(&loong_drm_session_lock);
-      return;
-   }
-   unsigned index = 0;
-   for (struct loong_drm_winsys *ws = loong_drm_sessions; ws;
-        ws = ws->session_next) {
-      if (index >= count)
+   for (;;) {
+      pthread_mutex_lock(&cleanup_threads_lock);
+      struct loong_drm_cleanup_thread *worker = cleanup_threads;
+      struct loong_drm_winsys *ws = worker ? worker->ws : NULL;
+      if (worker)
+         cleanup_threads = worker->next;
+      if (ws)
+         loong_drm_ws_ref(ws);
+      pthread_mutex_unlock(&cleanup_threads_lock);
+      if (!worker)
          break;
-      loong_drm_ws_ref(ws);
-      snapshot[index++] = ws;
+      if (ws)
+         loong_drm_cleanup_stop_session(ws);
+      pthread_join(worker->thread, NULL);
+      FREE(worker);
+      if (ws)
+         loong_drm_ws_unref(ws);
    }
-   simple_mtx_unlock(&loong_drm_session_lock);
-   for (unsigned i = 0; i < index; ++i) {
-      loong_drm_cleanup_stop_session(snapshot[i]);
-      loong_drm_ws_unref(snapshot[i]);
-   }
-   if (snapshot != stack_snapshot)
-      free(snapshot);
 }
 
 

@@ -447,6 +447,75 @@ static void drain_results(struct loong_drm_winsys *ws)
    assert(!"result worker failed to drain");
 }
 
+static pthread_mutex_t cleanup_tail_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cleanup_tail_cond = PTHREAD_COND_INITIALIZER;
+static bool cleanup_tail_entered, cleanup_tail_release, cleanup_tail_returned;
+
+static void *cleanup_delayed_tail(void *opaque)
+{
+   loong_drm_cleanup_worker(opaque);
+   pthread_mutex_lock(&cleanup_tail_lock);
+   cleanup_tail_entered = true;
+   pthread_cond_broadcast(&cleanup_tail_cond);
+   while (!cleanup_tail_release)
+      pthread_cond_wait(&cleanup_tail_cond, &cleanup_tail_lock);
+   cleanup_tail_returned = true;
+   pthread_mutex_unlock(&cleanup_tail_lock);
+   return NULL;
+}
+
+static void test_cleanup_thread_lifetime(void)
+{
+   loong_drm_cleanup_reap();
+   struct loong_drm_winsys *ws = loong_drm_session_intern(fixed_test_ws());
+   struct loong_drm_cleanup_thread *worker = CALLOC_STRUCT(loong_drm_cleanup_thread);
+   assert(worker);
+   worker->ws = ws;
+   loong_drm_ws_ref(ws);
+   pthread_mutex_lock(&ws->cleanup_lock);
+   pthread_mutex_lock(&cleanup_threads_lock);
+   assert(!pthread_create(&worker->thread, NULL, cleanup_delayed_tail, worker));
+   worker->next = cleanup_threads;
+   cleanup_threads = worker;
+   ws->cleanup_worker_active = true;
+   pthread_mutex_unlock(&cleanup_threads_lock);
+   pthread_mutex_unlock(&ws->cleanup_lock);
+   loong_drm_destroy(&ws->base);
+
+   pthread_mutex_lock(&cleanup_tail_lock);
+   while (!cleanup_tail_entered)
+      pthread_cond_wait(&cleanup_tail_cond, &cleanup_tail_lock);
+   /* The session is already gone, but the thread still executes driver code.
+    * Its independent join handle must survive that final session unref.
+    */
+   assert(!loong_drm_sessions);
+   pthread_mutex_lock(&cleanup_threads_lock);
+   assert(cleanup_threads == worker && worker->ws == NULL);
+   pthread_mutex_unlock(&cleanup_threads_lock);
+   cleanup_tail_release = true;
+   pthread_cond_broadcast(&cleanup_tail_cond);
+   pthread_mutex_unlock(&cleanup_tail_lock);
+   loong_drm_winsys_shutdown();
+   assert(cleanup_tail_returned && !cleanup_threads);
+
+   /* Unload also joins a worker still polling unresolved results. It must not
+    * turn an unknown outcome into permission to free the deferred objects.
+    */
+   ws = fixed_test_ws();
+   ws->pending_result_count = 1;
+   pthread_mutex_lock(&ws->cleanup_lock);
+   assert(!loong_drm_cleanup_start_locked(ws));
+   pthread_mutex_unlock(&ws->cleanup_lock);
+   loong_drm_winsys_shutdown();
+   assert(!ws->cleanup_worker_active && !cleanup_threads);
+   assert(ws->pending_result_count == 1 && atomic_load(&ws->refs) == 1);
+   pthread_mutex_lock(&ws->cleanup_lock);
+   assert(loong_drm_cleanup_start_locked(ws) == -ECANCELED);
+   pthread_mutex_unlock(&ws->cleanup_lock);
+   ws->pending_result_count = 0;
+   loong_drm_destroy(&ws->base);
+}
+
 static void test_fixed_registry(void)
 {
    for (unsigned fail = 0; fail < 2; ++fail) {
@@ -1381,6 +1450,7 @@ int main(void)
    simple_mtx_destroy(&context.lock);
 
    test_fixed_registry();
+   test_cleanup_thread_lifetime();
    test_session_and_canonical_bo();
    test_binding_and_list_ownership();
    test_health_compatibility();
