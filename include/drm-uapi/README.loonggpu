@@ -1,0 +1,20 @@
+LoongGPU development UAPI snapshot
+=================================
+
+loonggpu_drm.h is a development-branch snapshot, not a declaration that this
+UAPI has landed in drm-next. The upstream acceptance policy in README remains
+applicable before upstream Mesa submission.
+
+Source: loonggpu-dkms-v2/include/uapi/drm/loonggpu_drm.h
+Kernel source commit: 94c92e081049aa68f7450f4e3bf2e4630b504803
+
+Update/check from the Mesa root:
+
+  python3 src/loonggpu/common/sync-uapi.py --kernel-header PATH [--check]
+
+The source header's SPDX, declarations, constants and structure layout are
+preserved. Only the generated banner and the include of the sibling drm.h
+differ. Normal builds do not run this script or read an adjacent kernel tree.
+When refreshing, update this source commit and state whether it is upstream
+or a development branch. Include the full source commit in the Mesa commit
+message, as required by the drm-uapi README.
