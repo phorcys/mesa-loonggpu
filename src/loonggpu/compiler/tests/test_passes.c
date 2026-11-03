@@ -5343,6 +5343,57 @@ test_convex_allocator_two_address(void)
    lco_program_finish(&program);
 }
 
+/* A tied addend can have one textual read and still be live on the next loop
+ * iteration. A later straight-line read must preserve it for the same reason. */
+static void
+test_convex_allocator_preserves_tied_source(void)
+{
+   for (unsigned loop = 0; loop < 2; ++loop) {
+      struct lco_program program;
+      lco_program_init(&program, MESA_SHADER_GEOMETRY);
+      struct lco_block *entry = lco_program_create_block(&program);
+      struct lco_block *body = loop ? lco_program_create_block(&program) : entry;
+      struct lco_block *latch = loop ? lco_program_create_block(&program) : NULL;
+      struct lco_block *exit = loop ? lco_program_create_block(&program) : entry;
+      const struct lco_index addend = lco_temp(&program, LCO_REG_VGPR);
+      const struct lco_index result = lco_temp(&program, LCO_REG_VGPR);
+      struct lco_builder b = lco_builder_init(&program, entry);
+      struct lco_instr *producer =
+         lco_build_v_mov_b32(&b, addend, lco_constant(0x3f800000));
+      expect(producer != NULL, "build the shared addend");
+      if (loop)
+         expect(lco_build_b(&b, lco_constant(body->index)), "enter the loop");
+      b = lco_builder_init(&program, body);
+      struct lco_instr *mac = lco_build_v_mac_f32(
+         &b, result, lco_fixed(LCO_REG_VGPR, 0),
+         lco_fixed(LCO_REG_VGPR, 1), addend);
+      expect(mac && lco_build_v_mov_b32(&b, lco_fixed(LCO_REG_VGPR, 2), result),
+             "build the destructive multiply-accumulate and its consumer");
+      if (loop) {
+         expect(lco_build_czb(&b, lco_fixed(LCO_REG_SGPR, 0),
+                               lco_constant(exit->index)), "build the loop exit");
+         b = lco_builder_init(&program, latch);
+         expect(lco_build_b(&b, lco_constant(body->index)), "build the back edge");
+      } else {
+         expect(lco_build_v_mov_b32(&b, lco_fixed(LCO_REG_VGPR, 3), addend),
+                "read the original addend after the tied write");
+      }
+      b = lco_builder_init(&program, exit);
+      expect(lco_build_exit(&b), "finish the tied-source fixture");
+
+      char error[160] = {0};
+      unsigned sgprs, vgprs;
+      expect(lco_assign_registers_convex(&program, &sgprs, &vgprs,
+                                         error, sizeof(error)),
+             "allocate the live tied-source fixture");
+      expect(mac->defs[0].value != producer->defs[0].value,
+             "a destructive tied write preserves the still-live addend");
+      expect(mac->defs[0].value == mac->srcs[2].value,
+             "the multiply-accumulate still satisfies its hardware tie");
+      lco_program_finish(&program);
+   }
+}
+
 /* A parallel copy's destinations are a tuple group: the packer encodes them as
  * one aligned run (p_parallelcopy2 needs an even base, p_parallelcopy4 a
  * multiple of four).  The convex allocator allocated the members
@@ -10105,6 +10156,7 @@ main(void)
    RUN_TEST(test_convex_allocator_keeps_a_dead_load_destination_apart());
    RUN_TEST(test_convex_allocator_env_gate());
    RUN_TEST(test_convex_allocator_two_address());
+   RUN_TEST(test_convex_allocator_preserves_tied_source());
    RUN_TEST(test_convex_allocator_parallel_copy_groups());
    RUN_TEST(test_convex_allocator_oom_cleanup());
    RUN_TEST(test_convex_allocator_random_programs());

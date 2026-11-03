@@ -898,11 +898,10 @@ lco_assign_registers_convex(struct lco_program *program, unsigned *num_sgprs,
       }
       if (def_index == SIZE_MAX || src_index == SIZE_MAX)
          continue;
-      /* The tied read happens before the write inside the instruction, so an
-       * operand that dies here is dead one position earlier than the range view
-       * says.  Without this the two intervals overlap at the instruction and the
-       * preference is refused by construction. */
-      if (intervals[src_index].end >= intervals[def_index].start &&
+      /* Only an operand whose final read is this instruction may share the
+       * destination. A later use, including one reached through a loop back
+       * edge, must keep the original value alive after the tied write. */
+      if (intervals[src_index].end == intervals[def_index].start &&
           intervals[src_index].end > 0)
          intervals[src_index].end = intervals[def_index].start - 1;
       if (intervals[def_index].start > intervals[src_index].end) {
