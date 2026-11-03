@@ -2092,8 +2092,11 @@ loong_draw_add_residency(struct loong_context *ctx,
                UINT64_C(0x100000001b3);
    signature = (signature ^ (uint64_t)draw_info->index_size) *
                UINT64_C(0x100000001b3);
-   signature = (signature ^ loong_res_identity(draw_info->index.resource)) *
-               UINT64_C(0x100000001b3);
+   /* The index union is undefined for non-indexed draws. User indices have
+    * already been uploaded before reaching this resource-only path. */
+   if (draw_info->index_size)
+      signature = (signature ^ loong_res_identity(draw_info->index.resource)) *
+                  UINT64_C(0x100000001b3);
    signature = (signature ^ (uint64_t)ctx->pending_end_count) *
                UINT64_C(0x100000001b3);
    signature = (signature ^ (uint64_t)ctx->pending_partial_count) *

@@ -4039,7 +4039,10 @@ main(void)
    struct pipe_draw_info stale_user_info = draw_info;
    stale_user_info.mode = MESA_PRIM_TRIANGLES;
    stale_user_info.index_size = 0;
-   stale_user_info.index.user = NULL;
+   /* DrawArrays leaves the index union unused. Xorg's glamor draws can keep
+    * a non-pointer value here, so neither validation nor residency may read
+    * it as a resource when index_size is zero. */
+   stale_user_info.index.user = (const void *)(uintptr_t)0x1406;
    stale_user_info.has_user_indices = true;
    stale_user_info.instance_count = 1;
    struct pipe_draw_start_count_bias stale_user_draw = {
