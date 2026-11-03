@@ -2073,16 +2073,11 @@ lco_compile_shader_nir(nir_shader *nir,
               (int)((nir->info.outputs_written &
                      BITFIELD64_BIT(VARYING_SLOT_LAYER)) != 0),
               (unsigned)nir->info.gs.vertices_out);
-   /* See LCO_QUIRK_GS_COUNTER_PREFIX_LOSS (lco_quirk.h).
-    *
-    * A gl_Layer-writing geometry stage that declares more than the compact
-    * ring's 32 emitted vertices loses a FIXED eight-record prefix on the
-    * counter-keyed loop recipe: the rotating SIO1 window clobbers the first
-    * records before the rasterizer drains them.  Two leading degenerate
-    * primitives absorb the loss.  The declaration is raised with them so the
-    * runtime clamp, the ring/window arithmetic and the host ABI (which all read
-    * vertices_out) stay in sync; the prefix vertices carry no gl_Position (the
-    * emit recipe substitutes zeros, which rasterize nothing). */
+   /* Prime layer-writing streams with two degenerate primitives; removing
+    * these records loses output on some rotating-window shapes. Keep the
+    * declaration in step with the added emits. See
+    * LCO_QUIRK_GS_COUNTER_PREFIX_LOSS in lco_quirk.h.
+    */
    if (nir->info.stage == MESA_SHADER_GEOMETRY &&
        !looped_emits &&
        (nir->info.outputs_written & BITFIELD64_BIT(VARYING_SLOT_LAYER)) &&
@@ -2092,17 +2087,17 @@ lco_compile_shader_nir(nir_shader *nir,
       nir->info.gs.vertices_out += 8;
       nir_function_impl *entry = nir_shader_get_entrypoint(nir);
       nir_builder prefix = nir_builder_at(nir_before_impl(entry));
-      /* The prefix emits carry no gl_Position, and the selector's
-       * missing-position substitute cannot see them because the counter-keyed
-       * recipe is built once from the shader's merged output validity.  A
-       * direct store to the gl_Position variable from here is NOT a fix: that
-       * variable's IO is already lowered at this point, so the store survives
-       * as a deref and the selector rejects the shader ('NIR instruction type
-       * 1 is not implemented').  The prefix is applied to every layer-writing
-       * geometry stage, not only the >32-vertex ones the loss starts at; the
-       * <=247 bound and LOONG_GS_NO_PREFIX stay as the escape hatch. */
+      /* IO is already lowered here. Define the complete homogeneous position
+       * through store_output before each emit, rather than relying on the
+       * selector's substitute for an unwritten application output.
+       */
       for (unsigned prim = 0; prim < 2; ++prim) {
          for (unsigned v = 0; v < 4; ++v) {
+            nir_store_output(&prefix, nir_imm_vec4(&prefix, 0, 0, 0, 0),
+                             nir_imm_int(&prefix, 0), .write_mask = 0xf,
+                             .src_type = nir_type_float32,
+                             .io_semantics = {.location = VARYING_SLOT_POS,
+                                              .num_slots = 1});
             nir_intrinsic_instr *emit = nir_intrinsic_instr_create(
                prefix.shader, nir_intrinsic_emit_vertex);
             nir_builder_instr_insert(&prefix, &emit->instr);

@@ -405,13 +405,8 @@ lco_gs_emit_strip_window(struct lco_isel_context *ctx,
                                lco_fixed(LCO_REG_VGPR, window_counter),
                                lco_constant(debug_get_num_option(
                                    "LOONG_GS_RESET_COUNTER",
-                                   /* The LG200 three-emit window starts
-                                    * with a live separator counter.  Leaving
-                                    * it at zero makes the static layout-0
-                                    * recipe depend on stale SIO state across
-                                    * submissions (intermittent partial
-                                    * coverage); the closed producer and the
-                                    * dynamic route both begin at one. */
+                                   /* Complementary lanes have not written
+                                    * the first separator descriptor. */
                                    0))))
          return lco_isel_error(error, error_size, LCO_ERROR_OUT_OF_MEMORY,
                                "failed to reset the strip counter");
@@ -1532,11 +1527,10 @@ lco_gs_dyn_channel(unsigned group, unsigned component)
    return 9 + 4 * group + component % 4;
 }
 
-/* The wide-declared position cull: M16's suballocation.multisample_resolve.
- * layers_6 rows (declared 44) pass with it off and fail with it on, while the
- * <= 32 skip guard is a measured win for dEQP-VK.geometry.layered.*.  Keeping
- * the two separable lets each family be measured on its own; the default is
- * the historical behaviour (LOONG_GS_LAYER_CULL=0). */
+/* Layer replay retains some nonmatching records to maintain the output stream.
+ * Give those records a null homogeneous position. A Cartesian origin with
+ * w = 1 can form a visible triangle with vertices retained by the strip window.
+ */
 static enum lco_status
 lco_gs_dynamic_recipe_cull(struct lco_isel_context *ctx, unsigned declared,
                            unsigned count, const struct lco_index *write_values,
@@ -1549,14 +1543,10 @@ lco_gs_dynamic_recipe_cull(struct lco_isel_context *ctx, unsigned declared,
        lco_gs_layer_guard_level() >= 1 &&
        debug_get_num_option("LOONG_GS_LAYER_CULL", 1) != 0 &&
        ctx->gs_output_valid[VARYING_SLOT_LAYER][0]) {
-      struct lco_index fallback[4];
-      for (unsigned c = 0; c < 4; ++c) {
-         fallback[c] = lco_temp(ctx->program, LCO_REG_VGPR);
-         if (!lco_build_v_mov_b32(&ctx->builder, fallback[c],
-                                  lco_constant(c == 3 ? 0x3f800000u : 0)))
-            return lco_isel_error(error, error_size, LCO_ERROR_OUT_OF_MEMORY,
-                                  "failed to build the dynamic layer fallback");
-      }
+      struct lco_index zero = lco_temp(ctx->program, LCO_REG_VGPR);
+      if (!lco_build_v_mov_b32(&ctx->builder, zero, lco_constant(0)))
+         return lco_isel_error(error, error_size, LCO_ERROR_OUT_OF_MEMORY,
+                               "failed to build the dynamic layer fallback");
       struct lco_index filter = lco_temp(ctx->program, LCO_REG_SGPR);
       struct lco_index scratch_s[3];
       for (unsigned i = 0; i < ARRAY_SIZE(scratch_s); ++i)
@@ -1590,7 +1580,7 @@ lco_gs_dynamic_recipe_cull(struct lco_isel_context *ctx, unsigned declared,
          struct lco_index culled = lco_temp(ctx->program, LCO_REG_VGPR);
          if (!lco_build_v_select_b32(&ctx->builder, culled,
                                      write_values[component],
-                                     fallback[component], keep))
+                                     zero, keep))
             return lco_isel_error(error, error_size, LCO_ERROR_OUT_OF_MEMORY,
                                   "failed to build the dynamic layer cull");
          cull_values[component] = culled;
