@@ -170,6 +170,7 @@ enum loong_flush_site {
    LOONG_FLUSH_SITE_DRAW_INDEX,
    LOONG_FLUSH_SITE_DRAW_XFB,
    LOONG_FLUSH_SITE_DRAW_CAPACITY,
+   LOONG_FLUSH_SITE_DRAW_RESIDENCY,
    LOONG_FLUSH_SITE_DRAW_SYNC,
    LOONG_FLUSH_SITE_TRANSFER_MAP,
    LOONG_FLUSH_SITE_TRANSFER_UNMAP,
@@ -503,9 +504,17 @@ struct loong_context {
    /* Identity of the residency inputs the last draw added (attachments, vertex
     * buffers, streamout targets, the upload BOs).  Adding the same BO twice is
     * a no-op, so a draw whose inputs did not change can skip the whole block -
-    * as long as the batch still holds a list (a flush clears it). */
+    * but only while the batch still holds exactly the list that block built.
+    * residency_epoch is batch_bo_epoch as it stood when the block completed: an
+    * append from any other path (the command memory and the marker at submit, a
+    * query begin, the surfaces a blit binds) or a reset of the list moves it,
+    * and the block has to run again.  The signature alone cannot tell "nothing
+    * changed" from "something else refilled the list after a flush". */
    uint64_t residency_signature;
+   uint64_t residency_epoch;
    bool residency_signature_valid;
+   /* Bumped by every append to the batch's BO list and by every reset of it. */
+   uint64_t batch_bo_epoch;
    /* Batch-held pipe_resource references: a resource can be destroyed
     * while its BO is still referenced by the accumulated batch (e.g. a
     * readback staging texture, or an application texture unbound before
@@ -846,6 +855,7 @@ struct loong_context {
        * touches a CPU read skipped. */
       uint64_t map_calls;
       uint64_t map_path[LOONG_MAP_PATH_COUNT];
+      uint64_t map_refused;
       uint64_t map_read;
       uint64_t map_write;
       uint64_t map_read_write;

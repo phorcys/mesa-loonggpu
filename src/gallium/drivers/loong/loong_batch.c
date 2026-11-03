@@ -1277,6 +1277,41 @@ loong_batch_has_pending(struct loong_context *ctx)
    return ctx->batch_dwords != 0;
 }
 
+/* Empty the batch's BO list.
+ *
+ * The residency signature (loong_draw.c) describes one session of appends:
+ * it says which BOs a draw put in the list, not that nothing has emptied it
+ * since.  Every reset therefore publishes itself through the epoch, so the
+ * draw's block runs again instead of trusting a list that a flush, a discard
+ * or a lost context has already dropped.
+ */
+static void
+loong_batch_bo_list_clear(struct loong_context *ctx)
+{
+   ctx->batch_bo_count = 0;
+   ctx->batch_bo_epoch++;
+}
+
+/* Report why a submission was refused.
+ *
+ * Every reason below makes loong_batch_submit_current() return false, and its
+ * callers can only report "the batch could not be submitted": a CPU map drains
+ * the batch, so a refusal there surfaces as GL_OUT_OF_MEMORY from an operation
+ * that has nothing to do with the real cause.  Name the reason, once per site.
+ */
+static bool
+loong_batch_submit_refused(struct loong_context *ctx, const char *reason)
+{
+   static unsigned reported;
+
+   if (reported++ < 8)
+      fprintf(stderr,
+              "loong: submission refused (%s): %u buffers, %u draws, site %d\n",
+              reason, ctx->batch_bo_count, ctx->batch_draw_count,
+              (int)ctx->flush_site);
+   return false;
+}
+
 bool
 loong_batch_add_bo(struct loong_context *ctx, struct loong_bo *bo)
 {
@@ -1295,6 +1330,7 @@ loong_batch_add_bo(struct loong_context *ctx, struct loong_bo *bo)
       return false;
    }
    ctx->batch_bos[ctx->batch_bo_count++] = bo;
+   ctx->batch_bo_epoch++;
    ctx->stats.residency_unique++;
    if (ctx->batch_bo_count > ctx->stats.batch_bo_highwater)
       ctx->stats.batch_bo_highwater = ctx->batch_bo_count;
@@ -1327,6 +1363,7 @@ loong_batch_add_resource(struct loong_context *ctx, struct pipe_resource *res)
                            res);
    ctx->batch_resource_count++;
    ctx->batch_bos[ctx->batch_bo_count++] = bo;
+   ctx->batch_bo_epoch++;
    ctx->stats.residency_unique++;
    if (ctx->batch_bo_count > ctx->stats.batch_bo_highwater)
       ctx->stats.batch_bo_highwater = ctx->batch_bo_count;
@@ -1682,7 +1719,7 @@ loong_batch_init(struct loong_context *ctx)
    ctx->batch_segment_preamble = false;
    ctx->batch_resync_pending = false;
    ctx->batch_draw_count = 0;
-   ctx->batch_bo_count = 0;
+   loong_batch_bo_list_clear(ctx);
    ctx->batch_border_preamble = false;
    ctx->batch_texture_binding_matches = true;
    return true;
@@ -1744,7 +1781,7 @@ loong_batch_fini(struct loong_context *ctx)
    if (ctx->lost) {
       ctx->batch_dwords = 0;
       ctx->batch_draw_count = 0;
-      ctx->batch_bo_count = 0;
+      loong_batch_bo_list_clear(ctx);
       ctx->batch_resource_count = 0;
       return;
    }
@@ -1773,7 +1810,7 @@ loong_batch_fini(struct loong_context *ctx)
    ctx->batch_segment_preamble = false;
    ctx->batch_resync_pending = false;
    ctx->batch_draw_count = 0;
-   ctx->batch_bo_count = 0;
+   loong_batch_bo_list_clear(ctx);
    for (unsigned i = 0; i < ctx->batch_resource_count; ++i)
       pipe_resource_reference(&ctx->batch_resources[i], NULL);
    ctx->batch_resource_count = 0;
@@ -1793,7 +1830,7 @@ loong_batch_discard(struct loong_context *ctx)
    ctx->batch_segment_preamble = false;
    ctx->batch_resync_pending = false;
    ctx->batch_draw_count = 0;
-   ctx->batch_bo_count = 0;
+   loong_batch_bo_list_clear(ctx);
    ctx->batch_border_preamble = false;
    ctx->batch_texture_binding_matches = true;
    for (unsigned i = 0; i < ctx->batch_resource_count; ++i)
@@ -2867,7 +2904,8 @@ loong_batch_dump_argument(FILE *f, const struct loong_arg_arena *arena,
 static bool
 loong_batch_submit_current(struct loong_context *ctx, bool wait)
 {
-   if (ctx->acceptance_unknown) return false;
+   if (ctx->acceptance_unknown)
+      return loong_batch_submit_refused(ctx, "acceptance unknown");
    struct loong_winsys *ws = loong_batch_ws(ctx);
    if (!ctx->batch_dwords)
       return true;
@@ -2973,7 +3011,7 @@ loong_batch_submit_current(struct loong_context *ctx, bool wait)
     * path (loong_ib_pool_reap). */
    struct loong_ib_chunk *chunk = ctx->ib_pool.current;
    if (!chunk)
-      return false;
+      return loong_batch_submit_refused(ctx, "no command memory");
 
    struct loong_cs_ib ibs[LOONG_BATCH_SEGMENT_MAX];
    uint64_t submit_dwords = 0;
@@ -2994,12 +3032,12 @@ loong_batch_submit_current(struct loong_context *ctx, bool wait)
    if (!loong_batch_add_bo(ctx, chunk->bo)) {
       /* Too many BOs: submit in smaller pieces is not supported; report
        * failure (the caller will drop the batch). */
-      return false;
+      return loong_batch_submit_refused(ctx, "residency list full");
    }
    /* The marker BO is written by the command processor, so it belongs in the
     * residency list like any other buffer the stream touches. */
    if (ctx->marker_bo && !loong_batch_add_bo(ctx, ctx->marker_bo))
-      return false;
+      return loong_batch_submit_refused(ctx, "residency list full");
 
 
    /* The residency list lives across submissions: update its entries
@@ -3013,12 +3051,12 @@ loong_batch_submit_current(struct loong_context *ctx, bool wait)
       ret = ws->bo_list_update(resources, ctx->batch_bo_count,
                                ctx->batch_bos, NULL);
       if (ret)
-         return false;
+         return loong_batch_submit_refused(ctx, "bo list update");
    } else {
       ret = ws->bo_list_create(ws, ctx->batch_bo_count, ctx->batch_bos,
                                NULL, &ctx->batch_bo_list);
       if (ret || !ctx->batch_bo_list)
-         return false;
+         return loong_batch_submit_refused(ctx, "bo list create");
       resources = ctx->batch_bo_list;
    }
 
@@ -3484,7 +3522,7 @@ loong_batch_submit_current(struct loong_context *ctx, bool wait)
    ctx->batch_segment_preamble = false;
    ctx->batch_resync_pending = false;
    ctx->batch_draw_count = 0;
-   ctx->batch_bo_count = 0;
+   loong_batch_bo_list_clear(ctx);
    ctx->batch_border_preamble = false;
    ctx->batch_texture_binding_matches = true;
    for (unsigned i = 0; i < ctx->batch_render_target_count; ++i)
@@ -3922,7 +3960,7 @@ loong_batch_sync_submit_common(struct loong_context *ctx, const uint32_t *ib,
     * draws/submit stays derived from the appended blocks over all
     * submissions. */
    ctx->batch_draw_count = 0;
-   ctx->batch_bo_count = 0;
+   loong_batch_bo_list_clear(ctx);
    ctx->batch_border_preamble = false;
    ctx->batch_texture_binding_matches = true;
    for (unsigned i = 0; i < ctx->batch_resource_count; ++i)
@@ -3950,7 +3988,7 @@ loong_batch_sync_submit_common(struct loong_context *ctx, const uint32_t *ib,
 fail:
    /* Nothing was submitted: the blocks the batch built are dead bytes. */
    loong_arg_release_batch(ctx);
-   ctx->batch_bo_count = 0;
+   loong_batch_bo_list_clear(ctx);
    ctx->batch_border_preamble = false;
    ctx->batch_texture_binding_matches = true;
    for (unsigned i = 0; i < ctx->batch_resource_count; ++i)

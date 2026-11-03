@@ -363,6 +363,76 @@ loong_tile2_transfer_copy(struct loong_resource *resource, unsigned level,
    return true;
 }
 
+/*
+ * A transfer map that returns NULL reaches the caller as a failed operation it
+ * can only report as GL_OUT_OF_MEMORY (u_default_texture_subdata, and
+ * _mesa_map_renderbuffer for a readback), with nothing that says which check
+ * refused or what the request was.  Say it once per reason: the failure path is
+ * exceptional, so this costs nothing on the maps that succeed.
+ */
+static void
+loong_map_refused(struct pipe_context *pctx, struct pipe_resource *pres,
+                  unsigned level, const struct pipe_box *box, unsigned usage,
+                  const char *reason)
+{
+   static unsigned logged;
+   struct loong_context *ctx;
+
+   if (!pctx || !pres)
+      return;
+   ctx = loong_context(pctx);
+   ctx->stats.map_refused++;
+   if (logged++ >= 8)
+      return;
+   fprintf(stderr,
+           "loong: transfer map refused (%s): target %u %s level %u %ux%ux%u"
+           " at %d,%d,%d usage %#x samples %u\n",
+           reason, (unsigned)pres->target, util_format_short_name(pres->format),
+           level, box ? box->width : 0, box ? box->height : 0,
+           box ? box->depth : 0, box ? box->x : 0, box ? box->y : 0,
+           box ? box->z : 0, usage, pres->nr_samples);
+}
+
+#define LOONG_MAP_REFUSE(why)                                                \
+   do {                                                                      \
+      loong_map_refused(pctx, pres, level, box, usage, (why));                \
+      return NULL;                                                           \
+   } while (0)
+
+/*
+ * Map a staged resource's BO for the CPU, returning the reason the map has to
+ * fail or NULL when it succeeded.
+ *
+ * Mesa maps the same BO twice for a packed depth/stencil surface: glReadPixels
+ * reads the depth attachment and the stencil attachment, and an application
+ * that attached one texture to both (readpix.c,
+ * fast_read_depth_stencil_pixels_separate) makes those the same buffer.  The
+ * second map cannot take a second whole-BO CPU lease while the first one holds
+ * it.  The outer map has already drained the batch and proved that no GPU work
+ * can be using the BO, so the nested map inherits that guarantee and takes no
+ * lease of its own - leaving cpu_access NULL is also what keeps its unmap from
+ * releasing the outer lease, exactly as the direct path below does it for the
+ * same reason.
+ */
+static const char *
+loong_transfer_map_bo(struct loong_screen *screen,
+                      struct loong_resource *resource, unsigned usage,
+                      struct loong_transfer *transfer)
+{
+   int lease = loong_transfer_access_begin(screen, resource, usage, transfer);
+   int ret;
+
+   if (lease && !resource->map_count)
+      return "cpu access lease";
+   ret = screen->ws->bo_map(resource->bo, &transfer->map);
+   if (ret || !transfer->map) {
+      if (!ret)
+         screen->ws->bo_unmap(resource->bo);
+      return "bo map";
+   }
+   return NULL;
+}
+
 static void *
 loong_tile2_transfer_map(struct pipe_context *pctx,
                          struct pipe_resource *pres, unsigned level,
@@ -380,7 +450,7 @@ loong_tile2_transfer_map(struct pipe_context *pctx,
    if ((!read && !write) ||
        (usage & (PIPE_MAP_DIRECTLY | PIPE_MAP_PERSISTENT |
                  PIPE_MAP_COHERENT)))
-      return NULL;
+      LOONG_MAP_REFUSE("flags");
 
    /* D16 is stored on the 4-byte Z24 carrier: the GPU-side tile pass runs
     * in carrier pixels, then the staging converts widths 32<->16. */
@@ -388,21 +458,21 @@ loong_tile2_transfer_map(struct pipe_context *pctx,
    const unsigned carrier_block =
       util_format_get_blocksize(loong_storage_format(pres->format));
    if (!carrier_block || box->width > UINT_MAX / carrier_block)
-      return NULL;
+      LOONG_MAP_REFUSE("carrier block size");
    const unsigned carrier_stride = box->width * carrier_block;
    if ((uint64_t)carrier_stride * box->height > UINT_MAX ||
        (uint64_t)carrier_stride * box->height * box->depth > SIZE_MAX)
-      return NULL;
+      LOONG_MAP_REFUSE("carrier staging size");
    const unsigned carrier_layer_stride = carrier_stride * box->height;
    const size_t carrier_size = (size_t)carrier_layer_stride * box->depth;
 
    const unsigned block_size = util_format_get_blocksize(pres->format);
    if (!block_size || box->width > UINT_MAX / block_size)
-      return NULL;
+      LOONG_MAP_REFUSE("pixel block size");
    const unsigned stride = box->width * block_size;
    if ((uint64_t)stride * box->height > UINT_MAX ||
        (uint64_t)stride * box->height * box->depth > SIZE_MAX)
-      return NULL;
+      LOONG_MAP_REFUSE("staging size");
    const unsigned layer_stride = stride * box->height;
    const size_t size = (size_t)layer_stride * box->depth;
    /* A format stored on a wider carrier (D16 on Z32_FLOAT, packed 16-bit
@@ -426,11 +496,11 @@ loong_tile2_transfer_map(struct pipe_context *pctx,
                                     NULL) ||
        (layer_in_y &&
         box->y + box->height > loong_resource_level_layers(pres, level)))
-      return NULL;
+      LOONG_MAP_REFUSE("tile-2 offset");
 
    struct loong_transfer *transfer = CALLOC_STRUCT(loong_transfer);
    if (!transfer)
-      return NULL;
+      LOONG_MAP_REFUSE("transfer allocation");
    const int64_t alloc_t0 = os_time_get_nano();
    transfer->cpu_staging = MALLOC(size);
    loong_context(pctx)->stats.scratch_alloc_ns +=
@@ -453,10 +523,10 @@ loong_tile2_transfer_map(struct pipe_context *pctx,
    }
 
    struct loong_screen *screen = loong_screen(pctx->screen);
-   int map_ret = loong_transfer_access_begin(screen, resource, usage, transfer);
-   if (!map_ret) map_ret = screen->ws->bo_map(resource->bo, &transfer->map);
-   if (map_ret || !transfer->map) {
-      if (!map_ret) screen->ws->bo_unmap(resource->bo);
+   const char *map_refused = loong_transfer_map_bo(screen, resource, usage,
+                                                   transfer);
+   if (map_refused) {
+      loong_map_refused(pctx, pres, level, box, usage, map_refused);
       goto fail;
    }
 
@@ -833,10 +903,10 @@ loong_msaa_transfer_map(struct pipe_context *pctx, struct pipe_resource *pres,
       goto fail;
 
    struct loong_screen *screen = loong_screen(pctx->screen);
-   int map_ret = loong_transfer_access_begin(screen, resource, usage, transfer);
-   if (!map_ret) map_ret = screen->ws->bo_map(resource->bo, &transfer->map);
-   if (map_ret || !transfer->map) {
-      if (!map_ret) screen->ws->bo_unmap(resource->bo);
+   const char *map_refused = loong_transfer_map_bo(screen, resource, usage,
+                                                   transfer);
+   if (map_refused) {
+      loong_map_refused(pctx, pres, level, box, usage, map_refused);
       goto fail;
    }
 
@@ -1023,7 +1093,7 @@ loong_transfer_map_inner(struct pipe_context *pctx,
       *out_transfer = NULL;
    if (!out_transfer ||
        !loong_transfer_box_valid(pres, level, usage, box))
-      return NULL;
+      LOONG_MAP_REFUSE("request");
    if (pres->nr_samples > 1) {
       /* 4x depth/stencil surfaces are exactly what the depth unit and the
        * resolve fetch walk, so a CPU map has to compose/decompose that map
@@ -1036,7 +1106,7 @@ loong_transfer_map_inner(struct pipe_context *pctx,
          return loong_msaa_transfer_map(pctx, pres, level, usage, box,
                                         out_transfer);
       }
-      return NULL;
+      LOONG_MAP_REFUSE("multisample layout");
    }
 
    struct loong_screen *screen = loong_screen(pctx->screen);
@@ -1060,7 +1130,7 @@ loong_transfer_map_inner(struct pipe_context *pctx,
    loong_context(pctx)->stats.map_drain_ns +=
       (uint64_t)(os_time_get_nano() - drain_start);
    if (!drained)
-      return NULL;
+      LOONG_MAP_REFUSE("cpu drain");
    if (LOONG_DBG(LOONG_DBG_DUMP_XFER))
       fprintf(stderr, "loong: xfer map synced fmt=%s tiled=%d\n",
               util_format_short_name(pres->format), resource->tiled);
@@ -1124,7 +1194,7 @@ loong_transfer_map_inner(struct pipe_context *pctx,
        * lease: bo_map() is reference counted and the unmap path pairs it. */
       if (!resource->map_count) {
          FREE(transfer);
-         return NULL;
+         LOONG_MAP_REFUSE("cpu access lease");
       }
    }
 

@@ -1948,36 +1948,102 @@ loong_batch_note_render_target(struct loong_context *ctx,
    ctx->batch_render_target_count++;
 }
 
+/* Buffer identity of @res for the residency signature: the GPU address its
+ * command-stream references land on, 0 for "no buffer".
+ *
+ * The signature has to identify the *buffers* a draw references, not the
+ * objects that own them.  The application frees and recreates those objects
+ * continuously - a variant per program, a texture per case, an upload per
+ * compile - and the allocator hands a freed address straight to the next one,
+ * so the same pointer set can describe two draws whose buffers have nothing in
+ * common.  Hashing the buffer's own address makes that read as a change, which
+ * is what keeps a draw from riding the residency list built for its
+ * predecessor.  The list is what the kernel walks to publish and fence the
+ * page-table entries of the BOs it names (loonggpu_bo_vm_update_pte() in
+ * loonggpu_cs.c, fed from this list), so a BO missing from it is fetched from a
+ * translation that has not been written yet: a protection fault on the first
+ * page of a mapping whose update was still queued behind the submission.
+ *
+ * An address is stronger than a pointer here in one more way: the VA allocator
+ * never hands out a range that is still mapped, so two live buffers cannot
+ * carry the same address. */
+static uint64_t
+loong_res_identity(struct pipe_resource *res)
+{
+   return res ? loong_resource(res)->gpu_address : 0;
+}
+
+/* Resident buffers one draw can add on top of an existing list: the stage
+ * uploads, the argument block, the border table, the null scratch, every colour
+ * attachment, the depth surface, the index buffer, the streamout targets, the
+ * expansions, the sampled views and the uniform/storage blocks.  The batch ends
+ * while this much room is left in the kernel's per-submission list. */
+#define LOONG_RESIDENCY_BOS_HEADROOM (LOONG_BATCH_MAX_BOS / 2)
+
 static bool
 loong_draw_add_residency(struct loong_context *ctx,
                          const struct pipe_draw_info *draw_info)
 {
    struct loong_screen *screen = loong_screen(ctx->base.screen);
+   /*
+    * The kernel accepts at most LOONG_BATCH_MAX_BOS resident buffers per
+    * submission (the BO list loonggpu_cs.c parses) and a draw cannot know in
+    * advance how many it will add, so the batch ends while a whole draw's worth
+    * of headroom is left.  Overflowing the list instead refuses the
+    * submission: the draw in progress is dropped, and - because a CPU map
+    * drains the batch - the failure surfaces as GL_OUT_OF_MEMORY from
+    * glReadPixels or glTexSubImage, an operation that has nothing to do with
+    * the cause.
+    */
+   if (ctx->batch_bo_count + LOONG_RESIDENCY_BOS_HEADROOM > LOONG_BATCH_MAX_BOS &&
+       loong_batch_has_pending(ctx) &&
+       !loong_batch_flush_site(ctx, LOONG_FLUSH_SITE_DRAW_RESIDENCY))
+      return false;
    /* The inputs of this block change rarely (attachments, vertex buffers,
     * streamout targets, the bound variants' upload buffers). When they have not
     * changed and the batch still holds its list, everything below is already in
-    * it: adding a BO twice is a no-op, so skipping the adds is equivalent. */
+    * it: adding a BO twice is a no-op, so skipping the adds is equivalent.
+    *
+    * "Have not changed" is decided on buffer identity (loong_res_identity), not
+    * on object pointers, for the reason stated there.
+    *
+    * "Still holds its list" is the epoch comparison below, not a guess from the
+    * inputs: the block is not the only writer.  The submit adds the command
+    * memory and the marker, a query begin adds its query buffer, and a flush, a
+    * discard or a lost context empties the list - all of them move
+    * batch_bo_epoch, so a list this block did not build can never be mistaken
+    * for one it did. */
    uint64_t signature = UINT64_C(0xcbf29ce484222325);
    signature = (signature ^ (uint64_t)(uintptr_t)ctx->prepared_vs) *
                UINT64_C(0x100000001b3);
+   signature = (signature ^
+                (ctx->prepared_vs ? ctx->prepared_vs->upload.gpu_address : 0)) *
+               UINT64_C(0x100000001b3);
    signature = (signature ^ (uint64_t)(uintptr_t)ctx->prepared_gs) *
                UINT64_C(0x100000001b3);
+   signature = (signature ^
+                (ctx->prepared_gs ? ctx->prepared_gs->upload.gpu_address : 0)) *
+               UINT64_C(0x100000001b3);
    signature = (signature ^ (uint64_t)(uintptr_t)ctx->prepared_fs) *
+               UINT64_C(0x100000001b3);
+   signature = (signature ^
+                (ctx->prepared_fs ? ctx->prepared_fs->upload.gpu_address : 0)) *
                UINT64_C(0x100000001b3);
    signature = (signature ^ (uint64_t)ctx->framebuffer.nr_cbufs) *
                UINT64_C(0x100000001b3);
    for (unsigned i = 0; i < ctx->framebuffer.nr_cbufs; ++i)
       signature = (signature ^
-                   (uint64_t)(uintptr_t)ctx->framebuffer.cbufs[i].texture) *
+                   loong_res_identity(ctx->framebuffer.cbufs[i].texture)) *
                   UINT64_C(0x100000001b3);
    signature = (signature ^
-                (uint64_t)(uintptr_t)ctx->framebuffer.zsbuf.texture) *
+                loong_res_identity(ctx->framebuffer.zsbuf.texture)) *
                UINT64_C(0x100000001b3);
    signature = (signature ^ (uint64_t)ctx->vertex_buffer_count) *
                UINT64_C(0x100000001b3);
    for (unsigned i = 0; i < ctx->vertex_buffer_count; ++i) {
       signature = (signature ^
-                   (uint64_t)(uintptr_t)ctx->vertex_buffers[i].buffer.resource) *
+                   loong_res_identity(
+                      ctx->vertex_buffers[i].buffer.resource)) *
                   UINT64_C(0x100000001b3);
       signature = (signature ^ (uint64_t)ctx->vertex_buffers[i].buffer_offset) *
                   UINT64_C(0x100000001b3);
@@ -1985,22 +2051,55 @@ loong_draw_add_residency(struct loong_context *ctx,
    signature = (signature ^ (uint64_t)ctx->so_target_count) *
                UINT64_C(0x100000001b3);
    for (unsigned i = 0; i < ctx->so_target_count; ++i)
-      signature = (signature ^ (uint64_t)(uintptr_t)(ctx->so_targets[i]
-                                                       ? ctx->so_targets[i]->buffer
-                                                       : NULL)) *
+      signature = (signature ^
+                   loong_res_identity(ctx->so_targets[i]
+                                         ? ctx->so_targets[i]->buffer
+                                         : NULL)) *
                   UINT64_C(0x100000001b3);
-   signature = (signature ^ (uint64_t)(uintptr_t)ctx->xfb_index_resource) *
+   /*
+    * The two per-draw expansions register themselves further down
+    * (xfb_expand_resources/_releases and tight_expand_resources/_releases).
+    * They are rebuilt from the stream uploader on every draw that needs them,
+    * so a fresh allocation appears exactly when the application repeats the
+    * same indexed streamout or tight-stride draw.  The rule the block below
+    * states - everything it registers has to be in this hash - covers them.
+    */
+   signature = (signature ^ (uint64_t)ctx->xfb_expand_count) *
+               UINT64_C(0x100000001b3);
+   for (unsigned i = 0; i < ctx->xfb_expand_count; ++i)
+      signature = (signature ^
+                   loong_res_identity(ctx->xfb_expand_resources[i])) *
+                  UINT64_C(0x100000001b3);
+   signature = (signature ^ (uint64_t)ctx->xfb_expand_release_count) *
+               UINT64_C(0x100000001b3);
+   for (unsigned i = 0; i < ctx->xfb_expand_release_count; ++i)
+      signature = (signature ^
+                   loong_res_identity(ctx->xfb_expand_releases[i])) *
+                  UINT64_C(0x100000001b3);
+   signature = (signature ^ (uint64_t)ctx->tight_expand_count) *
+               UINT64_C(0x100000001b3);
+   for (unsigned i = 0; i < ctx->tight_expand_count; ++i)
+      signature = (signature ^
+                   loong_res_identity(ctx->tight_expand_resources[i])) *
+                  UINT64_C(0x100000001b3);
+   signature = (signature ^ (uint64_t)ctx->tight_expand_release_count) *
+               UINT64_C(0x100000001b3);
+   for (unsigned i = 0; i < ctx->tight_expand_release_count; ++i)
+      signature = (signature ^
+                   loong_res_identity(ctx->tight_expand_releases[i])) *
+                  UINT64_C(0x100000001b3);
+   signature = (signature ^ loong_res_identity(ctx->xfb_index_resource)) *
                UINT64_C(0x100000001b3);
    signature = (signature ^ (uint64_t)draw_info->index_size) *
                UINT64_C(0x100000001b3);
-   signature = (signature ^ (uint64_t)(uintptr_t)draw_info->index.resource) *
+   signature = (signature ^ loong_res_identity(draw_info->index.resource)) *
                UINT64_C(0x100000001b3);
    signature = (signature ^ (uint64_t)ctx->pending_end_count) *
                UINT64_C(0x100000001b3);
    signature = (signature ^ (uint64_t)ctx->pending_partial_count) *
                UINT64_C(0x100000001b3);
    for (unsigned i = 0; i < ctx->pending_partial_count; ++i)
-      signature = (signature ^ (uint64_t)(uintptr_t)ctx->pending_partial[i]) *
+      signature = (signature ^ ctx->pending_partial[i]->va) *
                   UINT64_C(0x100000001b3);
    /*
     * Everything the block below registers has to be in this hash.  The
@@ -2012,8 +2111,7 @@ loong_draw_add_residency(struct loong_context *ctx,
     * and nothing keeps it alive: the application deletes it, the VA is
     * unmapped, and the queued draw fetches from a translation that no longer
     * exists (kernel: fault type 4, "an address nothing maps").  The set is
-    * bounded and pointers are all this needs, so hashing them costs a loop, not
-    * a submission.
+    * bounded, so hashing it costs a loop, not a submission.
     */
    {
       static const enum mesa_shader_stage stages[3] = {
@@ -2035,28 +2133,29 @@ loong_draw_add_residency(struct loong_context *ctx,
                signature = (signature ^ (uint64_t)(uintptr_t)view) *
                            UINT64_C(0x100000001b3);
                signature = (signature ^
-                            (uint64_t)(uintptr_t)(view ? view->texture : NULL)) *
+                            loong_res_identity(view ? view->texture : NULL)) *
                            UINT64_C(0x100000001b3);
             }
          }
          if (prepared[s]->binary.info.uses_ubo) {
             for (unsigned slot = 0; slot < LOONG_MAX_UBO_BINDINGS; ++slot)
                signature = (signature ^
-                            (uint64_t)(uintptr_t)
-                               ctx->ubo_bindings[stages[s]][slot].buffer) *
+                            loong_res_identity(
+                               ctx->ubo_bindings[stages[s]][slot].buffer)) *
                            UINT64_C(0x100000001b3);
          }
          if (prepared[s]->binary.info.uses_ssbo) {
             for (unsigned slot = 0; slot < LOONG_MAX_SHADER_BUFFERS; ++slot)
                signature = (signature ^
-                            (uint64_t)(uintptr_t)
-                               ctx->ssbo_bindings[stages[s]][slot].buffer) *
+                            loong_res_identity(
+                               ctx->ssbo_bindings[stages[s]][slot].buffer)) *
                            UINT64_C(0x100000001b3);
          }
       }
    }
-   if (ctx->residency_signature_valid && ctx->batch_bo_count &&
-       ctx->residency_signature == signature)
+   if (ctx->residency_signature_valid &&
+       ctx->residency_signature == signature &&
+       ctx->residency_epoch == ctx->batch_bo_epoch)
       return true;
    bool residency_ok =
       loong_batch_add_bo(ctx, ctx->prepared_vs->upload.bo) &&
@@ -2064,7 +2163,11 @@ loong_draw_add_residency(struct loong_context *ctx,
        loong_batch_add_bo(ctx, ctx->prepared_gs->upload.bo)) &&
       loong_batch_add_bo(ctx, ctx->prepared_fs->upload.bo) &&
       loong_batch_add_bo(ctx, ctx->argument_bo) &&
-      loong_batch_add_bo(ctx, screen->border_color_bo);
+      loong_batch_add_bo(ctx, screen->border_color_bo) &&
+      /* The descriptor of an absent UBO/SSBO binding is not empty: it points
+       * at this scratch range (loong_context.h, null_buffer_bo), so the shader
+       * dereferences it and the submission has to name it. */
+      (!ctx->null_buffer_bo || loong_batch_add_bo(ctx, ctx->null_buffer_bo));
    if (ctx->xfb_index_active && ctx->xfb_index_resource)
       residency_ok &= loong_batch_add_resource(ctx, ctx->xfb_index_resource);
    for (unsigned i = 0; i < ctx->framebuffer.nr_cbufs; ++i) {
@@ -2267,6 +2370,14 @@ loong_draw_add_residency(struct loong_context *ctx,
       residency_ok &= loong_batch_add_resource(
          ctx, draw_info->index.resource);
    }
+   /* The query packets ride this draw's record: the end and partial samples
+    * always, and a begin sample that was still queued when the record was built
+    * (loong_draw_vbo appends them next to the state block).  Every one of them
+    * names the query's GPU address, so the query buffer belongs in the list
+    * exactly like the buffers the state block names. */
+   for (unsigned i = 0; i < ctx->pending_begin_count; i++) {
+      residency_ok &= loong_batch_add_bo(ctx, ctx->pending_begin[i]->bo);
+   }
    for (unsigned i = 0; i < ctx->pending_end_count; i++) {
       residency_ok &= loong_batch_add_bo(ctx, ctx->pending_end[i]->bo);
    }
@@ -2276,6 +2387,7 @@ loong_draw_add_residency(struct loong_context *ctx,
    loong_draw_trace_texture_mask(ctx);
    if (residency_ok) {
       ctx->residency_signature = signature;
+      ctx->residency_epoch = ctx->batch_bo_epoch;
       ctx->residency_signature_valid = true;
    } else {
       ctx->residency_signature_valid = false;
