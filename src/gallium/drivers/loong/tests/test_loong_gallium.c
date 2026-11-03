@@ -3565,8 +3565,8 @@ main(void)
                4 * (3 * LOONG_BATCH_STATE_DWORDS + LOONG_BATCH_TAIL_DWORDS) &&
             mock.last_ib_size >=
                4 * (LOONG_BATCH_STATE_DWORDS + 2 * 2 + LOONG_BATCH_TAIL_DWORDS) &&
-            mock.last_residency_count == 13,
-         "draw submits one bounded IB with seven resident BOs and a hard fence wait");
+            mock.last_residency_count == 14,
+         "draw submits one bounded IB with fourteen resident BOs and a hard fence wait");
    submits += 1;
    fence_waits += 1;
    /* The batch's first record is the full-block envelope (header, all 512
@@ -3743,7 +3743,7 @@ main(void)
     * own meta draw.  This draw only appends to the next batch. */
    CHECK(mock.submits == submits &&
             loong_context(ctx)->batch_dwords != 0 &&
-            loong_context(ctx)->batch_bo_count == 8 &&
+            loong_context(ctx)->batch_bo_count == 9 &&
             loong_context(ctx)->batch_resource_count == 4,
          "MRT2 submission keeps both color BOs resident");
 
@@ -5095,7 +5095,7 @@ main(void)
                                    LOONG_ARGUMENT_RESOURCE_DESCRIPTOR_OFFSET); \
 } while (0)
    CHECK(mock.submits == descriptor_read_submits + 1 &&
-            mock.last_residency_count == 10 &&
+            mock.last_residency_count == 11 &&
             LG200_BUFFER_DESCRIPTOR_unpack(vs_constant_words,
                                            &vs_constant_descriptor) &&
             LG200_BUFFER_DESCRIPTOR_unpack(fs_constant_words,
@@ -5515,7 +5515,7 @@ main(void)
     * hardware samples, and storing the colour as a float4 at the entry base as
     * well would clobber a neighbouring entry. */
    CHECK(border_sampler && mock.submits == border_submits + 1 &&
-            mock.last_residency_count == 10 &&
+            mock.last_residency_count == 11 &&
             mock.last_ib[0] == UINT32_C(0x00000f04) &&
             /* The texel area at +0x20 carries the sampled view's storage
              * texel: the hardware samples the entry as a texel of the view
@@ -5647,7 +5647,7 @@ main(void)
    struct LG200_IMAGE_DESCRIPTOR stipple_image = {0};
    struct LG200_SAMPLER_DESCRIPTOR stipple_sampler = {0};
    CHECK(stipple_rasterizer && mock.submits == stipple_submits + 1 &&
-            mock.last_residency_count == 9 && loong->prepared_fs &&
+            mock.last_residency_count == 10 && loong->prepared_fs &&
             loong->prepared_fs->key.polygon_stipple &&
             loong->prepared_fs->binary.info.uses_texture &&
             loong->prepared_fs->binary.info.uses_discard &&
@@ -5683,7 +5683,7 @@ main(void)
    REFRESH_ARG_WORDS();
    CHECK(ssbo_fs && mock.submits == ssbo_submits + 1 &&
             loong->prepared_fs && loong->prepared_fs->binary.info.uses_ssbo &&
-            mock.last_residency_count == 9,
+            mock.last_residency_count == 10,
          "SSBO draw keeps the bound storage BO resident");
    ctx->set_shader_buffers(ctx, MESA_SHADER_FRAGMENT, 3, 1, NULL, 0);
    ctx->delete_fs_state(ctx, ssbo_fs);
