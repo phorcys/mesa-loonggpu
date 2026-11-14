@@ -1,0 +1,103 @@
+# Direct lat_ticks/tp_ticks rows are from the u-l-i-g LG200 CS microbench.
+# Rows with lat64/lat256 retain the original window representation.
+opcode	lat_template	lat64	lat256	lat256_spread	tp64	tp256	tp256_spread	lat_ticks	tp_ticks	source
+v_add_u32	dependency_chain	1821	3340	1	1545	2244	16
+v_sub_u32	dependency_chain	1803	3348	20	1538	2204	29
+v_mul_f32	dependency_chain	1871	3582	10	1517	2127	47
+v_and_b32	dependency_chain	1811	3341	364	1517	2048	47
+v_or_b32	dependency_chain	1809	3336	21	1517	2071	51
+v_xor_b32	dependency_chain	1809	3360	93	1517	2076	48
+v_min_f32	dependency_chain	1791	3342	30	1517	2073	26
+v_max_f32	dependency_chain	1805	3336	14	1517	2065	38
+v_add_f32	dependency_chain	1882	3593	26	1517	2121	64
+v_sub_f32	dependency_chain	1862	3607	67	1597	2103	38
+v_fma_f32	dependency_chain	1882	3593	99	1517	2123	72
+v_min_i32	dependency_chain	1798	3340	32	1517	2088	45
+v_max_i32	dependency_chain	1798	3344	15	1517	2091	376
+v_min_u32	dependency_chain	1815	3339	13	1517	2085	198
+v_max_u32	dependency_chain	1798	3345	12	1517	2066	211
+v_mul_i32	dependency_chain	1809	3348	20	1517	2088	48
+v_mul_u32	dependency_chain	1821	3336	5	1517	2076	62
+v_add_i32	dependency_chain	1811	3342	5	1538	2212	42
+v_floor_f32	dependency_chain	1803	3344	9	1517	2085	47
+v_ceil_f32	dependency_chain	1800	3347	68	1517	2097	94
+v_fract_f32	dependency_chain	1810	3347	28	1517	2100	108
+v_trunc_f32	dependency_chain	1805	3356	15	1553	2088	112
+v_rcp_f32	dependency_chain	2341	5598	16	1657	2729	5
+v_rsq_f32	dependency_chain	2338	5592	15	1686	2729	12
+v_sqrt_f32	dependency_chain	2348	5630	114	1669	2807	140
+v_sin_f32	dependency_chain	2353	5719	283	1672	2787	134
+v_cos_f32	dependency_chain	2377	5615	209	1686	2732	67
+v_cmp_lt_f32	window_bound	1517	1824	41	1517	1800	53
+v_cmp_eq_u32	window_bound	1641	1841	29	1517	1827	51
+v_mov_b32	window_bound	1517	1847	64	1517	1838	47
+s_add_u32	window_bound	1517	1890	125	1517	1875	56
+s_mul_i32	window_bound	1517	1899	42	1537	1858	41
+s_bfe_u32	window_bound	1517	1885	111	1517	1882	41
+s_bfm_b32	window_bound	1517	1899	161	1517	1897	62
+s_abs_i32	window_bound	1517	1877	79	1517	1875	31
+s_min_i32	window_bound	1517	1865	47	1517	1856	50
+s_max_i32	window_bound	1517	1894	41	1517	1882	64
+s_and_b32	window_bound	1517	1898	198	1517	1879	69
+s_or_b32	window_bound	1517	1870	28	1517	2062	245
+s_xor_b32	window_bound	1517	1900	47	1517	1860	35
+s_cmp_eq_u32	window_bound	1843	3365	62	1818	3377	19
+s_cmp_lt_i32	window_bound	1829	3381	54	1836	3362	12
+v_mov_imm_b32	window_bound							2.194	2.193	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_add_imm_u32	dependency_chain							8.001	3.070	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_mac_f32	dependency_chain							8.833	9.378	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_addc_u32	dependency_chain							7.869	7.994	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_cmp_imm_gt_u32	window_bound							2.016	2.071	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+load_sm_b32	window_bound							4.069	4.006	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+s_mov_b32	window_bound							2.444	2.252	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+s_add_i32	window_bound							1.957	2.248	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_select_b32	dependency_chain							7.951	3.062	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_sll_b32	dependency_chain							8.011	3.348	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+s_sll_b32	window_bound							2.140	2.257	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_interp_1_f32	window_bound							8.781	3.253	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_mad_i32	dependency_chain							7.984	3.201	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+s_andn2_b32	window_bound							2.190	2.253	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_pack_f16rtz_f32	dependency_chain							7.982	2.975	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_and_imm_b32	dependency_chain							7.886	3.069	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+s_add_imm_u32	window_bound							2.189	2.256	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_firstv2s_b32	window_bound							1.833	2.382	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_fcvt_f32_i32	dependency_chain							8.015	2.948	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_cmp_ge_u32	window_bound							2.002	2.222	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_fcvt_i32_f32	dependency_chain							7.992	2.964	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+s_mov_imm_b32	window_bound							1.795	1.874	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_cmp_imm_gt_f32	window_bound							2.008	2.078	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_fcvt_f32_u32	dependency_chain							7.839	3.064	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_cmp_lt_u32	window_bound							2.012	2.067	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_cmp_imm_eq_i32	window_bound							2.005	2.069	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+s_select_b32	window_bound							2.025	2.255	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+s_wqm_b32	window_bound							2.027	2.122	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+s_add_imm_i32	window_bound							1.953	2.241	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_cmp_imm_lg_i32	window_bound							2.009	2.073	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_cmp_lg_i32	window_bound							2.004	2.131	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_cmp_lt_i32	window_bound							1.902	1.819	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_xor_imm_b32	dependency_chain							7.989	3.238	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_mul_imm_i32	dependency_chain							8.237	2.845	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_fcvt_u32_f32	dependency_chain							7.886	3.186	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_or_imm_b32	dependency_chain							8.248	3.066	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_abs_f32	dependency_chain							7.982	2.943	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+s_cmp_imm_ne_u32	window_bound							7.990	7.916	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_sub_i32	dependency_chain							7.997	3.690	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_cmp_imm_le_f32	window_bound							2.007	2.072	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_mul_hi_u32	dependency_chain							7.994	2.934	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_cmp_gt_i32	window_bound							2.000	2.065	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_log2_f32	dependency_chain							16.783	5.618	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_exp2_f32	dependency_chain							16.985	5.530	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+s_srl_b32	window_bound							2.210	2.276	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_cmp_eq_i32	window_bound							1.897	1.939	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_cmp_ge_i32	window_bound							2.015	2.001	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_ineg_i32	dependency_chain							8.042	3.122	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_mul_hi_imm_u32	dependency_chain							7.987	2.938	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_not_b32	dependency_chain							7.994	3.072	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_cmp_imm_lt_f32	window_bound							2.013	2.075	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_ctz_u32	dependency_chain							8.002	3.070	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_bfe_u32	dependency_chain							7.993	3.069	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_srl_b32	dependency_chain							7.938	3.065	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_cmp_imm_ge_u32	window_bound							2.009	2.081	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+s_sub_i32	window_bound							2.072	2.269	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+v_cmp_imm_le_i32	window_bound							2.265	2.063	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
+s_cmp_imm_eq_i32	window_bound							8.242	7.998	u-l-i-g:code/lg200/gpu/build/cs_bench_results.tsv
