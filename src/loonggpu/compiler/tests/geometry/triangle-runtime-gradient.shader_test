@@ -1,0 +1,36 @@
+[require]
+GL COMPAT >= 3.2
+GLSL >= 1.50
+SIZE 250 250
+[vertex shader]
+#version 150 compatibility
+void main() { gl_Position=vec4(0,0,0,1); }
+[geometry shader]
+#version 150 compatibility
+layout(points) in;
+layout(triangle_strip,max_vertices=8) out;
+uniform vec4 a0;
+uniform vec4 a1;
+out vec4 x0;
+out vec4 x1;
+uniform int count;
+void main() { for(int i=0;i<count;i++) {
+float x=-1.0+float(i/2)*2.0/3.0;
+float y=float(i%2)*2.0-1.0;
+gl_Position=vec4(x,y,0,1);
+x0=a0+vec4(x,y,x,y)*0.125;
+x1=a1+vec4(x,y,x,y)*0.125;
+EmitVertex(); } }
+[fragment shader]
+#version 150 compatibility
+in vec4 x0;
+in vec4 x1;
+void main() { gl_FragColor=(x0+x1)/2.0; }
+[test]
+uniform vec4 a0 0.25 0.375 0.5 0.625
+uniform vec4 a1 0.3125 0.4375 0.5625 0.6875
+uniform int count 8
+draw arrays GL_POINTS 0 1
+probe rgba 30 30 0.18675 0.31174999999999997 0.43674999999999997 0.56175
+probe rgba 125 75 0.28175 0.35675 0.53175 0.60675
+probe rgba 220 220 0.37675000000000003 0.50175 0.62675 0.75175

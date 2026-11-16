@@ -1,0 +1,20 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) buffer Out { uint values[]; };
+
+/* Nested regions: the inner if splits the outer then mask, and the outer else
+ * keeps its own.  Every arm stores, so every level is a real branch. */
+void main() {
+   uvec2 id = gl_GlobalInvocationID.xy;
+   uint width = gl_NumWorkGroups.x * 8u;
+   uint index = id.y * width + id.x;
+   uint v = id.x * 16u + id.y;
+   if (v > 40u) {
+      if (v > 90u)
+         values[index] = 0x11u | (0x21u << 8) | (0x31u << 16);
+      else
+         values[index] = 0x12u | (0x22u << 8) | (0x32u << 16);
+   } else {
+      values[index] = 0x13u | (0x23u << 8) | (0x33u << 16);
+   }
+}

@@ -1,0 +1,5 @@
+file	stage	project	revision	upstream_path	sha256	license
+cts-concurrent-payload.comp	compute	VK-GL-CTS	5536edc4764ad63a74d054c1b6beb14cdc61ef05	external/vulkancts/data/vulkan/draw/ConcurrentPayload.comp	6fd760672b6dc46d37d5d97fbcb7cf88ad3ac8f5bd8b8533b27a0e304bf06c56	Apache-2.0
+cts-negate-data.comp	compute	VK-GL-CTS	5536edc4764ad63a74d054c1b6beb14cdc61ef05	external/vulkancts/data/vulkan/draw/NegateData.comp	5c2d6b234444decbcabb0a5a71d6c8139cb31313fa5f409e6f63f206e6673189	Apache-2.0
+vkcube.frag	fragment	Vulkan-Tools	1.4.341.0+dfsg1.orig (48a4bcb)	cube/cube.frag	98c12992e28dbd714be0b039449ac79ce0e3d99c98c197a7a296a9f18a57941d	Apache-2.0
+hailstone_xfb.vert	vertex	Piglit	c10a0731c9402a257477efc30346e6bfad11ee53	tests/spec/ext_transform_feedback/order.c	7e32ed0c731df2a6df649f4ea1fcc0c4caf09e8b559a80e0d41c07a4cb90f344	MIT

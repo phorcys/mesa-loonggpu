@@ -1,0 +1,17 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) buffer Out { uint values[]; };
+
+/* A divergent terminate: the lanes that take the first arm leave the shader
+ * from inside the region.  early_exit_ref.comp is the flag form. */
+void main() {
+   uvec2 id = gl_GlobalInvocationID.xy;
+   uint width = gl_NumWorkGroups.x * 8u;
+   uint index = id.y * width + id.x;
+   uint v = id.x * 16u + id.y;
+   if (v > 60u) {
+      values[index] = 0x55u | (0x66u << 8) | (0x77u << 16);
+      return;
+   }
+   values[index] = 0x10u | (0x20u << 8) | (0x30u << 16);
+}

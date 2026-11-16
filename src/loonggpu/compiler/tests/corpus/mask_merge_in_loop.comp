@@ -1,0 +1,36 @@
+#version 450
+/* A per-lane divergence inside a runtime-trip-count loop whose exit is a
+ * conditional branch at the head, followed by another divergent region after
+ * the loop.  The region head after the loop has to name the mask of the region
+ * it is nested in; naming the loop body's parent copy instead leaves a mask
+ * read with no dominating definition on the loop-exit edge (llama.cpp's
+ * rms_norm_mul_f32: "t1 is read in block 16 with no dominating definition"). */
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Data { float values[]; };
+shared float sdata[64];
+
+void main()
+{
+   uint tid = gl_LocalInvocationIndex;
+   uint n = uint(values[64]);
+   uint i = 0u;
+   float acc = 0.0;
+   while (i < n) {
+      float v = values[tid + i];
+      if (v > 0.0) {
+         values[tid] = v;
+         acc += v;
+      } else {
+         values[tid + 64u] = -v;
+         acc -= v;
+      }
+      i = i + 1u;
+   }
+   sdata[tid] = acc;
+   barrier();
+   if (sdata[tid] > 4.0) {
+      values[tid] = sdata[tid];
+   } else {
+      values[tid + 64u] = -sdata[tid];
+   }
+}

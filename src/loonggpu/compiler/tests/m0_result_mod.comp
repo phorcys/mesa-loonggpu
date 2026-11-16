@@ -1,0 +1,13 @@
+#version 450
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) buffer Data { uint words[]; };
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    float x = uintBitsToFloat(words[i]);
+    float y = uintBitsToFloat(words[32 + i]);
+    float result = (x + y) * FACTOR;
+#if CLAMP
+    result = clamp(result, 0.0, 1.0);
+#endif
+    words[i] = floatBitsToUint(result);
+}

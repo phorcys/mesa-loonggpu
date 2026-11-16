@@ -1,0 +1,19 @@
+#version 450
+// M4 acceptance shape: an if/else whose arms both write memory, so the front end
+// cannot turn the merge into a select.  A value is carried out of the merge, so
+// the selector has to build a phi for it (LCO_DUMP_PASS_IR=select shows it).
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer B { uint data[]; };
+void main() {
+   uint i = gl_GlobalInvocationID.x;
+   uint v = data[i];
+   uint r;
+   if (v > 10u) {
+      data[i] = v + 1u;
+      r = v * 3u;
+   } else {
+      data[i] = v - 1u;
+      r = v + 7u;
+   }
+   data[i + 64u] = r;
+}

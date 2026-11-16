@@ -1,0 +1,22 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) buffer Out { uint values[]; };
+
+/* The control for per_lane_break: the break point is read from
+ * gl_NumWorkGroups.x, a wave-uniform scalar, so every lane stops on the same
+ * iteration and the loop must take a real branch instead of narrowing a mask.
+ * (A literal "i == 2" is constant-folded and the loop is unrolled away before
+ * selection, which is why the bound comes from the launch.) */
+void main() {
+   uvec2 id = gl_GlobalInvocationID.xy;
+   uint width = gl_NumWorkGroups.x * 8u;
+   uint index = id.y * width + id.x;
+   uint n = 3u + (id.x & 3u) + (id.y & 1u);
+   uint acc = id.x * 16u + id.y;
+   for (uint i = 0u; i < n; ++i) {
+      if (i == gl_NumWorkGroups.x)
+         break;
+      acc = acc * 5u + 3u;
+   }
+   values[index] = acc;
+}

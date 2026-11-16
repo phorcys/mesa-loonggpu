@@ -1,0 +1,23 @@
+#version 450
+layout(location = 0) out vec4 o_color;
+
+void main()
+{
+    vec2 frag = gl_FragCoord.xy;
+    highp vec4 coords = vec4(frag.x / 64.0, frag.y / 64.0,
+                             fract(frag.x * 0.13 + frag.y * 0.29), 0.9);
+    int s = int(floor(coords.z * 1.5 + 2.0));
+    highp vec3 res = vec3(0.0);
+    highp vec4 tmp = coords;
+    if (s == 0) {
+        res = coords.xyz;
+    } else if (s == 1) {
+        res = coords.wzy;
+    } else if (s == 2) {
+        tmp = coords.yzwx;
+        res = vec3(tmp);
+    } else {
+        res = tmp.zyx;
+    }
+    o_color = vec4(res, 1.0);
+}

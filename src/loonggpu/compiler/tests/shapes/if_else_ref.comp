@@ -1,0 +1,15 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) buffer Out { uint values[]; };
+
+/* The reference for if_else.comp: one store, the value selected by a compare,
+ * so no divergent control flow is involved. */
+void main() {
+   uvec2 id = gl_GlobalInvocationID.xy;
+   uint width = gl_NumWorkGroups.x * 8u;
+   uint index = id.y * width + id.x;
+   uint v = id.x * 16u + id.y;
+   uint hi = ((v + 1u) & 0xffu) | (0x40u << 8) | (0x10u << 16);
+   uint lo = ((v + 2u) & 0xffu) | (0x80u << 8) | (0x20u << 16);
+   values[index] = v > 60u ? hi : lo;
+}

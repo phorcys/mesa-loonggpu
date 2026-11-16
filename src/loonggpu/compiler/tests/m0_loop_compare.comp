@@ -1,0 +1,17 @@
+#version 450
+layout(local_size_x=8, local_size_y=8) in;
+layout(std430, binding=0) buffer B { uint data[]; };
+void main() {
+   uint id = gl_LocalInvocationIndex;
+   uint x = data[id];
+   uint kind = x & 3u;
+   float f = uintBitsToFloat(0x1fc00000u + (kind << 29u));
+   uvec2 acc = uvec2(x, id);
+   for (uint i = 0u; i < 3u + (x & 7u); ++i) {
+      if (f > 0.5)
+         break;
+      acc = acc * 5u + uvec2(3u, 7u);
+   }
+   data[id] = acc.x;
+   data[64u + id] = acc.y;
+}

@@ -1,0 +1,23 @@
+#version 450
+/* S1 s1-phi-swap: the loop latch carries a swap chain.
+ *
+ * Two values are exchanged every iteration, so the latch's parallel copy is a
+ * cycle (a,b) -> (b,a) and not a set of independent moves.  lower-phis turns
+ * that cycle into the p_copy chain in BB0/BB4 (see
+ * analysis/lco_v2/evidence/s1-phi-swap/dump.txt); a pass that removed one leg
+ * as a copy of the other turned the swap into a duplicate and the sum below
+ * into 2*b.  The trip count is data dependent (it reads the buffer), so the
+ * loop cannot be unrolled or closed by the analyzer - the latch stays.
+ *
+ * tests/test_lco.c (test_s1_phi_swap_latch) pins the same shape at the IR
+ * level; this file pins the front-end/lowering path that produces it. */
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer B { uint v; };
+void main() {
+   uint a = 1u, b = 2u;
+   uint n = v;
+   for (uint i = 0u; i < n; ++i) {
+      uint t = a; a = b; b = t;
+   }
+   v = a + b;
+}

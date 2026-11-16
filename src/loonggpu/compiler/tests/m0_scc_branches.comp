@@ -1,0 +1,10 @@
+#version 450
+layout(local_size_x=8) in;
+layout(binding=0,std430) buffer Buffer { uint data[]; };
+void main() {
+   uint group = gl_WorkGroupID.x, i = gl_GlobalInvocationID.x;
+   if (group < 3u) atomicAdd(data[i], 11u);
+   if (group == 5u) atomicAdd(data[i], 13u);
+   if (group >= 6u) atomicAdd(data[i], 17u);
+   if (group < 3u) atomicAdd(data[i], 19u);
+}

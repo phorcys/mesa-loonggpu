@@ -1,0 +1,22 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer B { uint data[]; };
+void main() {
+   uint i = gl_GlobalInvocationID.x;
+   uint v = data[i];
+   uint r;
+   if (v > 3u) {
+      data[i] = v;
+      if (v > 9u) {
+         data[i + 1u] = v;
+         r = v * 2u;
+      } else {
+         data[i + 2u] = v;
+         r = v + 5u;
+      }
+   } else {
+      data[i + 3u] = v;
+      r = v ^ 0x55u;
+   }
+   data[i + 64u] = r;
+}

@@ -1,0 +1,138 @@
+#version 450
+
+/* 40 nested data-dependent regions: every enclosing region keeps its
+ * execution mask live at the innermost store, so the program needs 40 live
+ * lane-mask values at once.  That is far past the four predicate registers
+ * the hardware has and past the eleven-plus slots the old window reserved, so
+ * this is the mask spill path under real pressure: the emission falls back to
+ * per-use registers and, above the scalar file, the lane-mask spill parks
+ * values in LDS.  Every arm stores, otherwise the regions would be
+ * if-converted into selects and the mask stack would never exist. */
+layout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;
+layout(std430, binding = 0) buffer Data { uint values[]; };
+
+void main()
+{
+   uint i = gl_GlobalInvocationID.x;
+   uint v = values[i];
+   if (v > 1u) {
+      values[i] = v + 1u;
+      if (v > 2u) {
+         values[i] = v + 2u;
+         if (v > 3u) {
+            values[i] = v + 3u;
+            if (v > 4u) {
+               values[i] = v + 4u;
+               if (v > 5u) {
+                  values[i] = v + 5u;
+                  if (v > 6u) {
+                     values[i] = v + 6u;
+                     if (v > 7u) {
+                        values[i] = v + 7u;
+                        if (v > 8u) {
+                           values[i] = v + 8u;
+                           if (v > 9u) {
+                              values[i] = v + 9u;
+                              if (v > 10u) {
+                                 values[i] = v + 10u;
+                                 if (v > 11u) {
+                                    values[i] = v + 11u;
+                                    if (v > 12u) {
+                                       values[i] = v + 12u;
+                                       if (v > 13u) {
+                                          values[i] = v + 13u;
+                                          if (v > 14u) {
+                                             values[i] = v + 14u;
+                                             if (v > 15u) {
+                                                values[i] = v + 15u;
+                                                if (v > 16u) {
+                                                   values[i] = v + 16u;
+                                                   if (v > 17u) {
+                                                      values[i] = v + 17u;
+                                                      if (v > 18u) {
+                                                         values[i] = v + 18u;
+                                                         if (v > 19u) {
+                                                            values[i] = v + 19u;
+                                                            if (v > 20u) {
+                                                               values[i] = v + 20u;
+                                                               if (v > 21u) {
+                                                                  values[i] = v + 21u;
+                                                                  if (v > 22u) {
+                                                                     values[i] = v + 22u;
+                                                                     if (v > 23u) {
+                                                                        values[i] = v + 23u;
+                                                                        if (v > 24u) {
+                                                                           values[i] = v + 24u;
+                                                                           if (v > 25u) {
+                                                                              values[i] = v + 25u;
+                                                                              if (v > 26u) {
+                                                                                 values[i] = v + 26u;
+                                                                                 if (v > 27u) {
+                                                                                    values[i] = v + 27u;
+                                                                                    if (v > 28u) {
+                                                                                       values[i] = v + 28u;
+                                                                                       if (v > 29u) {
+                                                                                          values[i] = v + 29u;
+                                                                                          if (v > 30u) {
+                                                                                             values[i] = v + 30u;
+                                                                                             if (v > 31u) {
+                                                                                                values[i] = v + 31u;
+                                                                                                if (v > 32u) {
+                                                                                                   values[i] = v + 32u;
+                                                                                                   if (v > 33u) {
+                                                                                                      values[i] = v + 33u;
+                                                                                                      if (v > 34u) {
+                                                                                                         values[i] = v + 34u;
+                                                                                                         if (v > 35u) {
+                                                                                                            values[i] = v + 35u;
+                                                                                                            if (v > 36u) {
+                                                                                                               values[i] = v + 36u;
+                                                                                                               if (v > 37u) {
+                                                                                                                  values[i] = v + 37u;
+                                                                                                                  if (v > 38u) {
+                                                                                                                     values[i] = v + 38u;
+                                                                                                                     if (v > 39u) {
+                                                                                                                        values[i] = v + 39u;
+                                                                                                                        if (v > 40u) {
+                                                                                                                           values[i] = v + 40u;
+                                                                                                                        }
+                                                                                                                     }
+                                                                                                                  }
+                                                                                                               }
+                                                                                                            }
+                                                                                                         }
+                                                                                                      }
+                                                                                                   }
+                                                                                                }
+                                                                                             }
+                                                                                          }
+                                                                                       }
+                                                                                    }
+                                                                                 }
+                                                                              }
+                                                                           }
+                                                                        }
+                                                                     }
+                                                                  }
+                                                               }
+                                                            }
+                                                         }
+                                                      }
+                                                   }
+                                                }
+                                             }
+                                          }
+                                       }
+                                    }
+                                 }
+                              }
+                           }
+                        }
+                     }
+                  }
+               }
+            }
+         }
+      }
+   }
+}

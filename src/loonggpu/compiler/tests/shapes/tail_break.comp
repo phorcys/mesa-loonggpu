@@ -1,0 +1,21 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) buffer Out { uint values[]; };
+
+/* The break is the last statement of the body: there is no work after it in the
+ * same iteration, but there is code after the loop, so the lanes that broke
+ * must reach the exit with their own accumulator and the others must keep
+ * iterating.  tail_break_ref.comp is the flag form. */
+void main() {
+   uvec2 id = gl_GlobalInvocationID.xy;
+   uint width = gl_NumWorkGroups.x * 8u;
+   uint index = id.y * width + id.x;
+   uint n = 3u + (id.x & 3u) + (id.y & 1u);
+   uint acc = id.x * 16u + id.y;
+   for (uint i = 0u; i < n; ++i) {
+      acc = acc * 5u + 3u;
+      if (acc > 250u)
+         break;
+   }
+   values[index] = acc;
+}

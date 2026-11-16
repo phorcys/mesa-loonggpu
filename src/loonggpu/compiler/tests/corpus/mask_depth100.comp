@@ -1,0 +1,331 @@
+
+#version 450
+/* 100 nested data-dependent regions: every enclosing region keeps its
+ * execution mask live at the innermost store, so the program needs 100 live
+ * lane-mask values at once.  That is far past the four predicate registers the
+ * hardware has and past the eleven-plus slots the old window reserved, so this
+ * is the mask spill path under real pressure: the emission falls back to
+ * per-use registers and, above the scalar file, the lane-mask spill parks
+ * values in LDS.  Every arm stores, otherwise the regions would be
+ * if-converted into selects and the mask stack would never exist.
+ *
+ * This is the shader that found two spill defects (WORKLOG round 41):
+ *   - a mask whose only read is the branch that closes its region was
+ *     invisible to the spill's read scan, because the terminator is detached
+ *     while the block is rewritten; nothing could be parked, so 88 masks stayed
+ *     in the scalar file and the allocator refused a four-slot descriptor
+ *     tuple with seven free slots and no aligned run of four
+ *     (lco_ir_spill_reload_uses now takes the detached terminator);
+ *   - the proactive spill's capacity is the scalar file minus the driver
+ *     window, which assumes nothing else is live, so it parked nothing and the
+ *     refusal had no retry channel (lco_pass_regalloc_mask_retry now lowers the
+ *     capacity a step at a time, driven by lco_ra_demand).
+ * It compiles to 100 SGPR / 8 VGPR / 1274 instructions. */
+layout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;
+layout(std430, binding = 0) buffer Data { uint values[]; };
+
+void main()
+{
+   uint i = gl_GlobalInvocationID.x;
+   uint v = values[i];
+   if (v > 1u) {
+      values[i] = v + 1u;
+      if (v > 2u) {
+         values[i] = v + 2u;
+         if (v > 3u) {
+            values[i] = v + 3u;
+            if (v > 4u) {
+               values[i] = v + 4u;
+               if (v > 5u) {
+                  values[i] = v + 5u;
+                  if (v > 6u) {
+                     values[i] = v + 6u;
+                     if (v > 7u) {
+                        values[i] = v + 7u;
+                        if (v > 8u) {
+                           values[i] = v + 8u;
+                           if (v > 9u) {
+                              values[i] = v + 9u;
+                              if (v > 10u) {
+                                 values[i] = v + 10u;
+                                 if (v > 11u) {
+                                    values[i] = v + 11u;
+                                    if (v > 12u) {
+                                       values[i] = v + 12u;
+                                       if (v > 13u) {
+                                          values[i] = v + 13u;
+                                          if (v > 14u) {
+                                             values[i] = v + 14u;
+                                             if (v > 15u) {
+                                                values[i] = v + 15u;
+                                                if (v > 16u) {
+                                                   values[i] = v + 16u;
+                                                   if (v > 17u) {
+                                                      values[i] = v + 17u;
+                                                      if (v > 18u) {
+                                                         values[i] = v + 18u;
+                                                         if (v > 19u) {
+                                                            values[i] = v + 19u;
+                                                            if (v > 20u) {
+                                                               values[i] = v + 20u;
+                                                               if (v > 21u) {
+                                                                  values[i] = v + 21u;
+                                                                  if (v > 22u) {
+                                                                     values[i] = v + 22u;
+                                                                     if (v > 23u) {
+                                                                        values[i] = v + 23u;
+                                                                        if (v > 24u) {
+                                                                           values[i] = v + 24u;
+                                                                           if (v > 25u) {
+                                                                              values[i] = v + 25u;
+                                                                              if (v > 26u) {
+                                                                                 values[i] = v + 26u;
+                                                                                 if (v > 27u) {
+                                                                                    values[i] = v + 27u;
+                                                                                    if (v > 28u) {
+                                                                                       values[i] = v + 28u;
+                                                                                       if (v > 29u) {
+                                                                                          values[i] = v + 29u;
+                                                                                          if (v > 30u) {
+                                                                                             values[i] = v + 30u;
+                                                                                             if (v > 31u) {
+                                                                                                values[i] = v + 31u;
+                                                                                                if (v > 32u) {
+                                                                                                   values[i] = v + 32u;
+                                                                                                   if (v > 33u) {
+                                                                                                      values[i] = v + 33u;
+                                                                                                      if (v > 34u) {
+                                                                                                         values[i] = v + 34u;
+                                                                                                         if (v > 35u) {
+                                                                                                            values[i] = v + 35u;
+                                                                                                            if (v > 36u) {
+                                                                                                               values[i] = v + 36u;
+                                                                                                               if (v > 37u) {
+                                                                                                                  values[i] = v + 37u;
+                                                                                                                  if (v > 38u) {
+                                                                                                                     values[i] = v + 38u;
+                                                                                                                     if (v > 39u) {
+                                                                                                                        values[i] = v + 39u;
+                                                                                                                        if (v > 40u) {
+                                                                                                                           values[i] = v + 40u;
+                                                                                                                           if (v > 41u) {
+                                                                                                                              values[i] = v + 41u;
+                                                                                                                              if (v > 42u) {
+                                                                                                                                 values[i] = v + 42u;
+                                                                                                                                 if (v > 43u) {
+                                                                                                                                    values[i] = v + 43u;
+                                                                                                                                    if (v > 44u) {
+                                                                                                                                       values[i] = v + 44u;
+                                                                                                                                       if (v > 45u) {
+                                                                                                                                          values[i] = v + 45u;
+                                                                                                                                          if (v > 46u) {
+                                                                                                                                             values[i] = v + 46u;
+                                                                                                                                             if (v > 47u) {
+                                                                                                                                                values[i] = v + 47u;
+                                                                                                                                                if (v > 48u) {
+                                                                                                                                                   values[i] = v + 48u;
+                                                                                                                                                   if (v > 49u) {
+                                                                                                                                                      values[i] = v + 49u;
+                                                                                                                                                      if (v > 50u) {
+                                                                                                                                                         values[i] = v + 50u;
+                                                                                                                                                         if (v > 51u) {
+                                                                                                                                                            values[i] = v + 51u;
+                                                                                                                                                            if (v > 52u) {
+                                                                                                                                                               values[i] = v + 52u;
+                                                                                                                                                               if (v > 53u) {
+                                                                                                                                                                  values[i] = v + 53u;
+                                                                                                                                                                  if (v > 54u) {
+                                                                                                                                                                     values[i] = v + 54u;
+                                                                                                                                                                     if (v > 55u) {
+                                                                                                                                                                        values[i] = v + 55u;
+                                                                                                                                                                        if (v > 56u) {
+                                                                                                                                                                           values[i] = v + 56u;
+                                                                                                                                                                           if (v > 57u) {
+                                                                                                                                                                              values[i] = v + 57u;
+                                                                                                                                                                              if (v > 58u) {
+                                                                                                                                                                                 values[i] = v + 58u;
+                                                                                                                                                                                 if (v > 59u) {
+                                                                                                                                                                                    values[i] = v + 59u;
+                                                                                                                                                                                    if (v > 60u) {
+                                                                                                                                                                                       values[i] = v + 60u;
+                                                                                                                                                                                       if (v > 61u) {
+                                                                                                                                                                                          values[i] = v + 61u;
+                                                                                                                                                                                          if (v > 62u) {
+                                                                                                                                                                                             values[i] = v + 62u;
+                                                                                                                                                                                             if (v > 63u) {
+                                                                                                                                                                                                values[i] = v + 63u;
+                                                                                                                                                                                                if (v > 64u) {
+                                                                                                                                                                                                   values[i] = v + 64u;
+                                                                                                                                                                                                   if (v > 65u) {
+                                                                                                                                                                                                      values[i] = v + 65u;
+                                                                                                                                                                                                      if (v > 66u) {
+                                                                                                                                                                                                         values[i] = v + 66u;
+                                                                                                                                                                                                         if (v > 67u) {
+                                                                                                                                                                                                            values[i] = v + 67u;
+                                                                                                                                                                                                            if (v > 68u) {
+                                                                                                                                                                                                               values[i] = v + 68u;
+                                                                                                                                                                                                               if (v > 69u) {
+                                                                                                                                                                                                                  values[i] = v + 69u;
+                                                                                                                                                                                                                  if (v > 70u) {
+                                                                                                                                                                                                                     values[i] = v + 70u;
+                                                                                                                                                                                                                     if (v > 71u) {
+                                                                                                                                                                                                                        values[i] = v + 71u;
+                                                                                                                                                                                                                        if (v > 72u) {
+                                                                                                                                                                                                                           values[i] = v + 72u;
+                                                                                                                                                                                                                           if (v > 73u) {
+                                                                                                                                                                                                                              values[i] = v + 73u;
+                                                                                                                                                                                                                              if (v > 74u) {
+                                                                                                                                                                                                                                 values[i] = v + 74u;
+                                                                                                                                                                                                                                 if (v > 75u) {
+                                                                                                                                                                                                                                    values[i] = v + 75u;
+                                                                                                                                                                                                                                    if (v > 76u) {
+                                                                                                                                                                                                                                       values[i] = v + 76u;
+                                                                                                                                                                                                                                       if (v > 77u) {
+                                                                                                                                                                                                                                          values[i] = v + 77u;
+                                                                                                                                                                                                                                          if (v > 78u) {
+                                                                                                                                                                                                                                             values[i] = v + 78u;
+                                                                                                                                                                                                                                             if (v > 79u) {
+                                                                                                                                                                                                                                                values[i] = v + 79u;
+                                                                                                                                                                                                                                                if (v > 80u) {
+                                                                                                                                                                                                                                                   values[i] = v + 80u;
+                                                                                                                                                                                                                                                   if (v > 81u) {
+                                                                                                                                                                                                                                                      values[i] = v + 81u;
+                                                                                                                                                                                                                                                      if (v > 82u) {
+                                                                                                                                                                                                                                                         values[i] = v + 82u;
+                                                                                                                                                                                                                                                         if (v > 83u) {
+                                                                                                                                                                                                                                                            values[i] = v + 83u;
+                                                                                                                                                                                                                                                            if (v > 84u) {
+                                                                                                                                                                                                                                                               values[i] = v + 84u;
+                                                                                                                                                                                                                                                               if (v > 85u) {
+                                                                                                                                                                                                                                                                  values[i] = v + 85u;
+                                                                                                                                                                                                                                                                  if (v > 86u) {
+                                                                                                                                                                                                                                                                     values[i] = v + 86u;
+                                                                                                                                                                                                                                                                     if (v > 87u) {
+                                                                                                                                                                                                                                                                        values[i] = v + 87u;
+                                                                                                                                                                                                                                                                        if (v > 88u) {
+                                                                                                                                                                                                                                                                           values[i] = v + 88u;
+                                                                                                                                                                                                                                                                           if (v > 89u) {
+                                                                                                                                                                                                                                                                              values[i] = v + 89u;
+                                                                                                                                                                                                                                                                              if (v > 90u) {
+                                                                                                                                                                                                                                                                                 values[i] = v + 90u;
+                                                                                                                                                                                                                                                                                 if (v > 91u) {
+                                                                                                                                                                                                                                                                                    values[i] = v + 91u;
+                                                                                                                                                                                                                                                                                    if (v > 92u) {
+                                                                                                                                                                                                                                                                                       values[i] = v + 92u;
+                                                                                                                                                                                                                                                                                       if (v > 93u) {
+                                                                                                                                                                                                                                                                                          values[i] = v + 93u;
+                                                                                                                                                                                                                                                                                          if (v > 94u) {
+                                                                                                                                                                                                                                                                                             values[i] = v + 94u;
+                                                                                                                                                                                                                                                                                             if (v > 95u) {
+                                                                                                                                                                                                                                                                                                values[i] = v + 95u;
+                                                                                                                                                                                                                                                                                                if (v > 96u) {
+                                                                                                                                                                                                                                                                                                   values[i] = v + 96u;
+                                                                                                                                                                                                                                                                                                   if (v > 97u) {
+                                                                                                                                                                                                                                                                                                      values[i] = v + 97u;
+                                                                                                                                                                                                                                                                                                      if (v > 98u) {
+                                                                                                                                                                                                                                                                                                         values[i] = v + 98u;
+                                                                                                                                                                                                                                                                                                         if (v > 99u) {
+                                                                                                                                                                                                                                                                                                            values[i] = v + 99u;
+                                                                                                                                                                                                                                                                                                            if (v > 100u) {
+                                                                                                                                                                                                                                                                                                               values[i] = v + 100u;
+                                                                                                                                                                                                                                                                                                            }
+                                                                                                                                                                                                                                                                                                         }
+                                                                                                                                                                                                                                                                                                      }
+                                                                                                                                                                                                                                                                                                   }
+                                                                                                                                                                                                                                                                                                }
+                                                                                                                                                                                                                                                                                             }
+                                                                                                                                                                                                                                                                                          }
+                                                                                                                                                                                                                                                                                       }
+                                                                                                                                                                                                                                                                                    }
+                                                                                                                                                                                                                                                                                 }
+                                                                                                                                                                                                                                                                              }
+                                                                                                                                                                                                                                                                           }
+                                                                                                                                                                                                                                                                        }
+                                                                                                                                                                                                                                                                     }
+                                                                                                                                                                                                                                                                  }
+                                                                                                                                                                                                                                                               }
+                                                                                                                                                                                                                                                            }
+                                                                                                                                                                                                                                                         }
+                                                                                                                                                                                                                                                      }
+                                                                                                                                                                                                                                                   }
+                                                                                                                                                                                                                                                }
+                                                                                                                                                                                                                                             }
+                                                                                                                                                                                                                                          }
+                                                                                                                                                                                                                                       }
+                                                                                                                                                                                                                                    }
+                                                                                                                                                                                                                                 }
+                                                                                                                                                                                                                              }
+                                                                                                                                                                                                                           }
+                                                                                                                                                                                                                        }
+                                                                                                                                                                                                                     }
+                                                                                                                                                                                                                  }
+                                                                                                                                                                                                               }
+                                                                                                                                                                                                            }
+                                                                                                                                                                                                         }
+                                                                                                                                                                                                      }
+                                                                                                                                                                                                   }
+                                                                                                                                                                                                }
+                                                                                                                                                                                             }
+                                                                                                                                                                                          }
+                                                                                                                                                                                       }
+                                                                                                                                                                                    }
+                                                                                                                                                                                 }
+                                                                                                                                                                              }
+                                                                                                                                                                           }
+                                                                                                                                                                        }
+                                                                                                                                                                     }
+                                                                                                                                                                  }
+                                                                                                                                                               }
+                                                                                                                                                            }
+                                                                                                                                                         }
+                                                                                                                                                      }
+                                                                                                                                                   }
+                                                                                                                                                }
+                                                                                                                                             }
+                                                                                                                                          }
+                                                                                                                                       }
+                                                                                                                                    }
+                                                                                                                                 }
+                                                                                                                              }
+                                                                                                                           }
+                                                                                                                        }
+                                                                                                                     }
+                                                                                                                  }
+                                                                                                               }
+                                                                                                            }
+                                                                                                         }
+                                                                                                      }
+                                                                                                   }
+                                                                                                }
+                                                                                             }
+                                                                                          }
+                                                                                       }
+                                                                                    }
+                                                                                 }
+                                                                              }
+                                                                           }
+                                                                        }
+                                                                     }
+                                                                  }
+                                                               }
+                                                            }
+                                                         }
+                                                      }
+                                                   }
+                                                }
+                                             }
+                                          }
+                                       }
+                                    }
+                                 }
+                              }
+                           }
+                        }
+                     }
+                  }
+               }
+            }
+         }
+      }
+   }
+}

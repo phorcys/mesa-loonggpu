@@ -1,0 +1,19 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) buffer Out { uint values[]; };
+
+/* The reference for never_break.comp: the same arithmetic as a while loop with
+ * an explicit counter, no for and no break. */
+void main() {
+   uvec2 id = gl_GlobalInvocationID.xy;
+   uint width = gl_NumWorkGroups.x * 8u;
+   uint index = id.y * width + id.x;
+   uint n = 3u + (id.x & 3u) + (id.y & 1u);
+   uint acc = id.x * 16u + id.y;
+   uint i = 0u;
+   while (i < n) {
+      acc = acc * 5u + 3u;
+      i = i + 1u;
+   }
+   values[index] = acc;
+}

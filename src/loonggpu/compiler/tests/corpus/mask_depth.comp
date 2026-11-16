@@ -1,0 +1,57 @@
+#version 450
+
+/* A mask stack deeper than the eleven scalar slots a compute shader used to
+ * reserve for lane-mask values (P4 removed that window).  Every level is
+ * data dependent and every arm stores, so the regions cannot be if-converted
+ * and the live mask values pile up: 14 nested frames are live at the
+ * innermost store. */
+layout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;
+layout(std430, binding = 0) buffer Data { uint values[]; };
+
+void main()
+{
+   uint i = gl_GlobalInvocationID.x;
+   uint v = values[i];
+   if (v > 1u) {
+      values[i] = v + 1u;
+      if (v > 2u) {
+         values[i] = v + 2u;
+         if (v > 3u) {
+            values[i] = v + 3u;
+            if (v > 4u) {
+               values[i] = v + 4u;
+               if (v > 5u) {
+                  values[i] = v + 5u;
+                  if (v > 6u) {
+                     values[i] = v + 6u;
+                     if (v > 7u) {
+                        values[i] = v + 7u;
+                        if (v > 8u) {
+                           values[i] = v + 8u;
+                           if (v > 9u) {
+                              values[i] = v + 9u;
+                              if (v > 10u) {
+                                 values[i] = v + 10u;
+                                 if (v > 11u) {
+                                    values[i] = v + 11u;
+                                    if (v > 12u) {
+                                       values[i] = v + 12u;
+                                       if (v > 13u) {
+                                          values[i] = v + 13u;
+                                          if (v > 14u) {
+                                             values[i] = v + 14u;
+                                          }
+                                       }
+                                    }
+                                 }
+                              }
+                           }
+                        }
+                     }
+                  }
+               }
+            }
+         }
+      }
+   }
+}

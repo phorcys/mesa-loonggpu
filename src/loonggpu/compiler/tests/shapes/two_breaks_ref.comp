@@ -1,0 +1,28 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) buffer Out { uint values[]; };
+
+/* The reference for two_breaks.comp: two stop flags instead of two breaks. */
+void main() {
+   uvec2 id = gl_GlobalInvocationID.xy;
+   uint width = gl_NumWorkGroups.x * 8u;
+   uint index = id.y * width + id.x;
+   uint n = 3u + (id.x & 3u) + (id.y & 1u);
+   uint acc = id.x * 16u + id.y;
+   bool stop = false;
+   for (uint i = 0u; i < n; ++i) {
+      if (!stop) {
+         acc = acc * 5u + 3u;
+         if (acc > 500u)
+            stop = true;
+         else {
+            acc = acc ^ 0x33u;
+            if (acc < 40u && (id.x & 1u) == 0u)
+               stop = true;
+            else
+               acc = acc + 7u;
+         }
+      }
+   }
+   values[index] = acc;
+}

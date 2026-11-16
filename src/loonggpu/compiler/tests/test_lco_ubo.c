@@ -1,0 +1,171 @@
+/*
+ * Copyright 2026 LoongGPU contributors
+ * SPDX-License-Identifier: MIT
+ */
+
+/* UBO selection tests. */
+
+#include "lco_builder.h"
+#include "lco_cfg.h"
+#include "lco_flags.h"
+#include "lco_compiler.h"
+#include "lco_gather.h"
+#include "lco_isel.h"
+#include "lco_nir_internal.h"
+#include "lco_pack.h"
+#include "lco_passes.h"
+#include "lco_streamout.h"
+
+#include "compiler/glsl_types.h"
+#include "compiler/nir/nir_builder.h"
+#include "util/ralloc.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "lco_test_util.h"
+#include "lco_test_shared.h"
+
+/* Materialize a legal address after lowering. A consumer may rely on both
+ * the range and the alignment of every byte it fetches. */
+void
+test_ubo_dynamic_address_contract(void)
+{
+   for (unsigned index = 0; index < 4; ++index) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &lco_nir_options, "indexed UBO dvec2");
+      nir_def *input = nir_load_local_invocation_index(&b);
+      nir_def *offset = nir_iadd_imm(&b, nir_imul_imm(&b, input, 16), 4);
+      nir_def *value = nir_load_ubo(&b, 2, 64, nir_imm_int(&b, 0), offset,
+                                    .align_mul = 16, .align_offset = 4,
+                                    .range_base = 4, .range = 64);
+      nir_intrinsic_instr *output = nir_store_shared(
+         &b, value, nir_imm_int(&b, 0), .write_mask = 3, .align_mul = 16);
+      nir_shader_instructions_pass(b.shader, lco_split_wide_ubo_loads,
+                                   nir_metadata_control_flow, NULL);
+      b.cursor = nir_before_instr(nir_def_instr(input));
+      nir_def_replace(input, nir_imm_int(&b, index));
+      nir_opt_constant_folding(b.shader);
+
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+            if (load->intrinsic != nir_intrinsic_load_ubo)
+               continue;
+            unsigned address = nir_src_as_uint(load->src[1]);
+            unsigned size = load->def.num_components * sizeof(uint64_t);
+            unsigned base = nir_intrinsic_range_base(load);
+            expect(address >= base && address + size <= base + nir_intrinsic_range(load),
+                   "downstream UBO range covers the actual bytes read");
+            expect(address % nir_intrinsic_align_mul(load) == nir_intrinsic_align_offset(load),
+                   "downstream UBO alignment holds at the actual address");
+            b.cursor = nir_before_instr(instr);
+            nir_def *components[NIR_MAX_VEC_COMPONENTS];
+            for (unsigned c = 0; c < load->def.num_components; ++c)
+               components[c] = nir_imm_int64(&b, address + c * sizeof(uint64_t));
+            nir_def_replace(&load->def, nir_vec(&b, components, load->def.num_components));
+         }
+      }
+      nir_opt_constant_folding(b.shader);
+      for (unsigned c = 0; c < 2; ++c)
+         expect(nir_src_comp_as_uint(output->src[0], c) == 4 + index * 16 + c * 8,
+                "each result comes from its indexed UBO component");
+      ralloc_free(b.shader);
+   }
+}
+
+/* A volatile word may change between observations. Immutable words retain
+ * their address-derived value, including the last word of a short binding. */
+void
+test_ubo_window_read_values(void)
+{
+   for (unsigned words = 1; words <= 4; ++words) {
+      for (unsigned volatile_mask = 0; volatile_mask < (1u << words); ++volatile_mask) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &lco_nir_options, "UBO window reads");
+         nir_def *values[4];
+         for (unsigned i = 0; i < words; ++i) {
+            unsigned access = volatile_mask & BITFIELD_BIT(i) ? ACCESS_VOLATILE : 0;
+            values[i] = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
+                                     nir_imm_int(&b, i * 4), .align_mul = 4,
+                                     .range_base = i * 4, .range = 4, .access = access);
+         }
+         nir_intrinsic_instr *output = nir_store_shared(
+            &b, nir_vec(&b, values, words), nir_imm_int(&b, 0),
+            .write_mask = BITFIELD_MASK(words), .align_mul = 4);
+         lco_merge_ubo_vec4_loads(b.shader);
+         unsigned observations = 0;
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr_safe(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+               unsigned first;
+               if (load->intrinsic == nir_intrinsic_load_ubo)
+                  first = nir_src_as_uint(load->src[1]) / 4;
+               else if (load->intrinsic == nir_intrinsic_load_ubo_vec4)
+                  first = (nir_intrinsic_base(load) + nir_src_as_uint(load->src[1])) * 4 +
+                          nir_intrinsic_component(load);
+               else
+                  continue;
+               expect(first + load->num_components <= words,
+                      "the read fits the descriptor");
+               unsigned generation = nir_intrinsic_access(load) & ACCESS_VOLATILE
+                                        ? ++observations : 0;
+               b.cursor = nir_before_instr(instr);
+               nir_def *read[4];
+               for (unsigned c = 0; c < load->num_components; ++c)
+                  read[c] = nir_imm_int(&b, generation * words + first + c);
+               nir_def_replace(&load->def, nir_vec(&b, read, load->num_components));
+            }
+         }
+         nir_opt_constant_folding(b.shader);
+         unsigned observed = 0;
+         for (unsigned i = 0; i < words; ++i) {
+            unsigned generation = volatile_mask & BITFIELD_BIT(i) ? ++observed : 0;
+            expect(nir_src_comp_as_uint(output->src[0], i) == generation * words + i,
+                   "each UBO word retains its value and volatile observation");
+         }
+         ralloc_free(b.shader);
+      }
+   }
+}
+
+/* The scalar-memory rows encode a 20-bit constant offset: the field is UO20
+ * and every load_s_{flat,buff} form adds a 20-bit offset to its address.  A
+ * uniform-block load can therefore sit well inside the block and still need
+ * the wide field, and selection and packing have to agree on the width: a
+ * 16-bit cap in either one refuses a legal address. */
+void
+test_ubo_scalar_offset_beyond_16_bits(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &lco_nir_options, "LCO UBO 20-bit offset");
+   /* Past the 16-bit window, well inside the 20-bit one. */
+   const int offset = 70000;
+   nir_def *value = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
+                                 nir_imm_int(&b, offset), .align_mul = 4,
+                                 .range = 4);
+   nir_store_output(&b, value, nir_imm_int(&b, 0), .write_mask = 1,
+                    .src_type = nir_type_uint32,
+                    .io_semantics.location = FRAG_RESULT_COLOR);
+
+   struct lco_program program = {0};
+   char error[160] = {0};
+   enum lco_status status =
+      lco_select_program(b.shader, NULL, &program, error, sizeof(error));
+   if (status != LCO_SUCCESS)
+      fprintf(stderr, "20-bit UBO offset select failed: %s\n", error);
+   expect(status == LCO_SUCCESS,
+          "select a UBO load 70000 bytes into the block");
+
+   struct lco_binary binary;
+   expect(lco_compile_program(&program, NULL, &binary) == LCO_SUCCESS &&
+             binary.completed_stage == LCO_COMPILE_STAGE_PACK,
+          "the 20-bit offset packs into the scalar buffer row");
+   lco_binary_finish(&binary);
+   lco_program_finish(&program);
+   ralloc_free(b.shader);
+}

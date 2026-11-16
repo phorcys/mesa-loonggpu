@@ -1,0 +1,35 @@
+#version 450
+/* A divergent region that contains a buffer access and gated work after it.
+ *
+ * The mask model has to assume the hardware redefines the lane-mask registers
+ * at a buffer access (u-l-i-g docs/gpu/isa/execution.md, "The mask registers":
+ * "A buffer access redefines the mask registers without naming one ... A shader
+ * that needs a mask across any of those MUST re-establish it").  The store and
+ * the load below are buffer accesses inside the region, so the region mask has
+ * to be re-established before the compare that opens the nested region -
+ * otherwise that compare runs under whatever the access left in the predicate
+ * register and the nested arm is taken by the wrong lanes.
+ *
+ * Before the clobber model existed this shader compiled to a region whose
+ * second half still named the register the store had already overwritten; it is
+ * the regression fixture for lco_mask_alloc's clobber fills. */
+layout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;
+layout(std430, binding = 0) buffer Data { uint values[]; };
+
+void main()
+{
+   uint i = gl_GlobalInvocationID.x;
+   uint v = values[i];
+   if (v > 1u) {
+      /* Buffer access inside the region: the lane masks are redefined here. */
+      values[i] = v + 1u;
+      uint w = values[i + 1u];
+      /* Gated work after the access, still under the region's mask. */
+      if (w > 2u)
+         values[i + 2u] = w * 3u;
+      else
+         values[i + 3u] = w + 7u;
+   } else {
+      values[i + 4u] = v;
+   }
+}

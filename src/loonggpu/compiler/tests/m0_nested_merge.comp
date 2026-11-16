@@ -1,0 +1,35 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Output { uint data[]; };
+
+void main()
+{
+   uint lane = gl_LocalInvocationIndex;
+   uint v = data[lane];
+   uint r;
+#ifdef SECOND_JOIN
+   uint second;
+#endif
+   if (v > 3u) {
+      if (v > 9u) {
+         data[64u + lane] = v;
+         r = v * 2u;
+      } else {
+         data[128u + lane] = v;
+         r = v + 5u;
+      }
+#ifdef SECOND_JOIN
+      second = r;
+#endif
+   } else {
+#ifdef SECOND_JOIN
+      second = v + 0x71u;
+#endif
+      data[192u + lane] = v;
+      r = v ^ 0x55u;
+   }
+   data[256u + lane] = r;
+#ifdef SECOND_JOIN
+   data[320u + lane] = second;
+#endif
+}

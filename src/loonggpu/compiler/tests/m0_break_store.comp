@@ -1,0 +1,27 @@
+#version 450
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) buffer Data { uint words[]; };
+
+void main()
+{
+   uint lane = gl_LocalInvocationIndex;
+   uint sum = words[lane];
+   for (uint i = 0u; i < 5u; ++i) {
+      uint k = lane + i;
+      if ((k & 1u) == 0u) {
+         if ((k & 2u) == 0u) {
+            if ((k & 4u) == 0u) {
+               if ((k & 8u) == 0u) {
+                  words[32u + lane] = sum;
+                  break;
+               }
+               sum += 8u;
+            }
+            sum += 4u;
+         }
+         sum += 2u;
+      }
+      ++sum;
+   }
+   words[lane] = sum;
+}
