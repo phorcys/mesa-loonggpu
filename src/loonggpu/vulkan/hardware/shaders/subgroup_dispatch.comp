@@ -1,0 +1,56 @@
+#version 450
+#extension GL_ARB_shader_ballot : require
+#extension GL_ARB_shader_group_vote : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+layout(local_size_x = 37) in;
+layout(set = 0, binding = 0, std430) buffer Output {
+   uint values[];
+};
+
+void main()
+{
+   uint index = gl_GlobalInvocationID.x;
+   uint lane = gl_SubGroupInvocationARB;
+   bool tail = gl_LocalInvocationID.x >= 32u;
+   uint active_mask = uint(ballotARB(true));
+   uint expected_active_mask = tail ? 0x1fu : 0xffffffffu;
+   uint64_t subgroup_limit = (uint64_t(1) << gl_SubGroupSizeARB) - uint64_t(1);
+   uint64_t expected_eq = uint64_t(1) << lane;
+   uint64_t expected_lt = expected_eq - uint64_t(1);
+   uint64_t expected_le = expected_lt | expected_eq;
+   uint64_t expected_gt = subgroup_limit & ~expected_le;
+   uint64_t expected_ge = subgroup_limit & ~expected_lt;
+
+   bool ok = lane == (gl_LocalInvocationIndex & 31u) &&
+             gl_SubGroupSizeARB > 0u && gl_SubGroupSizeARB <= 32u &&
+             lane < gl_SubGroupSizeARB &&
+             active_mask == expected_active_mask &&
+             gl_SubGroupEqMaskARB == expected_eq &&
+             gl_SubGroupLtMaskARB == expected_lt &&
+             gl_SubGroupLeMaskARB == expected_le &&
+             gl_SubGroupGtMaskARB == expected_gt &&
+             gl_SubGroupGeMaskARB == expected_ge;
+
+   if ((lane & 3u) == 1u || (lane & 3u) == 3u) {
+      uint sparse_mask = uint(ballotARB(true));
+      uint selected = readInvocationARB(index, 3u);
+      uint first = readFirstInvocationARB(index);
+      uint selected_predicate = uint(ballotARB((lane & 3u) == 1u));
+      bool votes = allInvocationsARB((lane & 1u) != 0u) &&
+                   anyInvocationARB(lane == 3u) &&
+                   !anyInvocationARB(lane == 0u) &&
+                   !allInvocationsARB(lane == 1u) &&
+                   allInvocationsEqualARB(first == index - lane + 1u) &&
+                   !allInvocationsEqualARB(lane == 1u);
+      ok = ok && sparse_mask == (expected_active_mask & 0xaaaaaaaau) &&
+           selected_predicate == (expected_active_mask & 0x22222222u) &&
+           selected == index - lane + 3u && first == index - lane + 1u &&
+           votes;
+   }
+
+   uint value = 0x12340000u + index;
+   if (!ok)
+      value = ~value;
+   values[index] = value;
+}

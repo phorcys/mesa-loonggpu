@@ -1,0 +1,5 @@
+#version 450
+layout(local_size_x=1) in;
+layout(set=0,binding=1) readonly buffer Input { uint v; } inputs[2];
+layout(set=0,binding=900) buffer Output { uint v; } outputs[2];
+void main() { outputs[1].v = inputs[1].v + 7; }
