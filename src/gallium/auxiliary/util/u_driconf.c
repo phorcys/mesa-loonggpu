@@ -79,6 +79,7 @@ u_driconf_fill_st_options(struct st_config_options *options,
    query_string_option(force_gl_renderer);
    query_string_option(mesa_extension_override);
    query_bool_option(allow_multisampled_copyteximage);
+   query_bool_option(prefer_bgra8_for_rgba8);
    query_bool_option(vertex_program_default_out);
 
    driComputeOptionsBlake3(optionCache, options->config_options_blake3);

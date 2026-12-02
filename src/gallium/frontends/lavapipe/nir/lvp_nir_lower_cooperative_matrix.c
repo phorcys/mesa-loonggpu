@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "lvp_nir.h"
+#include "compiler/nir/nir_lower_cmat_alu.h"
 
 extern unsigned lp_native_vector_width;
 
@@ -295,55 +296,6 @@ lower_cmat_insert(nir_builder *b,
    store_cmat_src(b, intr->src[0], r);
 
    nir_instr_remove(&intr->instr);
-   return true;
-}
-
-static bool
-lower_cmat_binary_op(nir_builder *b,
-                     nir_intrinsic_instr *intr)
-{
-   b->fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr);
-   nir_def *src_a = load_cmat_src(b, intr->src[1]);
-   nir_def *src_b = load_cmat_src(b, intr->src[2]);
-   nir_op op = nir_intrinsic_alu_op(intr);
-
-   nir_def *ret = nir_build_alu2(b, op, src_a, src_b);
-   store_cmat_src(b, intr->src[0], ret);
-
-   nir_instr_remove(&intr->instr);
-   b->fp_math_ctrl = nir_fp_fast_math;
-   return true;
-}
-
-static bool
-lower_cmat_unary_op(nir_builder *b,
-                     nir_intrinsic_instr *intr)
-{
-   b->fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr);
-   nir_def *src = load_cmat_src(b, intr->src[1]);
-   nir_op op = nir_intrinsic_alu_op(intr);
-
-   nir_def *ret = nir_build_alu1(b, op, src);
-   store_cmat_src(b, intr->src[0], ret);
-
-   nir_instr_remove(&intr->instr);
-   b->fp_math_ctrl = nir_fp_fast_math;
-   return true;
-}
-
-static bool
-lower_cmat_scalar_op(nir_builder *b,
-                     nir_intrinsic_instr *intr)
-{
-   b->fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr);
-   nir_def *src_a = load_cmat_src(b, intr->src[1]);
-   nir_op op = nir_intrinsic_alu_op(intr);
-
-   nir_def *ret = nir_build_alu2(b, op, src_a, intr->src[2].ssa);
-   store_cmat_src(b, intr->src[0], ret);
-
-   nir_instr_remove(&intr->instr);
-   b->fp_math_ctrl = nir_fp_fast_math;
    return true;
 }
 
@@ -791,13 +743,9 @@ lower_impl(nir_function_impl *impl,
                progress |= lower_cmat_load_store(&b, type_mapping, intr);
                break;
             case nir_intrinsic_cmat_binary_op:
-               progress |= lower_cmat_binary_op(&b, intr);
-               break;
             case nir_intrinsic_cmat_unary_op:
-               progress |= lower_cmat_unary_op(&b, intr);
-               break;
             case nir_intrinsic_cmat_scalar_op:
-               progress |= lower_cmat_scalar_op(&b, intr);
+               progress |= nir_lower_cmat_alu(&b, intr, load_cmat_src, store_cmat_src);
                break;
             case nir_intrinsic_cmat_muladd:
                progress |= lower_cmat_muladd(&b, intr);

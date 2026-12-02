@@ -2023,6 +2023,19 @@ fetch_sampler_unit(struct tgsi_exec_machine *mach,
 }
 
 /*
+ * The state tracker's software feedback path (glRasterPos, glFeedback,
+ * glRenderMode, ...) runs this interpreter through the non-LLVM draw context
+ * created by draw_create().  That path need not install a tgsi_sampler,
+ * tgsi_image or tgsi_buffer: only the LLVM draw path consumes the textures
+ * that st_draw_feedback.c maps.  A shader that fetches a texel or touches an
+ * image or a buffer then has no object to call into, so skip the instruction
+ * and leave the destination register untouched.
+ */
+#define EXEC_NO_SAMPLER_RETURN() do { if (!mach->Sampler) return; } while (0)
+#define EXEC_NO_IMAGE_RETURN()   do { if (!mach->Image) return; } while (0)
+#define EXEC_NO_BUFFER_RETURN()  do { if (!mach->Buffer) return; } while (0)
+
+/*
  * execute a texture instruction.
  *
  * modifier is used to control the channel routing for the
@@ -2034,6 +2047,7 @@ exec_tex(struct tgsi_exec_machine *mach,
          const struct tgsi_full_instruction *inst,
          enum tex_modifier modifier, unsigned sampler)
 {
+   EXEC_NO_SAMPLER_RETURN();
    const union tgsi_exec_channel *args[5], *proj = NULL;
    union tgsi_exec_channel r[5];
    enum tgsi_sampler_control control = TGSI_SAMPLER_LOD_NONE;
@@ -2140,6 +2154,7 @@ static void
 exec_lodq(struct tgsi_exec_machine *mach,
           const struct tgsi_full_instruction *inst)
 {
+   EXEC_NO_SAMPLER_RETURN();
    unsigned resource_unit, sampler_unit;
    unsigned dim;
    unsigned i;
@@ -2213,6 +2228,7 @@ static void
 exec_txd(struct tgsi_exec_machine *mach,
          const struct tgsi_full_instruction *inst)
 {
+   EXEC_NO_SAMPLER_RETURN();
    union tgsi_exec_channel r[4];
    float derivs[3][2][TGSI_QUAD_SIZE];
    unsigned chan;
@@ -2321,6 +2337,7 @@ static void
 exec_txf(struct tgsi_exec_machine *mach,
          const struct tgsi_full_instruction *inst)
 {
+   EXEC_NO_SAMPLER_RETURN();
    union tgsi_exec_channel r[4];
    unsigned chan;
    unsigned unit;
@@ -2406,6 +2423,7 @@ static void
 exec_txq(struct tgsi_exec_machine *mach,
          const struct tgsi_full_instruction *inst)
 {
+   EXEC_NO_SAMPLER_RETURN();
    int result[4];
    union tgsi_exec_channel r[4], src;
    unsigned chan;
@@ -2437,6 +2455,7 @@ exec_sample(struct tgsi_exec_machine *mach,
             const struct tgsi_full_instruction *inst,
             enum tex_modifier modifier, bool compare)
 {
+   EXEC_NO_SAMPLER_RETURN();
    const unsigned resource_unit = inst->Src[1].Register.Index;
    const unsigned sampler_unit = inst->Src[2].Register.Index;
    union tgsi_exec_channel r[5], c1;
@@ -2570,6 +2589,7 @@ static void
 exec_sample_d(struct tgsi_exec_machine *mach,
               const struct tgsi_full_instruction *inst)
 {
+   EXEC_NO_SAMPLER_RETURN();
    const unsigned resource_unit = inst->Src[1].Register.Index;
    const unsigned sampler_unit = inst->Src[2].Register.Index;
    union tgsi_exec_channel r[4];
@@ -3635,6 +3655,7 @@ static void
 exec_load_img(struct tgsi_exec_machine *mach,
               const struct tgsi_full_instruction *inst)
 {
+   EXEC_NO_IMAGE_RETURN();
    union tgsi_exec_channel r[4], sample_r;
    unsigned unit;
    int sample;
@@ -3681,6 +3702,7 @@ static void
 exec_load_membuf(struct tgsi_exec_machine *mach,
                  const struct tgsi_full_instruction *inst)
 {
+   EXEC_NO_BUFFER_RETURN();
    uint32_t unit = fetch_sampler_unit(mach, inst, 0);
 
    uint32_t size;
@@ -3777,6 +3799,7 @@ static void
 exec_store_img(struct tgsi_exec_machine *mach,
                const struct tgsi_full_instruction *inst)
 {
+   EXEC_NO_IMAGE_RETURN();
    union tgsi_exec_channel r[3], sample_r;
    union tgsi_exec_channel value[4];
    float rgba[TGSI_NUM_CHANNELS][TGSI_QUAD_SIZE];
@@ -3822,6 +3845,7 @@ static void
 exec_store_membuf(struct tgsi_exec_machine *mach,
                const struct tgsi_full_instruction *inst)
 {
+   EXEC_NO_BUFFER_RETURN();
    uint32_t unit = fetch_store_img_unit(mach, &inst->Dst[0]);
    uint32_t size;
 
@@ -3879,6 +3903,7 @@ static void
 exec_atomop_img(struct tgsi_exec_machine *mach,
                 const struct tgsi_full_instruction *inst)
 {
+   EXEC_NO_IMAGE_RETURN();
    union tgsi_exec_channel r[4], sample_r;
    union tgsi_exec_channel value[4], value2[4];
    float rgba[TGSI_NUM_CHANNELS][TGSI_QUAD_SIZE];
@@ -3946,6 +3971,7 @@ static void
 exec_atomop_membuf(struct tgsi_exec_machine *mach,
                    const struct tgsi_full_instruction *inst)
 {
+   EXEC_NO_BUFFER_RETURN();
    union tgsi_exec_channel offset, r0, r1;
    unsigned chan, i;
    int execmask = mach->ExecMask & mach->NonHelperMask & ~mach->KillMask;
@@ -4056,6 +4082,7 @@ static void
 exec_resq_img(struct tgsi_exec_machine *mach,
               const struct tgsi_full_instruction *inst)
 {
+   EXEC_NO_IMAGE_RETURN();
    int result[4];
    union tgsi_exec_channel r[4];
    unsigned unit;
@@ -4088,6 +4115,7 @@ static void
 exec_resq_buf(struct tgsi_exec_machine *mach,
               const struct tgsi_full_instruction *inst)
 {
+   EXEC_NO_BUFFER_RETURN();
    uint32_t unit = fetch_sampler_unit(mach, inst, 0);
    uint32_t size;
    (void)mach->Buffer->lookup(mach->Buffer, unit, &size);

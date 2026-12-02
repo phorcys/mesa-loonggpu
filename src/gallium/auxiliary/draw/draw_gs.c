@@ -755,13 +755,15 @@ draw_geometry_shader_prepare(const struct draw_geometry_shader *shader,
                              struct draw_context *draw)
 {
    bool use_llvm = draw->llvm != NULL;
-   if (!use_llvm &&
-       shader && draw->gs.tgsi.machine->Tokens != shader->state.tokens) {
+   /* See draw_vs_exec.c: the shader object is the identity, not the token
+    * pointer, which a later shader can reuse. */
+   if (!use_llvm && shader && draw->gs.tgsi.bound_shader != shader) {
       tgsi_exec_machine_bind_shader(draw->gs.tgsi.machine,
                                     shader->state.tokens,
                                     draw->gs.tgsi.sampler,
                                     draw->gs.tgsi.image,
                                     draw->gs.tgsi.buffer);
+      draw->gs.tgsi.bound_shader = shader;
    }
 }
 
@@ -1011,6 +1013,10 @@ draw_delete_geometry_shader(struct draw_context *draw,
    if (!dgs) {
       return;
    }
+
+   if (draw->gs.tgsi.bound_shader == dgs)
+      draw->gs.tgsi.bound_shader = NULL;
+
 #if DRAW_LLVM_AVAILABLE
    if (draw->llvm) {
       struct llvm_geometry_shader *shader = llvm_geometry_shader(dgs);

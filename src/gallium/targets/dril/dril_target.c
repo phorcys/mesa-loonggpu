@@ -23,6 +23,7 @@
 #include "main/mtypes.h"
 #include <GL/internal/dri_interface.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #if defined(HAVE_LIBGBM)
@@ -372,10 +373,21 @@ init_dri2_configs(int fd)
    const char *(*peglQueryString)(EGLDisplay, EGLint) = peglGetProcAddress("eglQueryString");
 
    struct gbm_device *gbm = NULL;
+#if defined(HAVE_LIBGBM)
+   int gbm_dup_fd = -1;
+#endif
    if (fd != -1) {
       /* try opening GBM for hardware driver info */
 #if defined(HAVE_LIBGBM)
       gbm = gbm_create_device(fd);
+      if (!gbm) {
+         /* The fd may already be registered by another gbm device, for
+          * instance the X server's when it drives this fd through glamor.
+          * gbm devices are keyed by fd, so probe on a duplicate instead. */
+         gbm_dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+         if (gbm_dup_fd >= 0)
+            gbm = gbm_create_device(gbm_dup_fd);
+      }
 #endif
       if (!gbm)
          goto out;
@@ -451,6 +463,8 @@ out_gbm:
 #if defined(HAVE_LIBGBM)
    if (gbm)
       gbm_device_destroy(gbm);
+   if (gbm_dup_fd >= 0)
+      close(gbm_dup_fd);
 #endif
 out:
    dlclose(egl);
@@ -501,7 +515,11 @@ drilCreateNewScreen(int scrn, int fd,
 {
    const __DRIconfig **configs = init_dri2_configs(fd);
    if (!configs) {
-      if (fd != -1)
+      /* The config probe needs a gbm device, and a DRM fd that already has
+       * one registered elsewhere (the X server's, when it drives the fd
+       * through glamor) cannot provide a second one.  Use the static config
+       * list instead of failing screen creation. */
+      if (fd == -1)
          return NULL;
       // otherwise set configs to point to our config list
       configs = calloc(ARRAY_SIZE(drilConfigs) * 2 + 1, sizeof(void *));
@@ -685,5 +703,6 @@ DEFINE_LOADER_DRM_ENTRYPOINT(sun4i_drm)
 DEFINE_LOADER_DRM_ENTRYPOINT(udl)
 DEFINE_LOADER_DRM_ENTRYPOINT(zynqmp_dpsub)
 DEFINE_LOADER_DRM_ENTRYPOINT(lima)
+DEFINE_LOADER_DRM_ENTRYPOINT(loonggpu)
 DEFINE_LOADER_DRM_ENTRYPOINT(d3d12)
 DEFINE_LOADER_DRM_ENTRYPOINT(zink)

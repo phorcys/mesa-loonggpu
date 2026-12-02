@@ -90,6 +90,17 @@ void u_upload_destroy( struct u_upload_mgr *upload );
  */
 void u_upload_unmap( struct u_upload_mgr *upload );
 
+/** Finish writes and prevent further allocations from the current buffer.
+ * Use before submitting when the driver tracks CPU/GPU ownership for whole
+ * buffers instead of suballocation ranges. Borrowed references keep their
+ * usual lifetime: the old buffer is returned as releasebuf on the next
+ * allocation, or released when the manager is destroyed.
+ */
+void u_upload_seal(struct u_upload_mgr *upload);
+
+/* The upload manager still owns a buffer, which may already be sealed. */
+bool u_upload_has_buffer(const struct u_upload_mgr *upload);
+
 /**
  * Sub-allocate new memory from the upload buffer.
  *

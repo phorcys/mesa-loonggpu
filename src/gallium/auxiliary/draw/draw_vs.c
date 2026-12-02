@@ -132,6 +132,11 @@ void
 draw_delete_vertex_shader(struct draw_context *draw,
                           struct draw_vertex_shader *dvs)
 {
+   /* The interpreter must not keep a pointer to a shader that is going away;
+    * a later shader can be allocated at the same address. */
+   if (draw->vs.tgsi.bound_shader == dvs)
+      draw->vs.tgsi.bound_shader = NULL;
+
    for (unsigned i = 0; i < dvs->nr_variants; i++)
       dvs->variant[i]->destroy(dvs->variant[i]);
 

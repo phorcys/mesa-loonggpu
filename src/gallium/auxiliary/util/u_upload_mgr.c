@@ -153,6 +153,19 @@ u_upload_release_buffer(struct u_upload_mgr *upload)
    upload->buffer_size = 0;
 }
 
+void
+u_upload_seal(struct u_upload_mgr *upload)
+{
+   u_upload_release_buffer(upload);
+   upload->offset = 0;
+}
+
+
+bool
+u_upload_has_buffer(const struct u_upload_mgr *upload)
+{
+   return upload->buffer != NULL;
+}
 
 void
 u_upload_destroy(struct u_upload_mgr *upload)
@@ -207,6 +220,7 @@ u_upload_alloc_buffer(struct u_upload_mgr *upload, unsigned min_size, struct pip
    if (upload->map == NULL) {
       u_upload_release_buffer(upload);
       pipe_resource_release(upload->pipe, upload->buffer);
+      upload->buffer = NULL;
       return 0;
    }
 
@@ -239,6 +253,10 @@ u_upload_alloc(struct u_upload_mgr *upload,
                struct pipe_resource **releasebuf,
                void **ptr)
 {
+   *outbuf = NULL;
+   *releasebuf = NULL;
+   *ptr = NULL;
+   *out_offset = ~0;
    unsigned buffer_size = upload->buffer_size;
    unsigned offset = MAX2(min_out_offset, upload->offset);
 
@@ -255,7 +273,7 @@ u_upload_alloc(struct u_upload_mgr *upload,
       if (unlikely(!buffer_size)) {
          *out_offset = ~0;
          *ptr = NULL;
-         *releasebuf = NULL;
+         /* A failed replacement still transfers the old buffer reference. */
          return;
       }
    } else {

@@ -300,6 +300,15 @@ struct draw_context
          struct tgsi_sampler *sampler;
          struct tgsi_image *image;
          struct tgsi_buffer *buffer;
+
+         /* The shader object whose program the machine currently holds.
+          * A token pointer is not an identity: the tokens of a deleted shader
+          * can be reallocated for a different shader at the same address, so
+          * comparing those pointers would silently leave the old program in
+          * the machine. Record the shader object and clear this field when it
+          * is deleted.
+          */
+         struct draw_vertex_shader *bound_shader;
       } tgsi;
 
       struct translate *fetch;
@@ -331,6 +340,9 @@ struct draw_context
          struct tgsi_sampler *sampler;
          struct tgsi_image *image;
          struct tgsi_buffer *buffer;
+
+         /* See the VS counterpart: the shader object the machine holds. */
+         struct draw_geometry_shader *bound_shader;
       } tgsi;
    } gs;
 
@@ -407,6 +419,26 @@ struct draw_context
    unsigned num_sampler_views[DRAW_MAX_SHADER_STAGE];
    const struct pipe_sampler_state *samplers[DRAW_MAX_SHADER_STAGE][PIPE_MAX_SAMPLERS];
    unsigned num_samplers[DRAW_MAX_SHADER_STAGE];
+
+   /** CPU mappings of the sampler views, provided by draw_set_mapped_texture().
+    * The TGSI interpreter has no other way to reach texel data, so the
+    * software sampler (draw_tex_sample.c) reads textures through this.
+    */
+   struct draw_mapped_texture {
+      const uint8_t *base;
+      uint32_t width0, height0, depth0;
+      uint32_t first_level, last_level;
+      uint32_t row_stride[PIPE_MAX_TEXTURE_LEVELS];
+      uint32_t img_stride[PIPE_MAX_TEXTURE_LEVELS];
+      uint32_t mip_offset[PIPE_MAX_TEXTURE_LEVELS];
+      bool valid;
+   } mapped_texture[DRAW_MAX_SHADER_STAGE][PIPE_MAX_SHADER_SAMPLER_VIEWS];
+
+   /** Software sampler for the TGSI interpreter, see draw_tex_sample.c. */
+   struct tgsi_sampler *tex_sample[DRAW_MAX_SHADER_STAGE];
+
+   /** Per-context execution state for the software sampler. */
+   bool own_tex_sample[DRAW_MAX_SHADER_STAGE];
 
    struct pipe_image_view *images[DRAW_MAX_SHADER_STAGE][PIPE_MAX_SHADER_IMAGES];
    unsigned num_images[DRAW_MAX_SHADER_STAGE];
@@ -568,5 +600,8 @@ draw_clamp_viewport_idx(int idx)
 {
    return ((PIPE_MAX_VIEWPORTS > idx && idx >= 0) ? idx : 0);
 }
+
+struct tgsi_sampler *draw_create_tex_sample(struct draw_context *draw,
+                                           mesa_shader_stage stage);
 
 #endif /* DRAW_PRIVATE_H */

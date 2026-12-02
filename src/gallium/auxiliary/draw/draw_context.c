@@ -64,6 +64,9 @@ draw_get_option_use_llvm(void)
 }
 
 
+static void
+draw_init_tex_sample(struct draw_context *draw, mesa_shader_stage shader);
+
 /**
  * Create new draw module context with gallivm state for LLVM JIT.
  */
@@ -90,6 +93,9 @@ draw_create_context(struct pipe_context *pipe, void *context,
    draw->ia = draw_prim_assembler_create(draw);
    if (!draw->ia)
       goto err_destroy;
+
+   draw_init_tex_sample(draw, MESA_SHADER_VERTEX);
+   draw_init_tex_sample(draw, MESA_SHADER_GEOMETRY);
 
    return draw;
 
@@ -219,6 +225,11 @@ draw_destroy(struct draw_context *draw)
    if (draw->render)
       draw->render->destroy(draw->render);
    */
+
+   for (unsigned i = 0; i < DRAW_MAX_SHADER_STAGE; i++) {
+      if (draw->own_tex_sample[i])
+         FREE(draw->tex_sample[i]);
+   }
 
    draw_prim_assembler_destroy(draw->ia);
    draw_pipeline_destroy(draw);
@@ -774,6 +785,44 @@ draw_texture_sampler(struct draw_context *draw,
       assert(0);
       break;
    }
+
+   draw->tex_sample[shader] = sampler;
+   draw->own_tex_sample[shader] = false;
+}
+
+
+/**
+ * Install the built-in software sampler for a stage that doesn't have one.
+ *
+ * The state tracker never installs a sampler of its own, and without one the
+ * TGSI interpreter skips every texture instruction.
+ */
+static void
+draw_init_tex_sample(struct draw_context *draw, mesa_shader_stage shader)
+{
+   struct tgsi_sampler **slot;
+
+   switch (shader) {
+   case MESA_SHADER_VERTEX:
+      slot = &draw->vs.tgsi.sampler;
+      break;
+   case MESA_SHADER_GEOMETRY:
+      slot = &draw->gs.tgsi.sampler;
+      break;
+   default:
+      return;
+   }
+
+   if (*slot)
+      return;
+
+   struct tgsi_sampler *sampler = draw_create_tex_sample(draw, shader);
+   if (!sampler)
+      return;
+
+   *slot = sampler;
+   draw->tex_sample[shader] = sampler;
+   draw->own_tex_sample[shader] = true;
 }
 
 
@@ -1131,6 +1180,28 @@ draw_set_mapped_texture(struct draw_context *draw,
                         uint32_t img_stride[PIPE_MAX_TEXTURE_LEVELS],
                         uint32_t mip_offsets[PIPE_MAX_TEXTURE_LEVELS])
 {
+   /* The TGSI interpreter reaches texels only through this mapping; the
+    * software sampler (draw_tex_sample.c) reads it. */
+   if (shader_stage < DRAW_MAX_SHADER_STAGE &&
+       sview_idx < PIPE_MAX_SHADER_SAMPLER_VIEWS) {
+      struct draw_mapped_texture *mt =
+         &draw->mapped_texture[shader_stage][sview_idx];
+
+      memset(mt, 0, sizeof(*mt));
+      if (base_ptr) {
+         mt->base = (const uint8_t *) base_ptr;
+         mt->width0 = width;
+         mt->height0 = height;
+         mt->depth0 = depth;
+         mt->first_level = first_level;
+         mt->last_level = last_level;
+         memcpy(mt->row_stride, row_stride, sizeof(mt->row_stride));
+         memcpy(mt->img_stride, img_stride, sizeof(mt->img_stride));
+         memcpy(mt->mip_offset, mip_offsets, sizeof(mt->mip_offset));
+         mt->valid = true;
+      }
+   }
+
 #if DRAW_LLVM_AVAILABLE
    if (draw->llvm)
       draw_llvm_set_mapped_texture(draw,

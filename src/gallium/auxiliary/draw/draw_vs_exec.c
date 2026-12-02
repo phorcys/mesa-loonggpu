@@ -71,13 +71,20 @@ vs_exec_prepare(struct draw_vertex_shader *shader,
    assert(!draw->llvm);
    /* Specify the vertex program to interpret/execute.
     * Avoid rebinding when possible.
+    *
+    * Compare the shader object, not the token pointer: the tokens of a deleted
+    * shader can be reallocated for a different shader at the same address, and
+    * a pointer comparison would then leave the previous (stale) program in the
+    * machine. draw_delete_vertex_shader() clears the field when the bound
+    * shader goes away.
     */
-   if (evs->machine->Tokens != shader->state.tokens) {
+   if (draw->vs.tgsi.bound_shader != shader) {
       tgsi_exec_machine_bind_shader(evs->machine,
                                     shader->state.tokens,
                                     draw->vs.tgsi.sampler,
                                     draw->vs.tgsi.image,
                                     draw->vs.tgsi.buffer);
+      draw->vs.tgsi.bound_shader = shader;
    }
 }
 

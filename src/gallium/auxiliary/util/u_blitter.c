@@ -70,6 +70,12 @@ struct blitter_context_priv
 
    float vertices[4][2][4];   /**< {pos, color} or {pos, texcoord} */
 
+   struct {
+      float vertices[4][2][4];
+      struct pipe_vertex_buffer vb;
+   } vertex_cache[8];
+   unsigned next_vertex_cache_entry;
+
    bool single_triangle_active;
 
    /* Templates for various state objects. */
@@ -443,6 +449,9 @@ void util_blitter_destroy(struct blitter_context *blitter)
    struct pipe_context *pipe = blitter->pipe;
    unsigned i, j, f;
 
+   for (i = 0; i < ARRAY_SIZE(ctx->vertex_cache); ++i)
+      pipe_resource_reference(&ctx->vertex_cache[i].vb.buffer.resource, NULL);
+
    for (i = 0; i <= PIPE_MASK_RGBA; i++)
       for (j = 0; j < 2; j++)
          pipe->delete_blend_state(pipe, ctx->blend[i][j]);
@@ -549,6 +558,13 @@ void util_blitter_set_texture_multisample(struct blitter_context *blitter,
    struct blitter_context_priv *ctx = (struct blitter_context_priv*)blitter;
 
    ctx->has_texture_multisample = supported;
+}
+
+void util_blitter_set_txf_txq(struct blitter_context *blitter, bool supported)
+{
+   struct blitter_context_priv *ctx = (struct blitter_context_priv *)blitter;
+
+   ctx->has_txf_txq = supported;
 }
 
 void util_blitter_set_running_flag(struct blitter_context *blitter)
@@ -1422,11 +1438,41 @@ static void blitter_draw(struct blitter_context_priv *ctx,
       }
    }
 
-   u_upload_data(pipe->stream_uploader, 0, sizeof(ctx->vertices), 4, ctx->vertices,
-                 &vb.buffer_offset, &vb.buffer.resource, &releasebuf);
-   if (!vb.buffer.resource)
-      return;
-   u_upload_unmap(pipe->stream_uploader);
+   /* A full-surface blit has the same normalized vertices at different
+    * mipmap levels. Reuse the immutable upload across submissions. The
+    * size-bounded cache holds only pages from the dedicated uploader. */
+   if (ctx->base.vertex_uploader) {
+      for (unsigned i = 0; i < ARRAY_SIZE(ctx->vertex_cache); ++i) {
+         if (ctx->vertex_cache[i].vb.buffer.resource &&
+             memcmp(ctx->vertex_cache[i].vertices, ctx->vertices,
+                    sizeof(ctx->vertices)) == 0) {
+            vb = ctx->vertex_cache[i].vb;
+            break;
+         }
+      }
+   }
+   if (!vb.buffer.resource) {
+      struct u_upload_mgr *uploader = ctx->base.vertex_uploader;
+      if (!uploader || u_upload_has_buffer(pipe->stream_uploader))
+         uploader = pipe->stream_uploader;
+      u_upload_data(uploader, 0, sizeof(ctx->vertices), 4, ctx->vertices,
+                    &vb.buffer_offset, &vb.buffer.resource, &releasebuf);
+      if (!vb.buffer.resource) {
+         pipe_resource_release(pipe, releasebuf);
+         return;
+      }
+      u_upload_unmap(uploader);
+
+      if (uploader == ctx->base.vertex_uploader) {
+         const unsigned entry = ctx->next_vertex_cache_entry;
+         pipe_resource_reference(&ctx->vertex_cache[entry].vb.buffer.resource,
+                                 vb.buffer.resource);
+         ctx->vertex_cache[entry].vb.buffer_offset = vb.buffer_offset;
+         memcpy(ctx->vertex_cache[entry].vertices, ctx->vertices,
+                sizeof(ctx->vertices));
+         ctx->next_vertex_cache_entry = (entry + 1) % ARRAY_SIZE(ctx->vertex_cache);
+      }
+   }
 
    pipe->bind_vertex_elements_state(pipe, vertex_elements_cso);
    pipe->set_vertex_buffers(pipe, 1, &vb);
@@ -1570,6 +1616,7 @@ static void util_blitter_clear_custom(struct blitter_context *blitter,
                                       const union pipe_color_union *color,
                                       double depth, unsigned stencil,
                                       void *custom_blend, void *custom_dsa,
+                                      const struct pipe_scissor_state *scissor,
                                       bool msaa)
 {
    struct blitter_context_priv *ctx = (struct blitter_context_priv*)blitter;
@@ -1583,6 +1630,12 @@ static void util_blitter_clear_custom(struct blitter_context *blitter,
 
    sr.ref_value[0] = stencil & 0xff;
    pipe->set_stencil_ref(pipe, sr);
+
+   /* A scissored clear draws the same fullscreen meta quad and lets the
+    * rasterizer reject the fragments outside the rectangle; without the
+    * scissor the quad would clear the whole surface. */
+   if (scissor)
+      pipe->set_scissor_states(pipe, 0, 1, scissor);
 
    bool pass_generic = (clear_buffers & PIPE_CLEAR_COLOR) != 0;
    enum blitter_attrib_type type = UTIL_BLITTER_ATTRIB_NONE;
@@ -1602,7 +1655,7 @@ static void util_blitter_clear_custom(struct blitter_context *blitter,
    if (num_layers > 1 && ctx->has_layered) {
       blitter_get_vs_func get_vs = get_vs_layered;
 
-      blitter_set_common_draw_rect_state(ctx, false, msaa);
+      blitter_set_common_draw_rect_state(ctx, scissor != NULL, msaa);
       blitter->draw_rectangle(blitter, ctx->velem_state, get_vs,
                               0, 0, width, height,
                               (float) depth, num_layers, type, NULL);
@@ -1614,7 +1667,7 @@ static void util_blitter_clear_custom(struct blitter_context *blitter,
       else
          get_vs = get_vs_passthrough_pos;
 
-      blitter_set_common_draw_rect_state(ctx, false, msaa);
+      blitter_set_common_draw_rect_state(ctx, scissor != NULL, msaa);
       blitter->draw_rectangle(blitter, ctx->velem_state, get_vs,
                               0, 0, width, height,
                               (float) depth, 1, type, NULL);
@@ -1623,6 +1676,8 @@ static void util_blitter_clear_custom(struct blitter_context *blitter,
    util_blitter_restore_vertex_states(blitter);
    util_blitter_restore_fragment_states(blitter);
    util_blitter_restore_constant_buffer_state(blitter);
+   if (scissor)
+      pipe->set_scissor_states(pipe, 0, 1, &ctx->base.saved_scissor);
    util_blitter_restore_render_cond(blitter);
    util_blitter_unset_running_flag(blitter);
 }
@@ -1636,7 +1691,21 @@ void util_blitter_clear(struct blitter_context *blitter,
 {
    util_blitter_clear_custom(blitter, width, height, num_layers,
                              clear_buffers, color, depth, stencil,
-                             NULL, NULL, msaa);
+                             NULL, NULL, NULL, msaa);
+}
+
+void util_blitter_clear_scissor(struct blitter_context *blitter,
+                                unsigned width, unsigned height,
+                                unsigned num_layers,
+                                unsigned clear_buffers,
+                                const union pipe_color_union *color,
+                                double depth, unsigned stencil,
+                                const struct pipe_scissor_state *scissor,
+                                bool msaa)
+{
+   util_blitter_clear_custom(blitter, width, height, num_layers,
+                             clear_buffers, color, depth, stencil,
+                             NULL, NULL, scissor, msaa);
 }
 
 void util_blitter_custom_clear_depth(struct blitter_context *blitter,
@@ -1645,7 +1714,7 @@ void util_blitter_custom_clear_depth(struct blitter_context *blitter,
 {
    static const union pipe_color_union color;
    util_blitter_clear_custom(blitter, width, height, 0, 0, &color, depth, 0,
-                             NULL, custom_dsa, false);
+                             NULL, custom_dsa, NULL, false);
 }
 
 void util_blitter_default_dst_texture(struct pipe_surface *dst_templ,
