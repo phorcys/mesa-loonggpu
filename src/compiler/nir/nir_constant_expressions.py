@@ -70,6 +70,17 @@ template = """\
 #include "nir_constant_expressions.h"
 #include "nir.h"
 
+/* Discard the low bits before the host conversion so the remaining
+ * magnitude is exactly representable at the destination precision. */
+static uint64_t
+truncate_uint_significand(uint64_t magnitude, unsigned precision)
+{
+   unsigned bits = util_last_bit64(magnitude);
+   if (bits > precision)
+      magnitude &= UINT64_MAX << (bits - precision);
+   return magnitude;
+}
+
 /**
  * Checks if the provided value is a denorm and flushes it to zero.
  */

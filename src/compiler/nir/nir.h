@@ -5781,6 +5781,10 @@ typedef enum {
     * information must be inferred from the list of input nir_variables.
     */
    nir_lower_io_use_interpolated_input_intrinsics = (1 << 2),
+
+   /* With nir_lower_io_lower_64bit_to_32_new, keep the original VS input
+    * location spacing while marking each dual-slot input with high_dvec2. */
+   nir_lower_io_preserve_64bit_vertex_locations = (1 << 3),
 } nir_lower_io_options;
 bool nir_lower_io(nir_shader *shader,
                   nir_variable_mode modes,

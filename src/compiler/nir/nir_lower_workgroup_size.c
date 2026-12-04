@@ -968,11 +968,28 @@ nlwgs_init_function_impl(nir_builder *b, nlwgs_state *s, uint32_t target_wg_size
    nir_def *real_sg_id = nir_load_subgroup_id(b);
    nir_def *real_local_invocation_index = nir_load_local_invocation_index(b);
    nir_def *total_num_logical_sg = nir_imul_imm(b, real_num_sg, s->num_logical_sg);
+   if (!all_logical_sg_utilized) {
+      nir_def *sg_size = nir_load_subgroup_size(b);
+      nir_def *rounded = nir_iadd(b, logical_wg_size_1d, nir_iadd_imm(b, sg_size, -1));
+      total_num_logical_sg = nir_udiv(b, rounded, sg_size);
+   }
 
+   struct exec_list private_copies;
+   exec_list_make_empty(&private_copies);
    for (unsigned i = 0; i < s->num_logical_sg; ++i) {
       nlwgs_logical_sg_state *ls = &s->logical[i];
       ls->remap_table = _mesa_pointer_hash_table_create(b->shader);
       u_vector_init(&ls->instrs_lowered_later, 16, sizeof(nir_instr **));
+
+      /* A barrier interleaves the logical subgroups. Preserve private
+       * variables that survived SSA promotion across that interleave. */
+      if (i) {
+         nir_foreach_function_temp_variable(var, b->impl) {
+            nir_variable *copy = nir_variable_clone(var, b->shader);
+            _mesa_hash_table_insert(ls->remap_table, var, copy);
+            exec_list_push_tail(&private_copies, &copy->node);
+         }
+      }
 
       nir_def *logical_sg_id =
          nir_iadd(b, nir_imul_imm(b, real_num_sg, i), real_sg_id);
@@ -993,6 +1010,7 @@ nlwgs_init_function_impl(nir_builder *b, nlwgs_state *s, uint32_t target_wg_size
 
       ls->predicate = logical_sg_active;
    }
+   exec_list_append(&b->impl->locals, &private_copies);
 
    /* Extract the instructions we just emitted, to prevent them from
     * being subject to the CF manipulations in the pass. They will be
@@ -1122,6 +1140,10 @@ nir_lower_workgroup_size(nir_shader *shader, const uint32_t target_wg_size)
    /* Calculate factor, ie. number of logical subgroups per real subgroup. */
    const uint32_t factor = DIV_ROUND_UP(orig_wg_size, target_wg_size);
    assert(factor > 1);
+
+   /* Private globals in an inlined shader belong to the entrypoint. Move
+    * them there before cloning its locals for each logical subgroup. */
+   progress |= nir_lower_global_vars_to_local(shader);
 
    /* Do the actual lowering */
    progress |= nlwgs_lower_shader(shader, factor, target_wg_size);

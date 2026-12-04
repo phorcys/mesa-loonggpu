@@ -184,4 +184,80 @@ TEST_F(nir_opt_varyings_test_dedup_multiple, tcs_invalid_case)
    ASSERT_TRUE(shader_contains_def(b2, load[1]));
 }
 
+/* A uniform loop counter is uniform across invocations, but changes between
+ * vertices emitted by one geometry invocation. */
+TEST_F(nir_opt_varyings_test_dedup_multiple, geometry_loop_keeps_interpolation)
+{
+   create_shaders(MESA_SHADER_GEOMETRY, MESA_SHADER_FRAGMENT);
+   b1->shader->info.gs.vertices_out = 8;
+   b1->shader->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
+   b1->shader->info.gs.active_stream_mask = 1;
+
+   nir_variable *counter = nir_local_variable_create(b1->impl, glsl_int_type(),
+                                                     "counter");
+   nir_store_var(b1, counter, nir_imm_int(b1, 0), 1);
+   nir_loop *loop = nir_push_loop(b1);
+   nir_def *index = nir_load_var(b1, counter);
+   nir_push_if(b1, nir_ige_imm(b1, index, 8));
+   nir_jump(b1, nir_jump_break);
+   nir_pop_if(b1, NULL);
+   store_output(b1, VARYING_SLOT_VAR0, 0, nir_type_float32,
+                nir_i2f32(b1, index), 0, false);
+   nir_emit_vertex(b1, 0);
+   nir_store_var(b1, counter, nir_iadd_imm(b1, index, 1), 1);
+   nir_pop_loop(b1, loop);
+   nir_end_primitive(b1);
+   nir_lower_vars_to_ssa(b1->shader);
+
+   nir_def *load = load_input(b2, VARYING_SLOT_VAR0, 0, nir_type_float32,
+                              0, INTERP_PERSP_PIXEL);
+   store_output(b2, (gl_varying_slot)FRAG_RESULT_DATA0, 0, nir_type_float32,
+                load, 0, false);
+   opt_varyings();
+
+   bool interpolated = false;
+   nir_foreach_block(block, b2->impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_load_interpolated_input)
+            interpolated = true;
+      }
+   }
+   EXPECT_TRUE(interpolated);
+}
+
+TEST_F(nir_opt_varyings_test_dedup_multiple, geometry_loop_invariant_can_propagate)
+{
+   create_shaders(MESA_SHADER_GEOMETRY, MESA_SHADER_FRAGMENT);
+   b1->shader->info.gs.vertices_out = 8;
+   b1->shader->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
+   b1->shader->info.gs.active_stream_mask = 1;
+
+   nir_variable *counter = nir_local_variable_create(b1->impl, glsl_int_type(),
+                                                     "counter");
+   nir_store_var(b1, counter, nir_imm_int(b1, 0), 1);
+   nir_def *invariant = load_uniform(b1, 32, 0);
+   nir_loop *loop = nir_push_loop(b1);
+   nir_def *index = nir_load_var(b1, counter);
+   nir_push_if(b1, nir_ige_imm(b1, index, 8));
+   nir_jump(b1, nir_jump_break);
+   nir_pop_if(b1, NULL);
+   store_output(b1, VARYING_SLOT_VAR0, 0, nir_type_float32,
+                invariant, 0, false);
+   nir_emit_vertex(b1, 0);
+   nir_store_var(b1, counter, nir_iadd_imm(b1, index, 1), 1);
+   nir_pop_loop(b1, loop);
+   nir_end_primitive(b1);
+   nir_lower_vars_to_ssa(b1->shader);
+
+   nir_def *load = load_input(b2, VARYING_SLOT_VAR0, 0, nir_type_float32,
+                              0, INTERP_PERSP_PIXEL);
+   store_output(b2, (gl_varying_slot)FRAG_RESULT_DATA0, 0, nir_type_float32,
+                load, 0, false);
+   opt_varyings();
+
+   EXPECT_TRUE(shader_contains_uniform(b2, 32, 0));
+}
+
 }

@@ -99,7 +99,8 @@ build_atomic(nir_builder *b, nir_intrinsic_instr *intr)
                                      intr->src[1].ssa,
                                      before, expected,
                                      .atomic_op = nir_atomic_op_cmpxchg,
-                                     .offset_shift = nir_intrinsic_offset_shift(intr));
+                                     .offset_shift = nir_intrinsic_offset_shift(intr),
+                                     .access = nir_intrinsic_access(intr));
          break;
       case nir_intrinsic_shared_atomic:
          xchg = nir_shared_atomic_swap(b, intr->def.bit_size,

@@ -390,6 +390,18 @@ for src_t in [tint, tuint, tfloat, tbool]:
                   valid_fp_math_ctrl = preserve_sz + preserve_inf + exact
 
               conv_expr = "src0 != 0" if dst_t == tbool else "src0"
+              if dst_t == tfloat and dst_bit_size in (32, 64) and src_t in [tint, tuint]:
+                  precision = 24 if dst_bit_size == 32 else 53
+                  rtz = f"truncate_uint_significand(src0, {precision})"
+                  if src_t == tint:
+                      rtz = (f"src0 < 0 ? -(double)truncate_uint_significand(-(uint64_t)src0, {precision})"
+                             f" : (double){rtz}")
+                  conv_expr = f"""
+                     if (nir_is_rounding_mode_rtz(execution_mode, {dst_bit_size}))
+                        dst = {rtz};
+                     else
+                        dst = src0;
+                  """
               unop_numeric_convert("{0}2{1}{2}".format(src_t[0], dst_t[0],
                                                        dst_bit_size),
                                    dst_t + str(dst_bit_size), src_t, conv_expr,
@@ -716,6 +728,8 @@ binop("fadd", tfloat, _2src_commutative + inexact_associative,"""
 if (nir_is_rounding_mode_rtz(execution_mode, bit_size)) {
    if (bit_size == 64)
       dst = _mesa_double_add_rtz(src0, src1);
+   else if (bit_size == 32)
+      dst = _mesa_float_fma_rtz(src0, 1.0f, src1);
    else
       dst = _mesa_double_to_float_rtz((double)src0 + (double)src1);
 } else {
@@ -752,6 +766,8 @@ binop("fsub", tfloat, "", """
 if (nir_is_rounding_mode_rtz(execution_mode, bit_size)) {
    if (bit_size == 64)
       dst = _mesa_double_sub_rtz(src0, src1);
+   else if (bit_size == 32)
+      dst = _mesa_float_fma_rtz(src0, 1.0f, -src1);
    else
       dst = _mesa_double_to_float_rtz((double)src0 - (double)src1);
 } else {
@@ -1083,6 +1099,18 @@ if (!isnormal(dst))
 
 binop("fcopysign_pco", tfloat, "", "bit_size == 64 ? copysign(src0, src1) : copysignf(src0, src1)")
 
+# Min/max with NaN propagation: the result is a NaN operand rather than the
+# other operand the way NIR's fmin/fmax (minimumNumber) return it.  These exist
+# for values the compiler builds itself where the difference cannot be observed
+# - the texture LOD metric, whose every input already turns the whole result
+# into a NaN when any of them is one - so no shader can reach them.  Using them
+# where the NaN behavior is observable would be a miscompile, which is why only
+# the immediate hardware instruction is selected for them.
+binop("fmin_raw_pco", tfloat, "",
+      "isnan(src0) ? src0 : (isnan(src1) ? src1 : fminf(src0, src1))")
+binop("fmax_raw_pco", tfloat, "",
+      "isnan(src0) ? src0 : (isnan(src1) ? src1 : fmaxf(src0, src1))")
+
 binop_horiz("vec2", 2, tuint, 1, tuint, 1, tuint, """
 dst.x = src0.x;
 dst.y = src1.x;
@@ -1140,6 +1168,8 @@ dst = handle_intermediate_float_result(dst, execution_mode, bit_size);
 if (nir_is_rounding_mode_rtz(execution_mode, bit_size)) {
    if (bit_size == 64)
       dst = _mesa_double_add_rtz(dst, src2);
+   else if (bit_size == 32)
+      dst = _mesa_float_fma_rtz(dst, 1.0f, src2);
    else
       dst = _mesa_double_to_float_rtz((double)dst + (double)src2);
 } else {
@@ -1199,8 +1229,9 @@ if (src0 == 0.0 || src1 == 0.0) {
    dst = handle_intermediate_float_result(dst, execution_mode, bit_size);
 
    if (nir_is_rounding_mode_rtz(execution_mode, 32))
-      dst = _mesa_double_to_float_rtz((double)dst + (double)src2);
-   dst = dst + src2;
+      dst = _mesa_float_fma_rtz(dst, 1.0f, src2);
+   else
+      dst = dst + src2;
 }
 """, description = """
 Floating-point unfused multiply-add with modified zero handling.

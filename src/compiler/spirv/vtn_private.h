@@ -718,6 +718,7 @@ struct vtn_builder {
    unsigned func_param_idx;
 
    unsigned fp_math_ctrl[6];
+   uint32_t denorm_flush_mask;
 
    /* when a physical memory model is choosen */
    bool physical_ptrs;

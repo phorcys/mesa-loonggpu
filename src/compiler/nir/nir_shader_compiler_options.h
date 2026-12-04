@@ -232,6 +232,15 @@ typedef enum {
     */
    nir_io_compact_to_higher_16 = BITFIELD_BIT(13),
 
+   /**
+    * Don't optimize or compact VARYING_SLOT_POS between non-fragment stages.
+    *
+    * Drivers with a fixed vertex-position input ring need the producer's POS
+    * stores to stay in place even when the geometry shader reads only some
+    * position components through gl_in.
+    */
+   nir_io_dont_optimize_pos = BITFIELD_BIT(14),
+
    /* Options affecting the GLSL compiler or Gallium are below. */
 
    /**

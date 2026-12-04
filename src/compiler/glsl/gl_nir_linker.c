@@ -23,6 +23,7 @@
 
 #include "nir.h"
 #include "nir_builder.h"
+#include "nir_serialize.h"
 #include "nir_xfb_info.h"
 #include "gl_nir.h"
 #include "gl_nir_linker.h"
@@ -34,6 +35,7 @@
 #include "main/context.h"
 #include "main/shaderobj.h"
 #include "util/glheader.h"
+#include "util/blob.h"
 #include "util/u_range_remap.h"
 #include "util/perf/cpu_trace.h"
 #include "pipe/p_screen.h"
@@ -1516,6 +1518,37 @@ gl_nir_lower_optimize_varyings(const struct gl_constants *consts,
    /* Lower IO derefs to load and store intrinsics. */
    for (unsigned i = 0; i < num_shaders; i++)
       nir_lower_io_passes(shaders[i], true);
+
+   /* glRasterPos and GL_SELECT/GL_FEEDBACK run the vertex shader on its own
+    * through the draw module and read its built-in outputs back.  The varying
+    * optimisation below culls every vertex output a linked geometry stage does
+    * not read, which leaves that path with nothing to read, so keep the vertex
+    * shader as it is now for the state tracker's draw variant.
+    */
+   if (!spirv &&
+       prog->_LinkedShaders[MESA_SHADER_VERTEX] &&
+       prog->_LinkedShaders[MESA_SHADER_GEOMETRY]) {
+      struct gl_program *vs = prog->_LinkedShaders[MESA_SHADER_VERTEX]->Program;
+
+      if (!vs->base_serialized_nir && vs->nir->info.outputs_written) {
+         struct blob blob;
+         size_t size;
+         nir_shader *copy = nir_shader_clone(NULL, vs->nir);
+
+         /* The outputs are already store_output intrinsics; the declarations
+          * they came from are unused now.  The draw path un-lowers IO itself
+          * and rejects a shader that still has IO variables, so drop them.
+          */
+         nir_remove_dead_variables(copy, nir_var_shader_out, NULL);
+
+         blob_init(&blob);
+         nir_serialize(&blob, copy, false);
+         blob_finish_get_buffer(&blob, &vs->base_serialized_nir, &size);
+         vs->base_serialized_nir_size = size;
+
+         ralloc_free(copy);
+      }
+   }
 
    if (debug_get_bool_option("MESA_GLSL_DISABLE_IO_OPT", false))
       return;

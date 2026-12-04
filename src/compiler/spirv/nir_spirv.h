@@ -62,6 +62,9 @@ struct spirv_to_nir_options {
     */
    bool mediump_16bit_derivatives;
 
+   /* Use packed 4x8 dot products for short byte vectors and wide results. */
+   bool prefer_packed_4x8_dot;
+
    /* These really early AMD extensions don't have capabilities */
    bool amd_gcn_shader;
    bool amd_shader_ballot;
@@ -135,6 +138,10 @@ struct spirv_to_nir_options {
 
       /* Whether OpFMin/OpFMax/OpFClamp should behave like the NMax versions. */
       bool force_nan_preserve_min_max;
+
+      /* FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP* modes to lower at
+       * SPIR-V operation boundaries when requested by the entry point. */
+      uint32_t lower_denorm_flush_mask;
    } workarounds;
 
    /* In Debug Builds, instead of emitting an OS break on failure, just return NULL from

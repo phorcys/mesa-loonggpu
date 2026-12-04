@@ -1231,15 +1231,15 @@ vtn_handle_integer_dot(struct vtn_builder *b, SpvOp opcode,
 
    unsigned packed_bit_size = 8;
    if (glsl_type_is_vector(vtn_src[0]->type)) {
-      /* FINISHME: Is this actually as good or better for platforms that don't
-       * have the special instructions (i.e., one or both of has_dot_4x8 or
-       * has_sudot_4x8 is false)?
-       */
-      if (glsl_get_vector_elements(vtn_src[0]->type) == 4 &&
-          glsl_get_bit_size(vtn_src[0]->type) == 8 &&
-          glsl_get_bit_size(dest_type) <= 32) {
-         src[0] = nir_pack_32_4x8(&b->nb, src[0]);
-         src[1] = nir_pack_32_4x8(&b->nb, src[1]);
+      unsigned components = src[0]->num_components;
+      if (src[0]->bit_size == 8 && components <= 4 &&
+          (b->options->prefer_packed_4x8_dot ||
+           (components == 4 && dest_size <= 32))) {
+         /* Four byte products fit in 32 bits, including mixed signedness.
+          * Zero padding on one operand cancels the corresponding products,
+          * so the other operand can retain the upper bytes of a packed word. */
+         src[0] = nir_pack_32_4x8(&b->nb, nir_pad_vector_imm_int(&b->nb, src[0], 0, 4));
+         src[1] = nir_pack_32_4x8(&b->nb, nir_pad_vector(&b->nb, src[1], 4));
       } else if (glsl_get_vector_elements(vtn_src[0]->type) == 2 &&
                  glsl_get_bit_size(vtn_src[0]->type) == 16 &&
                  glsl_get_bit_size(dest_type) <= 32 &&

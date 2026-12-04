@@ -1337,6 +1337,13 @@ can_optimize_varying(struct linkage_info *linkage, gl_varying_slot location)
          return options_tess_levels;
    }
 
+   /* Drivers with a fixed vertex-position input ring keep POS stores
+    * verbatim through the whole VS->GS link. */
+   if (location == VARYING_SLOT_POS &&
+       linkage->producer_builder.shader->options->io_options &
+          nir_io_dont_optimize_pos)
+      return options_disable_all;
+
    /* All other shader pairs, which are (VS, TCS), (TCS, TES), (VS, TES),
     * (TES, GS), and (VS, GS) can compact and optimize all varyings.
     */
@@ -1578,6 +1585,29 @@ gather_inputs(struct nir_builder *builder, nir_intrinsic_instr *intr, void *cb_d
    return false;
 }
 
+/* An SSA definition inside a loop can take different values on successive
+ * executions of the same store. Geometry shaders may emit a vertex on each
+ * iteration, even when the loop and value are uniform across invocations.
+ */
+static bool
+value_defined_in_store_loop(nir_scalar value, nir_block *store_block)
+{
+   if (nir_scalar_is_const(value))
+      return false;
+
+   for (nir_cf_node *store = store_block->cf_node.parent; store;
+        store = store->parent) {
+      if (store->type != nir_cf_node_loop)
+         continue;
+      for (nir_cf_node *def = nir_def_block(value.def)->cf_node.parent; def;
+           def = def->parent) {
+         if (def == store)
+            return true;
+      }
+   }
+   return false;
+}
+
 static bool
 gather_outputs(struct nir_builder *builder, nir_intrinsic_instr *intr, void *cb_data)
 {
@@ -1762,6 +1792,10 @@ gather_outputs(struct nir_builder *builder, nir_intrinsic_instr *intr, void *cb_
                UNREACHABLE("invalid store_output type");
          }
       }
+
+      if (linkage->producer_stage == MESA_SHADER_GEOMETRY &&
+          value_defined_in_store_loop(value, intr->instr.block))
+         BITSET_CLEAR(linkage->output_equal_mask, slot);
 
       if (linkage->producer_stage == MESA_SHADER_MESH &&
           intr->intrinsic == nir_intrinsic_store_per_vertex_output) {

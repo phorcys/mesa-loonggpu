@@ -12,6 +12,7 @@
 #include "nir/nir_deref.h"
 #include "spirv_info.h"
 #include "NonSemanticShaderDebugInfo100.h"
+#include "GLSL.std.450.h"
 
 #include "util/format/u_format.h"
 #include "util/u_math.h"
@@ -565,8 +566,48 @@ vtn_const_ssa_value(struct vtn_builder *b, nir_constant *constant,
    return val;
 }
 
-struct vtn_ssa_value *
-vtn_ssa_value(struct vtn_builder *b, uint32_t value_id)
+/* Vulkan's denorm mode applies to the final result of an operation, even
+ * when the GLSL.std.450 expansion selects one of its operands. Applying it
+ * here keeps bit-preserving SPIR-V operations and other widths independent.
+ */
+static nir_def *
+vtn_flush_small_magnitude(nir_builder *b, nir_def *x, uint64_t min_normal)
+{
+   const uint64_t sign_bit = UINT64_C(1) << (x->bit_size - 1);
+   nir_def *mag = nir_iand_imm(b, x, sign_bit - 1);
+   return nir_bcsel(b, nir_ult_imm(b, mag, min_normal),
+                    nir_iand_imm(b, x, sign_bit), x);
+}
+
+static struct vtn_ssa_value *
+vtn_flush_float_value(struct vtn_builder *b, struct vtn_ssa_value *src)
+{
+   const bool matrix = glsl_type_is_matrix(src->type);
+   if (!matrix && !glsl_type_is_vector_or_scalar(src->type))
+      return src;
+   const enum glsl_base_type type = glsl_get_base_type(src->type);
+   if (type != GLSL_TYPE_FLOAT16 && type != GLSL_TYPE_FLOAT && type != GLSL_TYPE_DOUBLE)
+      return src;
+   const unsigned bits = glsl_get_bit_size(src->type);
+   if (!nir_is_denorm_flush_to_zero(b->denorm_flush_mask, bits))
+      return src;
+   const uint64_t min_normal = bits == 64 ? UINT64_C(0x0010000000000000) :
+                               bits == 32 ? 0x00800000 : 0x0400;
+
+   /* Keep the original definition available for bit-preserving uses. A
+    * fresh matrix also drops the cached transpose of its unflushed values. */
+   struct vtn_ssa_value *dst = vtn_create_ssa_value(b, src->type);
+   if (matrix) {
+      for (unsigned i = 0; i < glsl_get_matrix_columns(src->type); ++i)
+         dst->elems[i]->def = vtn_flush_small_magnitude(&b->nb, src->elems[i]->def, min_normal);
+   } else {
+      dst->def = vtn_flush_small_magnitude(&b->nb, src->def, min_normal);
+   }
+   return dst;
+}
+
+static struct vtn_ssa_value *
+vtn_raw_ssa_value(struct vtn_builder *b, uint32_t value_id)
 {
    struct vtn_value *val = vtn_untyped_value(b, value_id);
    switch (val->value_type) {
@@ -589,6 +630,13 @@ vtn_ssa_value(struct vtn_builder *b, uint32_t value_id)
    default:
       vtn_fail("Invalid type for an SSA value");
    }
+}
+
+struct vtn_ssa_value *
+vtn_ssa_value(struct vtn_builder *b, uint32_t value_id)
+{
+   struct vtn_ssa_value *value = vtn_raw_ssa_value(b, value_id);
+   return b->denorm_flush_mask ? vtn_flush_float_value(b, value) : value;
 }
 
 struct vtn_value *
@@ -6949,6 +6997,50 @@ vtn_handle_abort(struct vtn_builder *b, const uint32_t *w, unsigned count)
 }
 
 static bool
+vtn_denorm_flush_applies(struct vtn_builder *b, SpvOp opcode, const uint32_t *w)
+{
+   switch (opcode) {
+   case SpvOpExtInst:
+      if (vtn_untyped_value(b, w[3])->ext_handler != vtn_handle_glsl450_instruction)
+         return false;
+      return (w[4] >= GLSLstd450Round && w[4] <= GLSLstd450Fma) ||
+             w[4] == GLSLstd450UnpackHalf2x16 ||
+             (w[4] >= GLSLstd450Length && w[4] <= GLSLstd450Refract) ||
+             (w[4] >= GLSLstd450NMin && w[4] <= GLSLstd450NClamp);
+   case SpvOpFmaKHR:
+   case SpvOpFConvert:
+   case SpvOpFNegate:
+   case SpvOpFAdd:
+   case SpvOpFSub:
+   case SpvOpFMul:
+   case SpvOpFDiv:
+   case SpvOpFRem:
+   case SpvOpFMod:
+   case SpvOpVectorTimesScalar:
+   case SpvOpMatrixTimesScalar:
+   case SpvOpVectorTimesMatrix:
+   case SpvOpMatrixTimesVector:
+   case SpvOpMatrixTimesMatrix:
+   case SpvOpOuterProduct:
+   case SpvOpDot:
+   case SpvOpGroupNonUniformFMin:
+   case SpvOpGroupNonUniformFMax:
+   case SpvOpDPdx:
+   case SpvOpDPdy:
+   case SpvOpFwidth:
+   case SpvOpDPdxFine:
+   case SpvOpDPdyFine:
+   case SpvOpFwidthFine:
+   case SpvOpDPdxCoarse:
+   case SpvOpDPdyCoarse:
+   case SpvOpFwidthCoarse:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
 vtn_handle_body_instruction(struct vtn_builder *b, SpvOp opcode,
                             const uint32_t *w, unsigned count)
 {
@@ -6975,6 +7067,11 @@ vtn_handle_body_instruction(struct vtn_builder *b, SpvOp opcode,
          info->column = b->col;
       }
    }
+
+   const uint32_t flush = b->options->workarounds.lower_denorm_flush_mask &
+                          b->shader->info.float_controls_execution_mode;
+   if (flush && vtn_denorm_flush_applies(b, opcode, w))
+      b->denorm_flush_mask = flush;
 
    switch (opcode) {
    case SpvOpLabel:
@@ -7525,6 +7622,20 @@ vtn_handle_body_instruction(struct vtn_builder *b, SpvOp opcode,
 
    default:
       vtn_fail_with_opcode("Unhandled opcode", opcode);
+   }
+
+   if (b->denorm_flush_mask) {
+      struct vtn_value *result = vtn_value(b, w[2], vtn_value_type_ssa);
+      if (opcode == SpvOpExtInst && w[4] == GLSLstd450UnpackHalf2x16 &&
+          nir_is_denorm_flush_to_zero(flush, 16)) {
+         /* After exact expansion, 0x38800000 is the smallest normal half. */
+         result->ssa->def = vtn_flush_small_magnitude(&b->nb, result->ssa->def, 0x38800000);
+      } else if (opcode == SpvOpExtInst && w[4] == GLSLstd450ModfStruct) {
+         result->ssa->elems[0] = vtn_flush_float_value(b, result->ssa->elems[0]);
+      } else {
+         result->ssa = vtn_flush_float_value(b, result->ssa);
+      }
+      b->denorm_flush_mask = 0;
    }
 
    vtn_assert(b->nb.fp_math_ctrl == nir_fp_fast_math);

@@ -3235,3 +3235,21 @@ intrinsic("load_sampler_handle_kk", [1], 1, [],
 image("fence_kk")
 # Store clip distance to vertex output.
 store("clip_distance_kk", [], [BASE])
+
+# LG200 atomics with a private Vulkan buffer descriptor and a
+# wave-uniform byte offset. Data operands and the result have the element width.
+intrinsic("buffer_atomic_loonggpu", src_comp=[1, 1, 1], dest_comp=1,
+          indices=[ACCESS, ATOMIC_OP], bit_sizes=[32, 64])
+intrinsic("buffer_atomic_swap_loonggpu", src_comp=[1, 1, 1, 1], dest_comp=1,
+          indices=[ACCESS, ATOMIC_OP], bit_sizes=[32, 64])
+
+# LG200 subgroup-wide 8x16 by 16x8 byte contraction. Each lane supplies
+# four packed bytes of each input and two 32-bit accumulator words.
+intrinsic("mma_8816_loonggpu", src_comp=[1, 1, 2], dest_comp=2,
+          indices=[CMAT_SIGNED_MASK], bit_sizes=[32], flags=SUBGROUP_FLAGS)
+
+# The scalar handle ties each unpack to the single 32-word instruction.
+intrinsic("mma_323216_loonggpu", src_comp=[4, 4], dest_comp=1,
+          indices=[CMAT_SIGNED_MASK], bit_sizes=[32], flags=SUBGROUP_FLAGS)
+intrinsic("mma_323216_result_loonggpu", src_comp=[1], dest_comp=1,
+          indices=[BASE], bit_sizes=[32], flags=[CAN_ELIMINATE, CAN_REORDER])

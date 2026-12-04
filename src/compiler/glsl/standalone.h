@@ -24,6 +24,8 @@
 #ifndef GLSL_STANDALONE_H
 #define GLSL_STANDALONE_H
 
+#include <stdbool.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -36,6 +38,8 @@ struct standalone_options {
    int do_link;
    int just_log;
    int lower_precision;
+   unsigned max_shader_storage_block_size;
+   bool frag_coord_is_sysval;
 };
 
 struct gl_shader_program;

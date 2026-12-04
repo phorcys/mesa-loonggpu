@@ -898,6 +898,9 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
       break;
 
    /* Intrinsics which are always divergent */
+   case nir_intrinsic_mma_8816_loonggpu:
+   case nir_intrinsic_mma_323216_loonggpu:
+   case nir_intrinsic_mma_323216_result_loonggpu:
    case nir_intrinsic_inverse_ballot:
    case nir_intrinsic_load_color0_amd:
    case nir_intrinsic_load_color1_amd:
@@ -964,6 +967,8 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_deref_atomic_swap:
    case nir_intrinsic_ssbo_atomic:
    case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_buffer_atomic_loonggpu:
+   case nir_intrinsic_buffer_atomic_swap_loonggpu:
    case nir_intrinsic_ssbo_atomic_ir3:
    case nir_intrinsic_ssbo_atomic_swap_ir3:
    case nir_intrinsic_image_deref_atomic:

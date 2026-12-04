@@ -233,8 +233,9 @@ get_number_of_slots(struct lower_io_state *state,
        !nir_is_arrayed_io(var, state->builder.shader->info.stage))
       return 1;
 
-   return state->type_size(type, var->data.bindless) /
-          (uses_high_dvec2_semantic(state, var) ? 2 : 1);
+   const bool compact = uses_high_dvec2_semantic(state, var) &&
+      !(state->options & nir_lower_io_preserve_64bit_vertex_locations);
+   return state->type_size(type, var->data.bindless) / (compact ? 2 : 1);
 }
 
 static nir_def *
@@ -495,12 +496,14 @@ lower_load(nir_intrinsic_instr *intrin, struct lower_io_state *state,
        state->options & (nir_lower_io_lower_64bit_to_32_new |
                          nir_lower_io_lower_64bit_to_32)) {
       nir_builder *b = &state->builder;
-      bool use_high_dvec2_semantic = uses_high_dvec2_semantic(state, var);
+      const bool use_high_dvec2_semantic = uses_high_dvec2_semantic(state, var);
+      const bool preserve_locations =
+         state->options & nir_lower_io_preserve_64bit_vertex_locations;
 
       /* Each slot is a dual slot, so divide the offset within the variable
        * by 2.
        */
-      if (use_high_dvec2_semantic)
+      if (use_high_dvec2_semantic && !preserve_locations)
          offset = nir_ushr_imm(b, offset, 1);
 
       const unsigned slot_size = state->type_size(glsl_dvec_type(2), false);
@@ -529,7 +532,7 @@ lower_load(nir_intrinsic_instr *intrin, struct lower_io_state *state,
          if (use_high_dvec2_semantic) {
             /* Increment the offset when we wrap around the dual slot. */
             if (high_dvec2)
-               offset = nir_iadd_imm(b, offset, slot_size);
+               offset = nir_iadd_imm(b, offset, slot_size * (preserve_locations ? 2 : 1));
             high_dvec2 = !high_dvec2;
          } else {
             offset = nir_iadd_imm(b, offset, slot_size);
