@@ -217,12 +217,28 @@ vk_pipeline_shader_stage_to_nir(struct vk_device *device,
    if (nir == NULL)
       return vk_errorf(device, VK_ERROR_UNKNOWN, "spirv_to_nir failed");
 
+   const bool require_full_subgroups =
+      !!(info->flags & VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT);
+
    vk_set_subgroup_size(
       nir, properties->subgroupSize, properties->minSubgroupSize,
       properties->maxSubgroupSize, vk_spirv_version(spirv_data, spirv_size),
       info->pNext,
       info->flags & VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT,
-      info->flags & VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT);
+      require_full_subgroups);
+
+   /* Honour VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT by
+    * rounding the X workgroup dimension up to a multiple of the subgroup size
+    * before the driver compiles, so the compiled builtins, the dispatch
+    * geometry and the invocation statistics all see the same padded size and
+    * every subgroup of the dispatch is full.  A driver that satisfies the flag
+    * through wave selection is unaffected: the rounding only happens when the
+    * flag is set. */
+   if (require_full_subgroups && stage == MESA_SHADER_COMPUTE &&
+       !nir->info.workgroup_size_variable && properties->subgroupSize) {
+      nir->info.workgroup_size[0] =
+         ALIGN_POT(nir->info.workgroup_size[0], properties->subgroupSize);
+   }
 
    if (pipeline_flags & VK_PIPELINE_CREATE_2_VIEW_INDEX_FROM_DEVICE_INDEX_BIT_KHR)
       NIR_PASS(_, nir, nir_lower_view_index_to_device_index);

@@ -25,6 +25,7 @@
 
 #include "util/perf/cpu_trace.h"
 #include "util/u_debug.h"
+#include "util/timespec.h"
 #include <inttypes.h>
 
 #include "vk_alloc.h"
@@ -553,7 +554,7 @@ vk_queue_push_submit(struct vk_queue *queue,
    mtx_unlock(&queue->submit.mutex);
 }
 
-static VkResult
+VkResult
 vk_queue_drain(struct vk_queue *queue)
 {
    VkResult result = VK_SUCCESS;
@@ -565,7 +566,12 @@ vk_queue_drain(struct vk_queue *queue)
          break;
       }
 
-      int ret = cnd_wait(&queue->submit.pop, &queue->submit.mutex);
+      /* Loss can be reported by another queue, or by this submit thread
+       * before it removes the failed submit and signals pop. */
+      struct timespec until;
+      timespec_get(&until, TIME_UTC);
+      timespec_add_msec(&until, &until, 100);
+      int ret = cnd_timedwait(&queue->submit.pop, &queue->submit.mutex, &until);
       if (ret == thrd_error) {
          result = vk_queue_set_lost(queue, "cnd_wait failed");
          break;
@@ -822,7 +828,10 @@ vk_queue_stop_submit_thread(struct vk_queue *queue)
 
    thrd_join(queue->submit.thread, NULL);
 
-   assert(list_is_empty(&queue->submit.submits));
+   /* A failed wait/driver_submit leaves the current and following submissions
+    * queued.  After joining the worker, vk_queue_finish owns their cleanup. */
+   assert(list_is_empty(&queue->submit.submits) ||
+          vk_device_is_lost_no_report(queue->base.device));
    queue->submit.mode = VK_QUEUE_SUBMIT_MODE_IMMEDIATE;
 }
 
@@ -1142,6 +1151,8 @@ vk_queue_submit(struct vk_queue *queue,
       if (unlikely(result != VK_SUCCESS))
          goto fail;
 
+      if (queue->driver_submit_enqueued)
+         queue->driver_submit_enqueued(queue, submit);
       vk_queue_push_submit(queue, submit);
 
       return VK_SUCCESS;

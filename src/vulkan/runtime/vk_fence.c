@@ -428,10 +428,11 @@ vk_common_GetFenceFdKHR(VkDevice _device,
 
    struct vk_sync *sync = vk_fence_get_active_sync(fence);
 
+   int fd = -1;
    VkResult result;
    switch (pGetFdInfo->handleType) {
    case VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT:
-      result = vk_sync_export_opaque_fd(device, sync, pFd);
+      result = vk_sync_export_opaque_fd(device, sync, &fd);
       if (unlikely(result != VK_SUCCESS))
          return result;
       break;
@@ -449,7 +450,7 @@ vk_common_GetFenceFdKHR(VkDevice _device,
             return result;
       }
 
-      result = vk_sync_export_sync_file(device, sync, pFd);
+      result = vk_sync_export_sync_file(device, sync, &fd);
       if (unlikely(result != VK_SUCCESS))
          return result;
 
@@ -467,8 +468,12 @@ vk_common_GetFenceFdKHR(VkDevice _device,
        */
       if (sync == &fence->permanent) {
          result = vk_sync_reset(device, sync);
-         if (unlikely(result != VK_SUCCESS))
+         if (unlikely(result != VK_SUCCESS)) {
+            /* A failed export does not transfer FD ownership to the caller. */
+            if (fd >= 0)
+               close(fd);
             return result;
+         }
       }
       break;
 
@@ -485,6 +490,7 @@ vk_common_GetFenceFdKHR(VkDevice _device,
     */
    vk_fence_reset_temporary(device, fence);
 
+   *pFd = fd;
    return VK_SUCCESS;
 }
 

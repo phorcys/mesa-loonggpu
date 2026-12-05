@@ -71,6 +71,11 @@ struct vk_queue {
    VkResult (*driver_submit)(struct vk_queue *queue,
                              struct vk_queue_submit *submit);
 
+   /* Called once a threaded submit is ready to enqueue, before the worker
+    * can execute it. The callback cannot fail. */
+   void (*driver_submit_enqueued)(struct vk_queue *queue,
+                                  const struct vk_queue_submit *submit);
+
    struct {
       /** Current submit mode
        *
@@ -245,6 +250,7 @@ vk_queue_unlock(struct vk_queue *queue)
  */
 VkResult vk_queue_enable_submit_thread(struct vk_queue *queue);
 
+VkResult vk_queue_drain(struct vk_queue *queue);
 VkResult vk_queue_flush(struct vk_queue *queue, uint32_t *submit_count_out);
 
 VkResult PRINTFLIKE(4, 5)

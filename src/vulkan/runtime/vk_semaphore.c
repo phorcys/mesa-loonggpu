@@ -637,10 +637,11 @@ vk_common_GetSemaphoreFdKHR(VkDevice _device,
 
    struct vk_sync *sync = vk_semaphore_get_active_sync(semaphore);
 
+   int fd = -1;
    VkResult result;
    switch (pGetFdInfo->handleType) {
    case VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT:
-      result = vk_sync_export_opaque_fd(device, sync, pFd);
+      result = vk_sync_export_opaque_fd(device, sync, &fd);
       if (result != VK_SUCCESS)
          return result;
       break;
@@ -681,7 +682,7 @@ vk_common_GetSemaphoreFdKHR(VkDevice _device,
             return result;
       }
 
-      result = vk_sync_export_sync_file(device, sync, pFd);
+      result = vk_sync_export_sync_file(device, sync, &fd);
       if (unlikely(result != VK_SUCCESS))
          return result;
 
@@ -699,8 +700,12 @@ vk_common_GetSemaphoreFdKHR(VkDevice _device,
        */
       if (sync == &semaphore->permanent) {
          result = vk_sync_reset(device, sync);
-         if (unlikely(result != VK_SUCCESS))
+         if (unlikely(result != VK_SUCCESS)) {
+            /* A failed export does not transfer FD ownership to the caller. */
+            if (fd >= 0)
+               close(fd);
             return result;
+         }
       }
       break;
 
@@ -717,6 +722,7 @@ vk_common_GetSemaphoreFdKHR(VkDevice _device,
     */
    vk_semaphore_reset_temporary(device, semaphore);
 
+   *pFd = fd;
    return VK_SUCCESS;
 }
 

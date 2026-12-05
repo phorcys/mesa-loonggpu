@@ -191,7 +191,11 @@ vk_common_CreateRenderPass(VkDevice _device,
          assert(ref->subpass < pCreateInfo->subpassCount);
          VkSubpassDescription2 *subpass = &subpasses[ref->subpass];
 
-         assert(ref->inputAttachmentIndex < subpass->inputAttachmentCount);
+         if (ref->inputAttachmentIndex >= subpass->inputAttachmentCount) {
+            vk_free2(&device->alloc, pAllocator, create_info);
+            return vk_errorf(device, VK_ERROR_VALIDATION_FAILED_EXT,
+                             "input attachment aspect reference is outside the subpass input attachments");
+         }
          VkAttachmentReference2 *att = (VkAttachmentReference2 *)
             &subpass->pInputAttachments[ref->inputAttachmentIndex];
 

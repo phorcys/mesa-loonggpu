@@ -841,6 +841,7 @@ vk_dynamic_graphics_state_init_ms(struct vk_dynamic_graphics_state *dst,
    dst->ms.sample_mask = ms->sample_mask;
    dst->ms.alpha_to_coverage_enable = ms->alpha_to_coverage_enable;
    dst->ms.alpha_to_one_enable = ms->alpha_to_one_enable;
+   dst->ms.sample_shading_enable = ms->sample_shading_enable;
    dst->ms.sample_locations_enable = ms->sample_locations_enable;
 
    if (IS_NEEDED(MS_SAMPLE_LOCATIONS) && ms->sample_locations)

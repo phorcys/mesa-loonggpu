@@ -339,3 +339,16 @@ idep_vulkan_runtime = declare_dependency(
     idep_vulkan_runtime_body,
   ]
 )
+
+if with_tests
+  test(
+    'vk_pipeline_cache_tests',
+    executable(
+      'vk_pipeline_cache_tests',
+      'tests/pipeline_cache.c',
+      include_directories : [inc_include, inc_src],
+      dependencies : [vulkan_runtime_deps, idep_vulkan_runtime],
+    ),
+    suite : ['vulkan'],
+  )
+endif

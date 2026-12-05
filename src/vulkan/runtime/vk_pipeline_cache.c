@@ -757,6 +757,22 @@ vk_common_GetPipelineCacheData(VkDevice _device,
          if (object->ops->serialize == NULL)
             continue;
 
+         /* A serializer may decline an individual object. Establish that it
+          * can be exported before consuming space for its key and header:
+          * the size query excludes declined objects, so even their metadata
+          * can overflow a buffer sized exactly for the remaining objects.
+          */
+         if (pData && p_atomic_read(&object->data_size) == 0) {
+            struct blob size_blob;
+            blob_init_fixed(&size_blob, NULL, SIZE_MAX);
+            uint32_t data_size;
+            bool serializable = vk_pipeline_cache_object_serialize(
+               cache, object, &size_blob, &data_size);
+            blob_finish(&size_blob);
+            if (!serializable)
+               continue;
+         }
+
          size_t blob_size_save = blob.size;
 
          int32_t type = find_type_for_ops(device->physical, object->ops);
