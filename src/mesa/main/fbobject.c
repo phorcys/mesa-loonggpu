@@ -1510,6 +1510,8 @@ _mesa_test_framebuffer_completeness(struct gl_context *ctx,
 
          if (ctx->st->screen->caps.indep_blend_func &&
              ((baseFormat == GL_RGB) ||
+              ((baseFormat == GL_RED || baseFormat == GL_RG) &&
+               util_format_has_alpha(attFormat)) ||
               (baseFormat == GL_LUMINANCE && !util_format_is_luminance(attFormat)) ||
               (baseFormat == GL_INTENSITY && !util_format_is_intensity(attFormat))))
             fb->_BlendForceAlphaToOne |= (1 << i);
@@ -3164,7 +3166,9 @@ get_render_buffer_parameteriv(struct gl_context *ctx,
       *params = get_component_bits(pname, rb->_BaseFormat, rb->Format);
       return;
    case GL_RENDERBUFFER_SAMPLES:
-      if ((_mesa_is_desktop_gl(ctx) && ctx->Extensions.ARB_framebuffer_object)
+      if ((_mesa_is_desktop_gl(ctx) &&
+           (ctx->Extensions.ARB_framebuffer_object ||
+            ctx->Extensions.EXT_framebuffer_multisample))
           || _mesa_is_gles3(ctx)) {
          *params = rb->NumSamples;
          return;

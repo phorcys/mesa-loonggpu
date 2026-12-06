@@ -1,6 +1,8 @@
 /*
  * Copyright 2015 Philip Taylor <philip@zaynar.co.uk>
  * Copyright 2018 Advanced Micro Devices, Inc.
+ * Copyright (c) 2020-2022 Hans-Kristian Arntzen
+ * Copyright (c) 2022 Intel Corporation
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -25,8 +27,7 @@
 /**
  * \file texcompress_astc.c
  *
- * Decompression code for GL_KHR_texture_compression_astc_ldr, which is just
- * ASTC 2D LDR.
+ * Decompression of 2D ASTC LDR and HDR blocks.
  *
  * The ASTC 2D LDR decoder (without the sRGB part) was copied from the OASTC
  * library written by Philip Taylor. I added sRGB support and adjusted it for
@@ -35,7 +36,10 @@
 
 #include "texcompress_astc.h"
 #include "macros.h"
+#include "util/format_srgb.h"
 #include "util/half_float.h"
+#include <algorithm>
+#include "util/u_math.h"
 #include <stdio.h>
 #include <cstdlib>  // for abort() on windows
 #include <stdarg.h>
@@ -207,27 +211,27 @@ static void unpack_quint_block(int n, uint32_t in, uint8_t *out)
 }
 
 
-struct uint8x4_t
+struct Endpoint
 {
-   uint8_t v[4];
+   uint16_t v[4];
 
-   uint8x4_t() { }
+   Endpoint() { }
 
-   uint8x4_t(int a, int b, int c, int d)
+   Endpoint(int a, int b, int c, int d)
    {
-      assert(0 <= a && a <= 255);
-      assert(0 <= b && b <= 255);
-      assert(0 <= c && c <= 255);
-      assert(0 <= d && d <= 255);
+      assert(0 <= a && a <= 0xfff);
+      assert(0 <= b && b <= 0xfff);
+      assert(0 <= c && c <= 0xfff);
+      assert(0 <= d && d <= 0xfff);
       v[0] = a;
       v[1] = b;
       v[2] = c;
       v[3] = d;
    }
 
-   static uint8x4_t clamped(int a, int b, int c, int d)
+   static Endpoint clamped(int a, int b, int c, int d)
    {
-      uint8x4_t r;
+      Endpoint r;
       r.v[0] = MAX2(0, MIN2(255, a));
       r.v[1] = MAX2(0, MIN2(255, b));
       r.v[2] = MAX2(0, MIN2(255, c));
@@ -236,14 +240,14 @@ struct uint8x4_t
    }
 };
 
-static uint8x4_t blue_contract(int r, int g, int b, int a)
+static Endpoint blue_contract(int r, int g, int b, int a)
 {
-   return uint8x4_t((r+b) >> 1, (g+b) >> 1, b, a);
+   return Endpoint((r+b) >> 1, (g+b) >> 1, b, a);
 }
 
-static uint8x4_t blue_contract_clamped(int r, int g, int b, int a)
+static Endpoint blue_contract_clamped(int r, int g, int b, int a)
 {
-   return uint8x4_t::clamped((r+b) >> 1, (g+b) >> 1, b, a);
+   return Endpoint::clamped((r+b) >> 1, (g+b) >> 1, b, a);
 }
 
 static void bit_transfer_signed(int &a, int &b)
@@ -537,14 +541,14 @@ struct OutputBitVector
 class Decoder
 {
 public:
-   Decoder(int block_w, int block_h, int block_d, bool srgb, bool output_unorm8)
+   Decoder(int block_w, int block_h, int block_d, bool srgb, bool output_unorm8, bool hdr)
       : block_w(block_w), block_h(block_h), block_d(block_d), srgb(srgb),
-        output_unorm8(output_unorm8) {}
+        output_unorm8(output_unorm8), hdr(hdr) {}
 
    decode_error::type decode(const uint8_t *in, uint16_t *output) const;
 
    int block_w, block_h, block_d;
-   bool srgb, output_unorm8;
+   bool srgb, output_unorm8, hdr;
 };
 
 struct Block
@@ -614,8 +618,9 @@ struct Block
    /* Calculated by compute_infill_weights(); */
    uint8_t infill_weights[2][216]; /* large enough for 6x6x6 */
 
-   /* Calculated by decode_colour_endpoints(); */
-   uint8x4_t endpoints_decoded[2][4];
+   /* Calculated by decode_colour_endpoints(): */
+   Endpoint endpoints_decoded[2][4];
+   unsigned hdr_channels[4];
 
    void calculate_from_weights();
    void calculate_remaining_bits();
@@ -630,7 +635,7 @@ struct Block
    decode_error::type decode_void_extent(InputBitVector in);
    void decode_cem(InputBitVector in);
    void unpack_colour_endpoints(InputBitVector in);
-   void decode_colour_endpoints();
+   void decode_colour_endpoints(const Decoder &decoder);
    void unpack_weights(InputBitVector in);
    void compute_infill_weights(int block_w, int block_h, int block_d);
 
@@ -685,9 +690,8 @@ decode_error::type Block::decode_void_extent(InputBitVector block)
 
    /* TODO: maybe we should do something useful with the extent coordinates? */
 
-   if (void_extent_d) {
-      return decode_error::unsupported_hdr_void_extent;
-   }
+   if (block.get_bits(10, 2) != 3)
+      return decode_error::reserved_block_mode_1;
 
    if (void_extent_min_s == 0x1fff && void_extent_max_s == 0x1fff
        && void_extent_min_t == 0x1fff && void_extent_max_t == 0x1fff) {
@@ -985,58 +989,229 @@ void Block::unpack_colour_endpoints(InputBitVector in)
    }
 }
 
-void Block::decode_colour_endpoints()
+/* HDR endpoint bit assignments follow compiler/glsl/astc_decoder.glsl. */
+static Endpoint hdr_rgb(int r, int g, int b)
+{
+   return Endpoint(CLAMP(r, 0, 0xfff), CLAMP(g, 0, 0xfff), CLAMP(b, 0, 0xfff), 0x780);
+}
+
+static void decode_endpoint_hdr_rgb_scale(Endpoint &ep0, Endpoint &ep1,
+   int v0, int v1, int v2, int v3)
+{
+   int mode_value = ((v0 & 0xc0) >> 6) | ((v1 & 0x80) >> 5) | ((v2 & 0x80) >> 4);
+   int major_component;
+   int mode;
+
+   if ((mode_value & 0xc) != 0xc) {
+      major_component = mode_value >> 2;
+      mode = mode_value & 3;
+   } else if (mode_value != 0xf) {
+      major_component = mode_value & 3;
+      mode = 4;
+   } else {
+      major_component = 0;
+      mode = 5;
+   }
+
+   int red = v0 & 0x3f;
+   int green = v1 & 0x1f;
+   int blue = v2 & 0x1f;
+   int scale = v3 & 0x1f;
+
+   int x0 = (v1 >> 6) & 1;
+   int x1 = (v1 >> 5) & 1;
+   int x2 = (v2 >> 6) & 1;
+   int x3 = (v2 >> 5) & 1;
+   int x4 = (v3 >> 7) & 1;
+   int x5 = (v3 >> 6) & 1;
+   int x6 = (v3 >> 5) & 1;
+
+   int ohm = 1 << mode;
+   if ((ohm & 0x30) != 0) green |= x0 << 6;
+   if ((ohm & 0x3a) != 0) green |= x1 << 5;
+   if ((ohm & 0x30) != 0) blue |= x2 << 6;
+   if ((ohm & 0x3a) != 0) blue |= x3 << 5;
+   if ((ohm & 0x3d) != 0) scale |= x6 << 5;
+   if ((ohm & 0x2d) != 0) scale |= x5 << 6;
+   if ((ohm & 0x04) != 0) scale |= x4 << 7;
+   if ((ohm & 0x3b) != 0) red |= x4 << 6;
+   if ((ohm & 0x04) != 0) red |= x3 << 6;
+   if ((ohm & 0x10) != 0) red |= x5 << 7;
+   if ((ohm & 0x0f) != 0) red |= x2 << 7;
+   if ((ohm & 0x05) != 0) red |= x1 << 8;
+   if ((ohm & 0x0a) != 0) red |= x0 << 8;
+   if ((ohm & 0x05) != 0) red |= x0 << 9;
+   if ((ohm & 0x02) != 0) red |= x6 << 9;
+   if ((ohm & 0x01) != 0) red |= x3 << 10;
+   if ((ohm & 0x02) != 0) red |= x5 << 10;
+
+   int shamt = MAX2(mode, 1);
+   red <<= shamt;
+   green <<= shamt;
+   blue <<= shamt;
+   scale <<= shamt;
+
+   if (mode != 5) {
+      green = red - green;
+      blue = red - blue;
+   }
+
+   if (major_component == 1)
+      std::swap(red, green);
+   else if (major_component == 2)
+      std::swap(red, blue);
+
+   ep1 = hdr_rgb(red, green, blue);
+   ep0 = hdr_rgb(red - scale, green - scale, blue - scale);
+}
+
+static void decode_endpoint_hdr_rgb_direct(Endpoint &ep0, Endpoint &ep1,
+      int v0, int v1, int v2, int v3, int v4, int v5)
+{
+   int major_component = ((v4 & 0x80) >> 7) | ((v5 & 0x80) >> 6);
+
+   if (major_component == 3) {
+      ep0 = Endpoint(v0 << 4, v2 << 4, (v4 & 0x7f) << 5, 0x780);
+      ep1 = Endpoint(v1 << 4, v3 << 4, (v5 & 0x7f) << 5, 0x780);
+      return;
+   }
+
+   int mode = ((v1 & 0x80) >> 7) | ((v2 & 0x80) >> 6) | ((v3 & 0x80) >> 5);
+   int va = v0 | ((v1 & 0x40) << 2);
+   int vb0 = v2 & 0x3f;
+   int vb1 = v3 & 0x3f;
+   int vc = v1 & 0x3f;
+   int vd0 = v4 & 0x7f;
+   int vd1 = v5 & 0x7f;
+
+   int d_bits = 7 - (mode & 1);
+   if ((mode & 5) == 4)
+      d_bits -= 2;
+
+   vd0 = util_mask_sign_extend(vd0, d_bits);
+   vd1 = util_mask_sign_extend(vd1, d_bits);
+
+   int x0 = (v2 >> 6) & 1;
+   int x1 = (v3 >> 6) & 1;
+   int x2 = (v4 >> 6) & 1;
+   int x3 = (v5 >> 6) & 1;
+   int x4 = (v4 >> 5) & 1;
+   int x5 = (v5 >> 5) & 1;
+
+   int ohm = 1 << mode;
+   if ((ohm & 0xa4) != 0) va |= x0 << 9;
+   if ((ohm & 0x08) != 0) va |= x2 << 9;
+   if ((ohm & 0x50) != 0) va |= x4 << 9;
+   if ((ohm & 0x50) != 0) va |= x5 << 10;
+   if ((ohm & 0xa0) != 0) va |= x1 << 10;
+   if ((ohm & 0xc0) != 0) va |= x2 << 11;
+
+   if ((ohm & 0x04) != 0) vc |= x1 << 6;
+   if ((ohm & 0xe8) != 0) vc |= x3 << 6;
+   if ((ohm & 0x20) != 0) vc |= x2 << 7;
+
+   if ((ohm & 0x5b) != 0) vb0 |= x0 << 6;
+   if ((ohm & 0x5b) != 0) vb1 |= x1 << 6;
+   if ((ohm & 0x12) != 0) vb0 |= x2 << 7;
+   if ((ohm & 0x12) != 0) vb1 |= x3 << 7;
+
+   int shamt = (mode >> 1) ^ 3;
+   va <<= shamt;
+   vb0 <<= shamt;
+   vb1 <<= shamt;
+   vc <<= shamt;
+   vd0 *= 1 << shamt;
+   vd1 *= 1 << shamt;
+
+   ep1 = hdr_rgb(va, va - vb0, va - vb1);
+   ep0 = hdr_rgb(va - vc, va - vb0 - vc - vd0, va - vb1 - vc - vd1);
+
+   if (major_component == 1) {
+      std::swap(ep0.v[0], ep0.v[1]);
+      std::swap(ep1.v[0], ep1.v[1]);
+   } else if (major_component == 2) {
+      std::swap(ep0.v[0], ep0.v[2]);
+      std::swap(ep1.v[0], ep1.v[2]);
+   }
+}
+
+static void decode_endpoint_hdr_alpha(uint16_t &ep0, uint16_t &ep1, int v6, int v7)
+{
+   int mode = ((v6 >> 7) & 1) | ((v7 >> 6) & 2);
+   v6 &= 0x7f;
+   v7 &= 0x7f;
+
+   if (mode == 3) {
+      ep0 = v6 << 5;
+      ep1 = v7 << 5;
+   } else {
+      v6 |= (v7 << (mode + 1)) & 0x780;
+      v7 &= 0x3f >> mode;
+      v7 ^= 0x20 >> mode;
+      v7 -= 0x20 >> mode;
+      v6 <<= 4 - mode;
+      v7 *= 1 << (4 - mode);
+      v7 += v6;
+      v7 = CLAMP(v7, 0, 0xfff);
+      ep0 = v6;
+      ep1 = v7;
+   }
+}
+
+void Block::decode_colour_endpoints(const Decoder &decoder)
 {
    int cem_values_idx = 0;
    for (int part = 0; part < num_parts; ++part) {
       uint8_t *v = &colour_endpoints[cem_values_idx];
       int v0 = v[0];
       int v1 = v[1];
-      int v2 = v[2];
-      int v3 = v[3];
-      int v4 = v[4];
-      int v5 = v[5];
-      int v6 = v[6];
-      int v7 = v[7];
-      cem_values_idx += ((cems[part] >> 2) + 1) * 2;
+      const int count = ((cems[part] >> 2) + 1) * 2;
+      int v2 = count >= 4 ? v[2] : 0;
+      int v3 = count >= 4 ? v[3] : 0;
+      int v4 = count >= 6 ? v[4] : 0;
+      int v5 = count >= 6 ? v[5] : 0;
+      int v6 = count >= 8 ? v[6] : 0;
+      int v7 = count >= 8 ? v[7] : 0;
+      cem_values_idx += count;
+      unsigned hdr_mask = 0;
 
-      uint8x4_t e0, e1;
+      Endpoint e0, e1;
       int s0, s1, L0, L1;
 
       switch (cems[part])
       {
       case 0:
-         e0 = uint8x4_t(v0, v0, v0, 0xff);
-         e1 = uint8x4_t(v1, v1, v1, 0xff);
+         e0 = Endpoint(v0, v0, v0, 0xff);
+         e1 = Endpoint(v1, v1, v1, 0xff);
          break;
       case 1:
          L0 = (v0 >> 2) | (v1 & 0xc0);
          L1 = L0 + (v1 & 0x3f);
          if (L1 > 0xff)
             L1 = 0xff;
-         e0 = uint8x4_t(L0, L0, L0, 0xff);
-         e1 = uint8x4_t(L1, L1, L1, 0xff);
+         e0 = Endpoint(L0, L0, L0, 0xff);
+         e1 = Endpoint(L1, L1, L1, 0xff);
          break;
       case 4:
-         e0 = uint8x4_t(v0, v0, v0, v2);
-         e1 = uint8x4_t(v1, v1, v1, v3);
+         e0 = Endpoint(v0, v0, v0, v2);
+         e1 = Endpoint(v1, v1, v1, v3);
          break;
       case 5:
          bit_transfer_signed(v1, v0);
          bit_transfer_signed(v3, v2);
-         e0 = uint8x4_t(v0, v0, v0, v2);
-         e1 = uint8x4_t::clamped(v0+v1, v0+v1, v0+v1, v2+v3);
+         e0 = Endpoint(v0, v0, v0, v2);
+         e1 = Endpoint::clamped(v0+v1, v0+v1, v0+v1, v2+v3);
          break;
       case 6:
-         e0 = uint8x4_t(v0*v3 >> 8, v1*v3 >> 8, v2*v3 >> 8, 0xff);
-         e1 = uint8x4_t(v0, v1, v2, 0xff);
+         e0 = Endpoint(v0*v3 >> 8, v1*v3 >> 8, v2*v3 >> 8, 0xff);
+         e1 = Endpoint(v0, v1, v2, 0xff);
          break;
       case 8:
          s0 = v0 + v2 + v4;
          s1 = v1 + v3 + v5;
          if (s1 >= s0) {
-            e0 = uint8x4_t(v0, v2, v4, 0xff);
-            e1 = uint8x4_t(v1, v3, v5, 0xff);
+            e0 = Endpoint(v0, v2, v4, 0xff);
+            e1 = Endpoint(v1, v3, v5, 0xff);
          } else {
             e0 = blue_contract(v1, v3, v5, 0xff);
             e1 = blue_contract(v0, v2, v4, 0xff);
@@ -1047,23 +1222,23 @@ void Block::decode_colour_endpoints()
          bit_transfer_signed(v3, v2);
          bit_transfer_signed(v5, v4);
          if (v1 + v3 + v5 >= 0) {
-            e0 = uint8x4_t(v0, v2, v4, 0xff);
-            e1 = uint8x4_t::clamped(v0+v1, v2+v3, v4+v5, 0xff);
+            e0 = Endpoint(v0, v2, v4, 0xff);
+            e1 = Endpoint::clamped(v0+v1, v2+v3, v4+v5, 0xff);
          } else {
             e0 = blue_contract_clamped(v0+v1, v2+v3, v4+v5, 0xff);
             e1 = blue_contract(v0, v2, v4, 0xff);
          }
          break;
       case 10:
-         e0 = uint8x4_t(v0*v3 >> 8, v1*v3 >> 8, v2*v3 >> 8, v4);
-         e1 = uint8x4_t(v0, v1, v2, v5);
+         e0 = Endpoint(v0*v3 >> 8, v1*v3 >> 8, v2*v3 >> 8, v4);
+         e1 = Endpoint(v0, v1, v2, v5);
          break;
       case 12:
          s0 = v0 + v2 + v4;
          s1 = v1 + v3 + v5;
          if (s1 >= s0) {
-            e0 = uint8x4_t(v0, v2, v4, v6);
-            e1 = uint8x4_t(v1, v3, v5, v7);
+            e0 = Endpoint(v0, v2, v4, v6);
+            e1 = Endpoint(v1, v3, v5, v7);
          } else {
             e0 = blue_contract(v1, v3, v5, v7);
             e1 = blue_contract(v0, v2, v4, v6);
@@ -1075,20 +1250,70 @@ void Block::decode_colour_endpoints()
          bit_transfer_signed(v5, v4);
          bit_transfer_signed(v7, v6);
          if (v1 + v3 + v5 >= 0) {
-            e0 = uint8x4_t(v0, v2, v4, v6);
-            e1 = uint8x4_t::clamped(v0+v1, v2+v3, v4+v5, v6+v7);
+            e0 = Endpoint(v0, v2, v4, v6);
+            e1 = Endpoint::clamped(v0+v1, v2+v3, v4+v5, v6+v7);
          } else {
             e0 = blue_contract_clamped(v0+v1, v2+v3, v4+v5, v6+v7);
             e1 = blue_contract(v0, v2, v4, v6);
          }
          break;
-      default:
-         /* HDR endpoints not supported; return error colour */
-         e0 = uint8x4_t(255, 0, 255, 255);
-         e1 = uint8x4_t(255, 0, 255, 255);
+      case 2:
+         L0 = v1 >= v0 ? v0 << 4 : (v1 << 4) + 8;
+         L1 = v1 >= v0 ? v1 << 4 : (v0 << 4) - 8;
+         e0 = hdr_rgb(L0, L0, L0);
+         e1 = hdr_rgb(L1, L1, L1);
+         hdr_mask = 0xf;
          break;
+      case 3:
+         if (v0 & 0x80) {
+            L0 = ((v1 & 0xe0) << 4) | ((v0 & 0x7f) << 2);
+            L1 = L0 + ((v1 & 0x1f) << 2);
+         } else {
+            L0 = ((v1 & 0xf0) << 4) | (v0 << 1);
+            L1 = L0 + ((v1 & 0xf) << 1);
+         }
+         e0 = hdr_rgb(L0, L0, L0);
+         e1 = hdr_rgb(L1, L1, L1);
+         hdr_mask = 0xf;
+         break;
+      case 7:
+         decode_endpoint_hdr_rgb_scale(e0, e1, v0, v1, v2, v3);
+         hdr_mask = 0xf;
+         break;
+      case 11:
+      case 14:
+      case 15:
+         decode_endpoint_hdr_rgb_direct(e0, e1, v0, v1, v2, v3, v4, v5);
+         hdr_mask = 0xf;
+         if (cems[part] == 14) {
+            e0.v[3] = v6;
+            e1.v[3] = v7;
+            hdr_mask = 0x7;
+         } else if (cems[part] == 15) {
+            decode_endpoint_hdr_alpha(e0.v[3], e1.v[3], v6, v7);
+         }
+         break;
+      default:
+         UNREACHABLE("invalid ASTC endpoint mode");
       }
 
+      if (hdr_mask && !decoder.hdr) {
+         e0 = e1 = Endpoint(255, 0, 255, 255);
+         hdr_mask = 0;
+      }
+      hdr_channels[part] = hdr_mask;
+      for (unsigned c = 0; c < 4; c++) {
+         if (hdr_mask & (1u << c)) {
+            e0.v[c] <<= 4;
+            e1.v[c] <<= 4;
+         } else if (decoder.srgb) {
+            e0.v[c] = (e0.v[c] << 8) | 0x80;
+            e1.v[c] = (e1.v[c] << 8) | 0x80;
+         } else {
+            e0.v[c] *= 0x101;
+            e1.v[c] *= 0x101;
+         }
+      }
       endpoints_decoded[0][part] = e0;
       endpoints_decoded[1][part] = e1;
 
@@ -1456,7 +1681,7 @@ decode_error::type Block::decode(const Decoder &decoder, InputBitVector in)
       return err;
 
    if (is_void_extent)
-      return decode_error::ok;
+      return void_extent_d && !decoder.hdr ? decode_error::unsupported_hdr_void_extent : decode_error::ok;
 
    /* TODO: 3D */
 
@@ -1522,7 +1747,7 @@ decode_error::type Block::decode(const Decoder &decoder, InputBitVector in)
       printf("]\n");
    }
 
-   decode_colour_endpoints();
+   decode_colour_endpoints(decoder);
 
    if (dual_plane) {
       int ccs_offset = 128 - weight_bits - num_extra_cem_bits - 2;
@@ -1601,6 +1826,21 @@ decode_error::type Block::decode(const Decoder &decoder, InputBitVector in)
    return decode_error::ok;
 }
 
+static uint16_t
+astc_ldr_to_float16(uint16_t value)
+{
+   return value == UINT16_MAX ? FP16_ONE : _mesa_uint16_div_64k_to_half(value);
+}
+
+static uint16_t
+astc_hdr_to_float16(uint16_t value)
+{
+   const int exponent = value >> 11;
+   const int m = value & 0x7ff;
+   const int mantissa = m < 512 ? 3 * m : m < 1536 ? 4 * m - 512 : 5 * m - 2048;
+   return MIN2((exponent << 10) + (mantissa >> 3), 0x7bff);
+}
+
 void Block::write_decoded(const Decoder &decoder, uint16_t *output)
 {
    /* sRGB can only be stored as unorm8. */
@@ -1613,12 +1853,17 @@ void Block::write_decoded(const Decoder &decoder, uint16_t *output)
             output[idx*4+1] = void_extent_colour_g >> 8;
             output[idx*4+2] = void_extent_colour_b >> 8;
             output[idx*4+3] = void_extent_colour_a >> 8;
+         } else if (void_extent_d) {
+            output[idx*4+0] = void_extent_colour_r;
+            output[idx*4+1] = void_extent_colour_g;
+            output[idx*4+2] = void_extent_colour_b;
+            output[idx*4+3] = void_extent_colour_a;
          } else {
             /* Store the color as FP16. */
-            output[idx*4+0] = _mesa_uint16_div_64k_to_half(void_extent_colour_r);
-            output[idx*4+1] = _mesa_uint16_div_64k_to_half(void_extent_colour_g);
-            output[idx*4+2] = _mesa_uint16_div_64k_to_half(void_extent_colour_b);
-            output[idx*4+3] = _mesa_uint16_div_64k_to_half(void_extent_colour_a);
+            output[idx*4+0] = astc_ldr_to_float16(void_extent_colour_r);
+            output[idx*4+1] = astc_ldr_to_float16(void_extent_colour_g);
+            output[idx*4+2] = astc_ldr_to_float16(void_extent_colour_b);
+            output[idx*4+3] = astc_ldr_to_float16(void_extent_colour_a);
          }
       }
       return;
@@ -1639,65 +1884,18 @@ void Block::write_decoded(const Decoder &decoder, uint16_t *output)
                partition = 0;
             }
 
-            /* TODO: HDR */
-
-            uint8x4_t e0 = endpoints_decoded[0][partition];
-            uint8x4_t e1 = endpoints_decoded[1][partition];
-            uint16_t c0[4], c1[4];
-
-            /* Expand to 16 bits. */
-            if (decoder.srgb) {
-               c0[0] = (uint16_t)((e0.v[0] << 8) | 0x80);
-               c0[1] = (uint16_t)((e0.v[1] << 8) | 0x80);
-               c0[2] = (uint16_t)((e0.v[2] << 8) | 0x80);
-               c0[3] = (uint16_t)((e0.v[3] << 8) | 0x80);
-
-               c1[0] = (uint16_t)((e1.v[0] << 8) | 0x80);
-               c1[1] = (uint16_t)((e1.v[1] << 8) | 0x80);
-               c1[2] = (uint16_t)((e1.v[2] << 8) | 0x80);
-               c1[3] = (uint16_t)((e1.v[3] << 8) | 0x80);
-            } else {
-               c0[0] = (uint16_t)((e0.v[0] << 8) | e0.v[0]);
-               c0[1] = (uint16_t)((e0.v[1] << 8) | e0.v[1]);
-               c0[2] = (uint16_t)((e0.v[2] << 8) | e0.v[2]);
-               c0[3] = (uint16_t)((e0.v[3] << 8) | e0.v[3]);
-
-               c1[0] = (uint16_t)((e1.v[0] << 8) | e1.v[0]);
-               c1[1] = (uint16_t)((e1.v[1] << 8) | e1.v[1]);
-               c1[2] = (uint16_t)((e1.v[2] << 8) | e1.v[2]);
-               c1[3] = (uint16_t)((e1.v[3] << 8) | e1.v[3]);
-            }
-
-            int w[4];
-            if (dual_plane) {
-               int w0 = infill_weights[0][idx];
-               int w1 = infill_weights[1][idx];
-               w[0] = w[1] = w[2] = w[3] = w0;
-               w[colour_component_selector] = w1;
-            } else {
-               int w0 = infill_weights[0][idx];
-               w[0] = w[1] = w[2] = w[3] = w0;
-            }
-
-            /* Interpolate to produce UNORM16, applying weights. */
-            uint16_t c[4] = {
-               (uint16_t)((c0[0] * (64 - w[0]) + c1[0] * w[0] + 32) >> 6),
-               (uint16_t)((c0[1] * (64 - w[1]) + c1[1] * w[1] + 32) >> 6),
-               (uint16_t)((c0[2] * (64 - w[2]) + c1[2] * w[2] + 32) >> 6),
-               (uint16_t)((c0[3] * (64 - w[3]) + c1[3] * w[3] + 32) >> 6),
-            };
-
-            if (decoder.output_unorm8) {
-               output[idx*4+0] = c[0] >> 8;
-               output[idx*4+1] = c[1] >> 8;
-               output[idx*4+2] = c[2] >> 8;
-               output[idx*4+3] = c[3] >> 8;
-            } else {
-               /* Store the color as FP16. */
-               output[idx*4+0] = c[0] == 65535 ? FP16_ONE : _mesa_uint16_div_64k_to_half(c[0]);
-               output[idx*4+1] = c[1] == 65535 ? FP16_ONE : _mesa_uint16_div_64k_to_half(c[1]);
-               output[idx*4+2] = c[2] == 65535 ? FP16_ONE : _mesa_uint16_div_64k_to_half(c[2]);
-               output[idx*4+3] = c[3] == 65535 ? FP16_ONE : _mesa_uint16_div_64k_to_half(c[3]);
+            const Endpoint &e0 = endpoints_decoded[0][partition];
+            const Endpoint &e1 = endpoints_decoded[1][partition];
+            for (int c = 0; c < 4; c++) {
+               const unsigned plane = dual_plane && colour_component_selector == c;
+               const int w = infill_weights[plane][idx];
+               const uint16_t value = (e0.v[c] * (64 - w) + e1.v[c] * w + 32) >> 6;
+               if (decoder.output_unorm8)
+                  output[4 * idx + c] = value >> 8;
+               else if (hdr_channels[partition] & (1u << c))
+                  output[4 * idx + c] = astc_hdr_to_float16(value);
+               else
+                  output[4 * idx + c] = astc_ldr_to_float16(value);
             }
 
             idx++;
@@ -1797,6 +1995,29 @@ decode_error::type Block::calculate_colour_endpoints_size()
    return decode_error::invalid_colour_endpoints_size;
 }
 
+extern "C" void
+_mesa_decode_astc_2d_float16(uint16_t *dst, const uint8_t *src,
+                                enum pipe_format format)
+{
+   const struct util_format_description *desc = util_format_description(format);
+   assert(desc && desc->layout == UTIL_FORMAT_LAYOUT_ASTC && desc->block.depth == 1);
+   const bool srgb = util_format_is_srgb(format);
+   Decoder decoder(desc->block.width, desc->block.height, 1, srgb, srgb,
+                   util_format_is_astc_hdr(format));
+   decoder.decode(src, dst);
+
+   if (srgb) {
+      /* Apply the transfer function before filtering the linear carrier. */
+      const unsigned texels = desc->block.width * desc->block.height;
+      for (unsigned i = 0; i < texels; i++) {
+         uint16_t *rgba = dst + 4 * i;
+         for (unsigned c = 0; c < 3; c++)
+            rgba[c] = _mesa_float_to_half(util_format_srgb_8unorm_to_linear_float(rgba[c]));
+         rgba[3] = _mesa_float_to_half(rgba[3] / 255.0f);
+      }
+   }
+}
+
 /**
  * Decode ASTC 2D LDR texture data.
  *
@@ -1825,7 +2046,7 @@ _mesa_unpack_astc_2d_ldr(uint8_t *dst_row,
    unsigned x_blocks = (src_width + blk_w - 1) / blk_w;
    unsigned y_blocks = (src_height + blk_h - 1) / blk_h;
 
-   Decoder dec(blk_w, blk_h, 1, srgb, true);
+   Decoder dec(blk_w, blk_h, 1, srgb, true, false);
 
    for (unsigned y = 0; y < y_blocks; ++y) {
       for (unsigned x = 0; x < x_blocks; ++x) {

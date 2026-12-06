@@ -84,6 +84,15 @@ _eglParseContextAttribList(_EGLContext *ctx, _EGLDisplay *disp,
 {
    EGLenum api = ctx->ClientAPI;
    EGLint i, err = EGL_SUCCESS;
+   /* Robust access was requested but this display cannot back it.  The error
+    * is deferred to the end of the list because EGL_KHR_create_context_no_error
+    * makes EGL_CONTEXT_OPENGL_NO_ERROR_KHR together with a robustness (or
+    * debug) context an EGL_BAD_MATCH, a rule that has to be evaluated whether
+    * or not the display supports robust access.  Deferring also makes the
+    * attribute spelling agree with the flag spelling
+    * (EGL_CONTEXT_OPENGL_ROBUST_ACCESS_BIT_KHR), which already answers
+    * EGL_BAD_MATCH below. */
+   bool robust_unsupported = false;
 
    if (!attrib_list)
       return EGL_SUCCESS;
@@ -326,10 +335,8 @@ _eglParseContextAttribList(_EGLContext *ctx, _EGLDisplay *disp,
           *     no GL context supporting the GL_EXT_robustness extension and
           *     robust access as described therein can be created."
           */
-         if (val == EGL_TRUE && !disp->RobustBufferAccess) {
-            err = EGL_BAD_CONFIG;
-            break;
-         }
+         if (val == EGL_TRUE && !disp->RobustBufferAccess)
+            robust_unsupported = true;
 
          if (val == EGL_TRUE)
             ctx->Flags |= EGL_CONTEXT_OPENGL_ROBUST_ACCESS_BIT_KHR;
@@ -629,6 +636,18 @@ _eglParseContextAttribList(_EGLContext *ctx, _EGLDisplay *disp,
        (ctx->Flags & EGL_CONTEXT_OPENGL_DEBUG_BIT_KHR ||
         ctx->Flags & EGL_CONTEXT_OPENGL_ROBUST_ACCESS_BIT_KHR)) {
       err = EGL_BAD_MATCH;
+   } else if (robust_unsupported) {
+      /* The EGL_EXT_create_context_robustness spec says:
+       *
+       *     "EGL_BAD_CONFIG is generated if
+       *     [EGL_CONTEXT_OPENGL_ROBUST_ACCESS_EXT] is set to EGL_TRUE and
+       *     no GL context supporting the GL_EXT_robustness extension and
+       *     robust access as described therein can be created."
+       *
+       * This is the deferred form of that check: the no_error combination
+       * above takes precedence when both rules apply.
+       */
+      err = EGL_BAD_CONFIG;
    }
 
    if ((ctx->Flags & ~(EGL_CONTEXT_OPENGL_DEBUG_BIT_KHR |

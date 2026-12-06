@@ -645,11 +645,18 @@ st_init_pbo_helpers(struct st_context *st)
 {
    struct pipe_screen *screen = st->screen;
 
+   /* A driver with its own buffer<->image copy (a DMA engine on this part)
+    * does the same transfer without a shader, a render target or a sampler, so
+    * the meta draws below are only the fallback for shapes the direct copy
+    * cannot express. */
+   st->pbo.image_copy = screen->caps.pbo_image_copy &&
+                        st->pipe->image_copy_buffer != NULL;
+
    st->pbo.upload_enabled =
       screen->caps.texture_buffer_objects &&
       screen->caps.texture_buffer_offset_alignment >= 1 &&
       screen->shader_caps[MESA_SHADER_FRAGMENT].integers;
-   if (!st->pbo.upload_enabled)
+   if (!st->pbo.upload_enabled && !st->pbo.image_copy)
       return;
 
    st->pbo.download_enabled =

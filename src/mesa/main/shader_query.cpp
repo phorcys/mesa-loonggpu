@@ -741,11 +741,27 @@ _mesa_program_resource_find_name(struct gl_shader_program *shProg,
       /* Remove array's index from interface block name comparison only if
        * array's index is zero and the resulting string length is the same
        * than the provided name's length.
+       *
+       * The shortcut models the virtual "[0]" that GetProgramResourceName
+       * appends for an array resource (add_index_to_name); transform-feedback
+       * varyings already store their subscript.  It must only apply when that
+       * suffix really is virtual: an element of an array of aggregates is
+       * stored as "vs_input2[0]" and reported as "vs_input2[0][0]", so its
+       * trailing subscript is a real array index.  Allowing the shortcut there
+       * made the short query "vs_input2" match the element and return an index
+       * where ARB_program_interface_query requires INVALID_INDEX.
+       * Interface blocks are unaffected because an array of block instances is
+       * numbered by the block name itself, and _mesa_program_resource_array_size
+       * reports 0 for GL_UNIFORM_BLOCK/GL_SHADER_STORAGE_BLOCK.
        */
+      const bool appends_virtual_suffix =
+         _mesa_program_resource_array_size(res) != 0 &&
+         res->Type != GL_TRANSFORM_FEEDBACK_VARYING;
       int length_without_array_index =
          rname.last_square_bracket >= 0 ? rname.last_square_bracket : rname.length;
       bool rname_has_array_index_zero = rname.suffix_is_zero_square_bracketed &&
-                                        rname.last_square_bracket == len;
+                                        rname.last_square_bracket == len &&
+                                        !appends_virtual_suffix;
 
       if (len >= rname.length && strncmp(rname.string, name, rname.length) == 0)
          found = true;

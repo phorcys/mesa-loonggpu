@@ -675,8 +675,8 @@ _mesa_double_sub_rtz(double a, double b)
     if (a_flt_s != b_flt_s) {
         return _mesa_double_add_rtz(a, -b);
     } else if ((a_flt_e == 0) && (a_flt_m == 0)) {
-        /* 'a' is zero, return '-b' */
-        return -b;
+        /* Equal signed zeros cancel to positive zero under RTZ. */
+        return (b_flt_e | b_flt_m) ? -b : 0.0;
     } else if ((b_flt_e == 0) && (b_flt_m == 0)) {
         /* 'b' is zero, return 'a' */
         return a;
@@ -1009,21 +1009,15 @@ _mesa_double_fma_rtz(double a, double b, double c)
         return c;
     }
 
-    if (a_flt_e == 0) {
-        if (a_flt_m == 0) {
-            /* 'a' is zero, return 'c' */
-            return c;
-        }
-        _mesa_norm_subnormal_mantissa_f64(a_flt_m , &a_flt_e, &a_flt_m);
+    if (!(a_flt_e | a_flt_m) || !(b_flt_e | b_flt_m)) {
+        if (!(c_flt_e | c_flt_m) && s != c_flt_s)
+            return 0.0;
+        return c;
     }
-
-    if (b_flt_e == 0) {
-        if (b_flt_m == 0) {
-            /* 'b' is zero, return 'c' */
-            return c;
-        }
-        _mesa_norm_subnormal_mantissa_f64(b_flt_m , &b_flt_e, &b_flt_m);
-    }
+    if (a_flt_e == 0)
+        _mesa_norm_subnormal_mantissa_f64(a_flt_m, &a_flt_e, &a_flt_m);
+    if (b_flt_e == 0)
+        _mesa_norm_subnormal_mantissa_f64(b_flt_m, &b_flt_e, &b_flt_m);
 
     e = a_flt_e + b_flt_e - 0x3fe;
     a_flt_m = (a_flt_m | 0x0010000000000000) << 10;
@@ -1117,12 +1111,8 @@ _mesa_double_fma_rtz(double a, double b, double c)
             }
         } else if (!exp_diff) {
             m -= c_flt_m;
-            if (!m && !m_128[index_word(4, 1)] && !m_128[index_word(4, 0)]) {
-                /* Return zero */
-                di_type result;
-                result.u = (s << 63) + 0;
-                return result.f;
-            }
+            if (!m && !m_128[index_word(4, 1)] && !m_128[index_word(4, 0)])
+                return 0.0;
             m_128[index_word(4, 3)] = m >> 32;
             m_128[index_word(4, 2)] = m;
             if (m & 0x8000000000000000) {
@@ -1152,7 +1142,8 @@ _mesa_double_fma_rtz(double a, double b, double c)
             m = (uint64_t) m_128[index_word(4, 1)] << 32
                 | m_128[index_word(4, 0)];
         }
-        shift_dist += _mesa_count_leading_zeros64(m) - 1;
+        /* The high bit of the low word contributes -1 to the initial 64. */
+        shift_dist += (int)_mesa_count_leading_zeros64(m) - 1;
         if (shift_dist) {
             e -= shift_dist;
             _mesa_shift_left_m(4, m_128, shift_dist, m_128);
@@ -1275,21 +1266,17 @@ _mesa_float_fma_rtz(float a, float b, float c)
         return c;
     }
 
-    if (a_flt_e == 0) {
-        if (a_flt_m == 0) {
-            /* 'a' is zero, return 'c' */
-            return c;
-        }
-        _mesa_norm_subnormal_mantissa_f32(a_flt_m , &a_flt_e, &a_flt_m);
+    if (!(a_flt_e | a_flt_m) || !(b_flt_e | b_flt_m)) {
+        /* Opposite signed zeros cancel to +0 under RTZ. */
+        if (!(c_flt_e | c_flt_m) && s != c_flt_s)
+            return 0.0f;
+        return c;
     }
 
-    if (b_flt_e == 0) {
-        if (b_flt_m == 0) {
-            /* 'b' is zero, return 'c' */
-            return c;
-        }
-        _mesa_norm_subnormal_mantissa_f32(b_flt_m , &b_flt_e, &b_flt_m);
-    }
+    if (a_flt_e == 0)
+        _mesa_norm_subnormal_mantissa_f32(a_flt_m, &a_flt_e, &a_flt_m);
+    if (b_flt_e == 0)
+        _mesa_norm_subnormal_mantissa_f32(b_flt_m, &b_flt_e, &b_flt_m);
 
     e = a_flt_e + b_flt_e - 0x7e;
     a_flt_m = (a_flt_m | 0x00800000) << 7;
@@ -1332,12 +1319,8 @@ _mesa_float_fma_rtz(float a, float b, float c)
             m_64 = c_flt_m_64 - _mesa_shift_right_jam64(m_64, -exp_diff);
         } else if (!exp_diff) {
             m_64 -= c_flt_m_64;
-            if (!m_64) {
-                /* Return zero */
-                fi_type result;
-                result.u = (s << 31) + 0;
-                return result.f;
-            }
+            if (!m_64)
+                return 0.0f;
             if (m_64 & 0x8000000000000000) {
                 s = !s;
                 m_64 = (uint64_t)(-(int64_t)m_64);

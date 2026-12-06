@@ -1222,6 +1222,17 @@ st_choose_format(struct st_context *st, GLenum internalFormat,
       }
    }
 
+   if (st->options.prefer_bgra8_for_rgba8 && internalFormat == GL_RGBA8 &&
+       target == PIPE_TEXTURE_2D && sample_count <= 1 &&
+       !(bindings & (PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SCANOUT |
+                     PIPE_BIND_SHARED | PIPE_BIND_SHADER_IMAGE)) &&
+       screen->is_format_supported(screen, PIPE_FORMAT_B8G8R8A8_UNORM,
+                                   target, sample_count, storage_sample_count,
+                                   bindings)) {
+      pf = PIPE_FORMAT_B8G8R8A8_UNORM;
+      goto success;
+   }
+
    /* search table for internalFormat */
    for (i = 0; i < ARRAY_SIZE(format_map); i++) {
       const struct format_mapping *mapping = &format_map[i];

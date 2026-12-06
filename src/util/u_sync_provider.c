@@ -5,6 +5,7 @@
 
 #include "util/u_memory.h"
 #include "util/u_sync_provider.h"
+#include <errno.h>
 #include <xf86drm.h>
 
 struct util_sync_provider_drm {
@@ -28,7 +29,10 @@ drm_syncobj_create(struct util_sync_provider *p, uint32_t flags, uint32_t *handl
 static int
 drm_syncobj_destroy(struct util_sync_provider *p, uint32_t handle)
 {
-   return drmSyncobjDestroy(drm_fd(p), handle);
+   int ret = drmSyncobjDestroy(drm_fd(p), handle);
+   /* After unplug DRM rejects ioctls. Closing the file releases its
+    * remaining syncobj handles. */
+   return ret == -1 && errno == ENODEV ? 0 : ret;
 }
 
 static int

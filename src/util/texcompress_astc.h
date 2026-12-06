@@ -40,6 +40,11 @@ _mesa_unpack_astc_2d_ldr(uint8_t *dst_row,
                          unsigned src_height,
                          enum pipe_format format);
 
+/* Decode one 2D ASTC block to tightly packed, linear RGBA16F texels. */
+void
+_mesa_decode_astc_2d_float16(uint16_t *dst, const uint8_t *src,
+                                enum pipe_format format);
+
 #ifdef __cplusplus
 }
 #endif

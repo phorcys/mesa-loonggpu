@@ -311,6 +311,9 @@ struct st_context
       bool download_enabled;
       bool rgba_only;
       bool layers;
+      /* The driver implements image_copy_buffer, so a PBO transfer whose
+       * shape is a plain strided run can be handed to it directly. */
+      bool image_copy;
       bool use_gs;
    } pbo;
 

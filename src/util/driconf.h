@@ -430,6 +430,10 @@
  */
 #define DRI_CONF_SECTION_MISCELLANEOUS DRI_CONF_SECTION("Miscellaneous")
 
+#define DRI_CONF_PREFER_BGRA8_FOR_RGBA8(def) \
+   DRI_CONF_OPT_B(prefer_bgra8_for_rgba8, def, \
+                  "Prefer BGRA8 storage for GL_RGBA8 2D textures")
+
 #define DRI_CONF_ALWAYS_HAVE_DEPTH_BUFFER(def) \
    DRI_CONF_OPT_B(always_have_depth_buffer, def, \
                   "Create all visuals with a depth buffer")

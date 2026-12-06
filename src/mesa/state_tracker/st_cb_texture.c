@@ -1848,6 +1848,46 @@ fail:
 }
 
 
+/* Geometry of the buffer side of a PBO transfer: byte origin, row pitch and
+ * image pitch, derived the way st_pbo_addresses_pixelstore() walks the client's
+ * pixel store.  The shader path encodes the same numbers in a constant buffer;
+ * a driver-side copy needs them as addresses.  Returns false for shapes that
+ * are not a plain strided run (a flipped image, for one), so the caller keeps
+ * the shader path. */
+static bool
+st_pbo_buffer_geometry(const struct st_pbo_addresses *addr,
+                       const struct gl_pixelstore_attrib *store,
+                       const void *pixels, bool skip_images,
+                       struct pipe_resource *buf, unsigned *byte_offset,
+                       unsigned *row_stride, unsigned *layer_stride)
+{
+   const unsigned bpp = addr->bytes_per_pixel;
+
+   if (!bpp || !addr->width || !addr->height || !addr->depth ||
+       !addr->pixels_per_row || !addr->image_height || store->Invert)
+      return false;
+
+   const uint64_t element =
+      (uint64_t)(uintptr_t)pixels / bpp + store->SkipPixels +
+      (uint64_t)store->SkipRows * addr->pixels_per_row +
+      (skip_images ? (uint64_t)store->SkipImages * addr->image_height *
+                        addr->pixels_per_row
+                   : 0);
+   const uint64_t row = (uint64_t)addr->pixels_per_row * bpp;
+   const uint64_t image = row * addr->image_height;
+   const uint64_t end = element * bpp + (uint64_t)(addr->depth - 1) * image +
+                        (uint64_t)(addr->height - 1) * row +
+                        (uint64_t)addr->width * bpp;
+
+   if (!row || element * bpp > UINT_MAX || end > buf->width0)
+      return false;
+
+   *byte_offset = (unsigned)(element * bpp);
+   *row_stride = (unsigned)row;
+   *layer_stride = (unsigned)image;
+   return true;
+}
+
 static bool
 try_pbo_upload(struct gl_context *ctx, GLuint dims,
                struct gl_texture_image *texImage,
@@ -1869,7 +1909,7 @@ try_pbo_upload(struct gl_context *ctx, GLuint dims,
    GLenum gl_target = texImage->TexObject->Target;
    bool success;
 
-   if (!st->pbo.upload_enabled)
+   if (!st->pbo.upload_enabled && !st->pbo.image_copy)
       return false;
 
    /* From now on, we need the gallium representation of dimensions. */
@@ -1880,7 +1920,9 @@ try_pbo_upload(struct gl_context *ctx, GLuint dims,
       yoffset = 0;
    }
 
-   if (depth != 1 && !st->pbo.layers)
+   /* A driver-side buffer<->image copy carries a layer run itself; the shader
+    * path needs per-layer instancing, which st->pbo.layers reports. */
+   if (depth != 1 && !st->pbo.layers && !st->pbo.image_copy)
       return false;
 
    /* Choose the source format. Initially, we do so without checking driver
@@ -1934,12 +1976,38 @@ try_pbo_upload(struct gl_context *ctx, GLuint dims,
                                     &addr))
       return false;
 
-   /* Set up the surface */
    unsigned level = stObj->pt != stImage->pt
       ? 0 : texImage->TexObject->Attrib.MinLevel + texImage->Level;
    unsigned max_layer = util_max_layer(texture, level);
 
    zoffset += texImage->Face + texImage->TexObject->Attrib.MinLayer;
+
+   /* Hand the copy to the driver when it has one (a DMA engine, for this
+    * driver): the same bytes, without the draw, the render target, the sampler
+    * and the format conversion the shader path below exists for.  Only the
+    * plain shape qualifies - the client's format already is the image's
+    * format, and the pixel store describes a strided run per row. */
+   if (st->pbo.image_copy && stObj->pt == stImage->pt &&
+       src_format == dst_format && dst_format == texture->format) {
+      unsigned byte_offset, row_stride, layer_stride;
+
+      if (st_pbo_buffer_geometry(&addr, unpack, pixels, dims == 3, addr.buffer,
+                                 &byte_offset, &row_stride, &layer_stride)) {
+         const struct pipe_box box = {
+            .x = xoffset,
+            .y = yoffset,
+            .z = zoffset,
+            .width = width,
+            .height = height,
+            .depth = depth,
+         };
+
+         st->pipe->image_copy_buffer(st->pipe, texture, addr.buffer,
+                                     byte_offset, row_stride, layer_stride,
+                                     level, &box);
+         return true;
+      }
+   }
 
    struct pipe_surface templ;
    memset(&templ, 0, sizeof(templ));
@@ -1948,6 +2016,13 @@ try_pbo_upload(struct gl_context *ctx, GLuint dims,
    templ.first_layer = MIN2(zoffset, max_layer);
    templ.last_layer = MIN2(zoffset + depth - 1, max_layer);
    templ.texture = texture;
+
+   /* Everything below is the shader shape, which this driver does not use for
+    * a PBO transfer: a shape the direct copy cannot express (a format
+    * conversion, a flipped image) goes back to the caller's mapped path, which
+    * runs the same conversion on the CPU. */
+   if (!st->pbo.upload_enabled || st->pbo.image_copy)
+      return false;
 
    success = try_pbo_upload_common(ctx, &templ, &addr, src_format);
 
@@ -1995,12 +2070,12 @@ try_pbo_download(struct st_context *st,
       yoffset = 0;
    }
 
-   if (depth != 1 && !st->pbo.layers)
+   /* A driver-side buffer<->image copy carries a layer run itself; the shader
+    * path needs per-layer instancing, which st->pbo.layers reports. */
+   if (depth != 1 && !st->pbo.layers && !st->pbo.image_copy)
       return false;
 
-   if (!screen->is_format_supported(screen, dst_format, PIPE_BUFFER, 0, 0,
-                                    PIPE_BIND_SHADER_IMAGE) ||
-       util_format_is_compressed(src_format) ||
+   if (util_format_is_compressed(src_format) ||
        util_format_is_compressed(dst_format))
       return false;
 
@@ -2014,6 +2089,39 @@ try_pbo_download(struct st_context *st,
    addr.height = height;
    addr.depth = depth;
    if (!st_pbo_addresses_pixelstore(st, gl_target, dims == 3, pack, pixels, &addr))
+      return false;
+
+   /* Same direct copy as the upload direction, with the buffer as the
+    * destination (see the note there). */
+   if (st->pbo.image_copy && src_format == dst_format &&
+       dst_format == texture->format) {
+      unsigned byte_offset, row_stride, layer_stride;
+
+      if (st_pbo_buffer_geometry(&addr, pack, pixels, dims == 3, addr.buffer,
+                                 &byte_offset, &row_stride, &layer_stride)) {
+         const unsigned dllevel =
+            texImage->TexObject->Attrib.MinLevel + texImage->Level;
+         const struct pipe_box box = {
+            .x = xoffset,
+            .y = yoffset,
+            .z = zoffset + texImage->Face +
+                 texImage->TexObject->Attrib.MinLayer,
+            .width = width,
+            .height = height,
+            .depth = depth,
+         };
+
+         pipe->image_copy_buffer(pipe, addr.buffer, texture, byte_offset,
+                                 row_stride, layer_stride, dllevel, &box);
+         return true;
+      }
+   }
+
+   /* Everything below is the shader shape: it needs image stores, and a driver
+    * with its own copy gets the mapped path instead (see try_pbo_upload). */
+   if (!st->pbo.download_enabled || st->pbo.image_copy ||
+       !screen->is_format_supported(screen, dst_format, PIPE_BUFFER, 0, 0,
+                                    PIPE_BIND_SHADER_IMAGE))
       return false;
 
    /* Save only states that have no st_atom. */
@@ -2168,6 +2276,15 @@ st_TexSubImage(struct gl_context *ctx, GLuint dims,
    st_flush_bitmap_cache(st);
    st_invalidate_readpix_cache(st);
 
+   /* glTexImage*() with data == NULL and no PBO only allocates storage: there
+    * are no pixels to convert and nothing to stage.  st_TexImage() still calls
+    * this function, and the blit path below would create a full-size staging
+    * resource only to destroy it unused, because
+    * _mesa_validate_pbo_teximage() returns NULL for a NULL pixels pointer.
+    */
+   if (!pixels && !unpack->BufferObj)
+      return;
+
    if (stObj->pt == texImage->pt)
       dst_level = texImage->TexObject->Attrib.MinLevel + texImage->Level;
 
@@ -2180,8 +2297,19 @@ st_TexSubImage(struct gl_context *ctx, GLuint dims,
 
    is_ms = dst->nr_samples > 1;
 
+   /* Stage large BGRA uploads in CPU-friendly memory before blitting them
+    * into the renderable texture. Mapping the destination directly can
+    * require CPU layout conversion and writes through a VRAM mapping. */
+   const bool stage_bgra =
+      st->options.prefer_bgra8_for_rgba8 &&
+      st->prefer_blit_based_texture_transfer &&
+      pixels && !unpack->BufferObj && !is_ms && depth == 1 &&
+      dst->target == PIPE_TEXTURE_2D && (dst->bind & PIPE_BIND_RENDER_TARGET) &&
+      dst->format == PIPE_FORMAT_B8G8R8A8_UNORM &&
+      format == GL_BGRA && (uint64_t)width * height >= 64 * 1024;
+
    /* Try texture_subdata, which should be the fastest memcpy path. */
-   if (pixels &&
+   if (!stage_bgra && pixels &&
        !unpack->BufferObj &&
        !is_ms &&
        _mesa_texstore_can_use_memcpy(ctx, texImage->_BaseFormat,
@@ -2263,7 +2391,8 @@ st_TexSubImage(struct gl_context *ctx, GLuint dims,
    /* See if the texture format already matches the format and type,
     * in which case the memcpy-based fast path will likely be used and
     * we don't have to blit. */
-   if (_mesa_format_matches_format_and_type(texImage->TexFormat, format,
+   if (!stage_bgra &&
+       _mesa_format_matches_format_and_type(texImage->TexFormat, format,
                                             type, unpack->SwapBytes, NULL) && !is_ms) {
       goto fallback;
    }
@@ -2735,7 +2864,7 @@ st_GetTexSubImage(struct gl_context * ctx,
    if (dst_format == PIPE_FORMAT_NONE)
       goto non_blit_transfer;
 
-   if (st->pbo.download_enabled && ctx->Pack.BufferObj) {
+   if ((st->pbo.download_enabled || st->pbo.image_copy) && ctx->Pack.BufferObj) {
       if (try_pbo_download(st, texImage,
                            src_format, dst_format,
                            xoffset, yoffset, zoffset,
@@ -2846,14 +2975,62 @@ fallback_copy_texsubimage(struct gl_context *ctx,
       srcY = rb->Height - srcY - height;
    }
 
+   /* A multisampled source cannot be mapped directly (the transfer path
+    * has no meaning for per-sample storage), so resolve it into a
+    * single-sample staging texture first.  Without this the map below
+    * returns NULL and the caller reports a spurious GL_OUT_OF_MEMORY for
+    * every destination format that has to take this software path (legacy
+    * luminance/alpha, intensity and block-compressed carriers). */
+   struct pipe_resource *src_tex = rb->texture;
+   struct pipe_resource *resolve = NULL;
+   if (src_tex->nr_samples > 1) {
+      struct pipe_resource templ = *src_tex;
+      templ.nr_samples = 1;
+      templ.nr_storage_samples = 1;
+      templ.last_level = 0;
+      templ.bind = PIPE_BIND_SAMPLER_VIEW;
+      templ.usage = PIPE_USAGE_STAGING;
+      templ.flags = 0;
+
+      resolve = pipe->screen->resource_create(pipe->screen, &templ);
+      if (resolve) {
+         struct pipe_blit_info blit;
+         memset(&blit, 0, sizeof(blit));
+         blit.src.resource = src_tex;
+         blit.src.level = rb->surface.level;
+         blit.src.format = src_tex->format;
+         blit.src.box.x = 0;
+         blit.src.box.y = 0;
+         blit.src.box.z = rb->surface.first_layer;
+         blit.src.box.width = u_minify(src_tex->width0, blit.src.level);
+         blit.src.box.height = u_minify(src_tex->height0, blit.src.level);
+         blit.src.box.depth = 1;
+         blit.dst.resource = resolve;
+         blit.dst.level = 0;
+         blit.dst.format = src_tex->format;
+         blit.dst.box.x = 0;
+         blit.dst.box.y = 0;
+         blit.dst.box.z = 0;
+         blit.dst.box.width = blit.src.box.width;
+         blit.dst.box.height = blit.src.box.height;
+         blit.dst.box.depth = 1;
+         blit.mask = PIPE_MASK_RGBA;
+         blit.filter = PIPE_TEX_FILTER_NEAREST;
+         blit.scissor_enable = false;
+         pipe->blit(pipe, &blit);
+         src_tex = resolve;
+      }
+   }
+
    map = pipe_texture_map(pipe,
-                           rb->texture,
+                           src_tex,
                            rb->surface.level,
                            rb->surface.first_layer,
                            PIPE_MAP_READ,
                            srcX, srcY,
                            width, height, &src_trans);
    if (!map) {
+      pipe_resource_reference(&resolve, NULL);
       _mesa_error(ctx, GL_OUT_OF_MEMORY, "glCopyTexSubImage()");
       return;
    }
@@ -2942,7 +3119,7 @@ fallback_copy_texsubimage(struct gl_context *ctx,
           * try to avoid that someday.
           */
          pipe_get_tile_rgba(src_trans, map, 0, 0, width, height,
-                            util_format_linear(rb->texture->format),
+                            util_format_linear(src_tex->format),
                             tempSrc);
 
          /* Store into texture memory.
@@ -2970,6 +3147,7 @@ fallback_copy_texsubimage(struct gl_context *ctx,
    st_texture_image_unmap(st, stImage, slice);
 err:
    pipe->texture_unmap(pipe, src_trans);
+   pipe_resource_reference(&resolve, NULL);
 }
 
 
