@@ -169,6 +169,12 @@ lco_instr_accepts_gate(const struct lco_instr *instr)
     * only lanes selected by the gate on this pseudo. */
    if (instr->opcode == LCO_OPCODE_P_QUAD_PERM || instr->opcode == LCO_OPCODE_P_PHI_GATE)
       return true;
+   /* An address add writes two VGPRs and is per-lane like any other vector
+    * instruction, so it carries the selector it runs under.  It has to: the
+    * pair is expanded into v_add_u32 + v_addc_u32 after execution SSA is
+    * sealed, and those two inherit this gate. */
+   if (instr->opcode == LCO_OPCODE_P_ADDR_ADD)
+      return true;
    /* Implicit uniform narrowing lowers to firstv2s, which reads the first
     * selected lane. Its uniformity proof must use that same predicate. */
    if (instr->opcode == LCO_OPCODE_P_COPY && instr->num_defs == 1 && instr->num_srcs == 1 &&

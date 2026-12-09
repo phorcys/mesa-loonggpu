@@ -2962,8 +2962,13 @@ test_scalar_value_effects(void)
    unsigned checked = 0;
    for (enum lco_opcode op = 0; op < LCO_OPCODE_COUNT; ++op) {
       const struct lco_opcode_info *info = &lco_opcode_infos[op];
-      if (info->format < LCO_FORMAT_SOP1 || info->format > LCO_FORMAT_SOP2_TWO_ADDRESS ||
-          !info->can_eliminate)
+      /* Machine calculations only: a pseudo has no encoding and no machine
+       * opcode, so building it through the generic insert path here would be
+       * asking the frozen inventory to describe something it does not.
+       * p_addr_add states a definition group, which this loop cannot build. */
+      if (info->format < LCO_FORMAT_SOP1 ||
+          info->format > LCO_FORMAT_SOP2_TWO_ADDRESS ||
+          info->machine_opcode == LG200_OPCODE_INVALID || !info->can_eliminate)
          continue;
       ++checked;
       for (unsigned mode = 0; mode < 3; ++mode) {

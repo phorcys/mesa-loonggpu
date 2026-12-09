@@ -498,9 +498,16 @@ select_wide_integer(struct lco_isel_context *ctx, nir_alu_instr *alu,
       if (subtract)
          ok = lco_build_v_sub_u32(&ctx->builder, lo, carry, a[0], b[0]) &&
               lco_build_v_subb_u32(&ctx->builder, hi, a[1], b[1], carry);
-      else
-         ok = lco_build_v_add_u32(&ctx->builder, lo, carry, a[0], b[0]) &&
-              lco_build_v_addc_u32(&ctx->builder, hi, a[1], b[1], carry);
+      else {
+         /* The two words are an aligned pair in the consumer that matters - a
+          * flat address, an index buffer - so state the pair here instead of
+          * defining two words and copying them together afterwards: the copy
+          * cannot be folded because its sources are not adjacent. */
+         lo = lco_temp(ctx->program, LCO_REG_VGPR);
+         hi = lco_temp(ctx->program, LCO_REG_VGPR);
+         ok = lco_build_p_addr_add(&ctx->builder, lo, hi, carry, a[0], b[0],
+                                   a[1], b[1]);
+      }
    }
    if (!ok)
       return lco_isel_error(error, error_size, lco_builder_failure(ctx),

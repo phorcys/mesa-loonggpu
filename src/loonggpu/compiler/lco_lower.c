@@ -189,6 +189,53 @@ lco_lower_machine_pseudos(struct lco_program *program, char *error, size_t error
             continue;
          }
 
+         if (instr->opcode == LCO_OPCODE_P_ADDR_ADD) {
+            /* lo, hi, carry = base_lo + offset, base_hi + carry.  Both
+             * definitions are fixed here, so the pair the allocator placed
+             * becomes the two real adds with no copy between them. */
+            if (instr->num_defs != 3 || instr->num_srcs != 4 ||
+                instr->defs[0].kind != LCO_INDEX_FIXED ||
+                instr->defs[1].kind != LCO_INDEX_FIXED ||
+                instr->defs[2].kind != LCO_INDEX_FIXED) {
+               if (error && error_size)
+                  snprintf(error, error_size,
+                           "invalid physical operands for p_addr_add");
+               return false;
+            }
+            struct lco_instr *carry_add = lco_instr_create(LCO_OPCODE_V_ADDC_U32);
+            if (!carry_add || !lco_block_insert_instr_at(block, i + 1, carry_add)) {
+               lco_free(carry_add);
+               program->failure = LCO_FAILURE_OUT_OF_MEMORY;
+               if (error && error_size)
+                  snprintf(error, error_size, "out of memory lowering p_addr_add");
+               return false;
+            }
+            const struct lco_index lo = instr->defs[0];
+            const struct lco_index hi = instr->defs[1];
+            const struct lco_index carry = instr->defs[2];
+            const struct lco_index add_a = instr->srcs[0];
+            const struct lco_index add_b = instr->srcs[1];
+            const struct lco_index hi_a = instr->srcs[2];
+            const struct lco_index hi_b = instr->srcs[3];
+            const struct lco_index gate = instr->gate;
+            instr->opcode = LCO_OPCODE_V_ADD_U32;
+            instr->num_defs = 2;
+            instr->defs[0] = lo;
+            instr->defs[1] = carry;
+            instr->num_srcs = 2;
+            instr->srcs[0] = add_a;
+            instr->srcs[1] = add_b;
+            carry_add->num_defs = 1;
+            carry_add->defs[0] = hi;
+            carry_add->num_srcs = 3;
+            carry_add->srcs[0] = hi_a;
+            carry_add->srcs[1] = hi_b;
+            carry_add->srcs[2] = carry;
+            carry_add->gate = gate;
+            ++i;
+            continue;
+         }
+
          if (!info->can_pack) {
             if (error && error_size) {
                snprintf(error, error_size, "%s pseudo was not lowered",

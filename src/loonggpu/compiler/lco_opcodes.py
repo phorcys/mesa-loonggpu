@@ -619,9 +619,15 @@ class Opcode:
             raise ValueError(f"invalid operand mask for {name}")
         if any(mask & CONSTANT for mask in self.defs):
             raise ValueError(f"constant definition for {name}")
+        # A group covers the *first* def_group_size definitions and they must
+        # share one register file.  Trailing definitions are separate words the
+        # instruction also writes - an address add writes its carry word next
+        # to the aligned pair it forms - and the allocator already reads the
+        # group as "defs[0..size)" (lco_ra_place.c place_group).
         if def_group_size and (
-                def_group_size != len(self.defs) or def_group_size < 2 or
-                len(set(self.defs)) != 1 or self.defs[0] not in (SGPR, VGPR)):
+                def_group_size > len(self.defs) or def_group_size < 2 or
+                len(set(self.defs[:def_group_size])) != 1 or
+                self.defs[0] not in (SGPR, VGPR)):
             raise ValueError(f"invalid definition group for {name}")
         if def_group_alignment and (
                 not def_group_size or
@@ -700,6 +706,15 @@ op("p_phi", defs=(ANY_REG,), srcs=(ANY_VALUE,) * 12, pseudo=True,
 op("p_phi_gate", defs=(), srcs=(), pseudo=True)
 op("p_copy", defs=(ANY_REG,), srcs=(ANY_VALUE,), pseudo=True,
    can_eliminate=True, is_value_copy=True)
+# A flat address is one aligned VGPR pair, but the two add words that form it
+# are separate definitions, so a copy has to gather them afterwards.  This
+# pseudo states the pair up front: the low and high results are an aligned run
+# the allocator places as one, and the low add's carry word trails as its own
+# definition.  Lowering expands it into v_add_u32 + v_addc_u32 once the
+# registers are fixed, so the copy disappears.
+op("p_addr_add", defs=(VGPR, VGPR, SGPR),
+   srcs=(VOP_SOURCE_OR_CONSTANT,) * 4,
+   pseudo=True, def_group_size=2, def_group_alignment=2)
 op("p_parallelcopy2", defs=(VGPR,) * 2,
    srcs=(VOP_SOURCE_OR_CONSTANT,) * 2,
    pseudo=True, can_eliminate=True, def_group_size=2,

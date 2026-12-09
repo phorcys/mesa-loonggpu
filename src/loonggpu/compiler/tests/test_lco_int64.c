@@ -290,6 +290,11 @@ test_wide_wave_arithmetic(bool subtract)
                      low->defs[1].kind == LCO_INDEX_TEMP &&
                      high->srcs[2].kind == LCO_INDEX_TEMP &&
                      low->defs[1].value == high->srcs[2].value;
+         /* The pair form states the chain in one instruction: the carry word
+          * trails the two halves, so one allocatable RD8 word feeds both. */
+         if (low->opcode == LCO_OPCODE_P_ADDR_ADD && low->num_defs == 3)
+            chain |= low->defs[2].reg_class == LCO_REG_SGPR &&
+                     low->defs[2].kind == LCO_INDEX_TEMP;
       }
    }
    expect(chain, "selection gives both halves the same allocatable RD8 word");

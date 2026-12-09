@@ -534,6 +534,32 @@ eval_alu(const struct lco_program *program, struct lco_eval *state, const struct
       eval_compare(state, instr);
       return;
    }
+   /* The address add states its aligned pair and its carry word at once;
+    * lowering splits it into v_add_u32 + v_addc_u32 after allocation, but the
+    * evaluator runs on the IR it is handed, which may still carry the pair.
+    * lo = a + b, carry = lo < a, hi = a_hi + b_hi + carry. */
+   if (instr->opcode == LCO_OPCODE_P_ADDR_ADD) {
+      uint32_t pair_carry = 0;
+      for (unsigned lane = 0; lane < state->lanes; ++lane) {
+         const uint32_t a = eval_modify(eval_read(state, instr->srcs[0], lane),
+                                        instr->srcs[0].modifiers);
+         const uint32_t b = eval_modify(eval_read(state, instr->srcs[1], lane),
+                                        instr->srcs[1].modifiers);
+         const uint64_t sum = (uint64_t)a + b;
+         eval_write(state, instr->defs[0], lane, (uint32_t)sum);
+         const uint32_t a_hi =
+            eval_modify(eval_read(state, instr->srcs[2], lane),
+                        instr->srcs[2].modifiers);
+         const uint32_t b_hi =
+            eval_modify(eval_read(state, instr->srcs[3], lane),
+                        instr->srcs[3].modifiers);
+         eval_write(state, instr->defs[1], lane,
+                    a_hi + b_hi + (uint32_t)(sum >> 32));
+         pair_carry |= (uint32_t)(sum >> 32) << lane;
+      }
+      eval_write_wave(state, instr->defs[2], pair_carry & state->lane_enable);
+      return;
+   }
    uint32_t carry_bits = 0;
    for (unsigned lane = 0; lane < state->lanes; ++lane) {
       const uint32_t a = eval_modify(eval_read(state, instr->srcs[0], lane),

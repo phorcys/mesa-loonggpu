@@ -1976,19 +1976,17 @@ lco_offset_global_address(struct lco_isel_context *ctx,
          return status;
    }
 
-   const struct lco_index low = lco_temp(ctx->program, LCO_REG_VGPR);
    const struct lco_index carry = lco_temp(ctx->program, LCO_REG_SGPR);
-   const struct lco_index high = lco_temp(ctx->program, LCO_REG_VGPR);
    address[0] = lco_temp(ctx->program, LCO_REG_VGPR);
    address[1] = lco_temp(ctx->program, LCO_REG_VGPR);
    /* The inline constant takes the wider source slot; byte offsets are added,
-    * so the operand order does not change the result or the carry. */
+    * so the operand order does not change the result or the carry.  The pair
+    * is defined here rather than gathered afterwards: the allocator places
+    * both words as one aligned run and the copy disappears at lowering. */
    const struct lco_index src0 = inline_offset ? offset : base[0];
    const struct lco_index src1 = inline_offset ? base[0] : offset;
-   if (!lco_build_v_add_u32(&ctx->builder, low, carry, src0, src1) ||
-       !lco_build_v_addc_u32(&ctx->builder, high, base[1], lco_constant(0), carry) ||
-       !lco_build_p_parallelcopy2(&ctx->builder, address[0], address[1], low,
-                                  high)) {
+   if (!lco_build_p_addr_add(&ctx->builder, address[0], address[1], carry,
+                             src0, src1, base[1], lco_constant(0))) {
       return lco_isel_error(error, error_size, lco_builder_failure(ctx) ,
                             "failed to offset a 64-bit global address");
    }
@@ -2991,25 +2989,21 @@ lco_build_flat_buffer_address(struct lco_isel_context *ctx,
                               struct lco_index address[2],
                               char *error, size_t error_size)
 {
-   const struct lco_index low = lco_temp(ctx->program, LCO_REG_VGPR);
    const struct lco_index carry = lco_temp(ctx->program, LCO_REG_SGPR);
-   const struct lco_index high = lco_temp(ctx->program, LCO_REG_VGPR);
    /* The descriptor's second word packs stride above the 48-bit base.
     * Extract the base before adding the carry from the byte offset. */
    const struct lco_index base_hi = lco_temp(ctx->program, LCO_REG_SGPR);
    if (!lco_build_s_bfe_u32(&ctx->builder, base_hi, descriptor[1],
-                            lco_constant(0), lco_constant(16)) ||
-       !lco_build_v_add_u32(&ctx->builder, low, carry, byte_offset,
-                            descriptor[0]) ||
-       !lco_build_v_addc_u32(&ctx->builder, high, base_hi, lco_constant(0), carry)) {
+                            lco_constant(0), lco_constant(16))) {
       return lco_isel_error(error, error_size, lco_builder_failure(ctx),
                             "failed to form an absolute flat SSBO address");
    }
 
    address[0] = lco_temp(ctx->program, LCO_REG_VGPR);
    address[1] = lco_temp(ctx->program, LCO_REG_VGPR);
-   if (!lco_build_p_parallelcopy2(&ctx->builder, address[0], address[1], low,
-                                  high)) {
+   if (!lco_build_p_addr_add(&ctx->builder, address[0], address[1], carry,
+                             byte_offset, descriptor[0], base_hi,
+                             lco_constant(0))) {
       return lco_isel_error(
          error, error_size, lco_builder_failure(ctx),
          "failed to materialize a flat SSBO address pair");
