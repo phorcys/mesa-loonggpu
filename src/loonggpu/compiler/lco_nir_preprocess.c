@@ -2245,6 +2245,123 @@ lco_should_unroll_private_arrays(nir_shader *nir)
    return false;
 }
 
+/* D3D9 flushes denormals, so DXVK's shader helpers wrap a value before using
+ * it:
+ *   r = (|x| < 0x00800000) ? (x & 0x80000000) : x
+ * This vector unit already reads a denormal operand as zero and flushes a
+ * denormal result to a signed zero (u-l-i-g docs/gpu/isa/families/vector.md,
+ * "The policy is fixed by the row, not selected by a field"), so a float
+ * arithmetic consumer cannot tell r from x.  Drop the wrapper when every
+ * reader is such an op; a stored or exported value keeps it, because the
+ * hardware does not flush those.  The wrapper is what makes DXVK's D3D9
+ * fragment shaders large: alphaTest alone wraps every interpolated channel.
+ */
+static bool
+lco_flushes_f32_result(nir_scalar x)
+{
+   if (!nir_scalar_is_alu(x))
+      return false;
+
+   /* These vector operations flush subnormal results to signed zero.
+    * See the f32 add, sub, mul, and fma rows in u-l-i-g. */
+   switch (nir_scalar_alu_op(x)) {
+   case nir_op_fadd:
+   case nir_op_fsub:
+   case nir_op_fmul:
+   case nir_op_ffma:
+   case nir_op_ffma_weak:
+   case nir_op_frcp:
+   case nir_op_frsq:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+lco_match_flush(nir_scalar value, nir_scalar *source)
+{
+   nir_alu_instr *alu = nir_def_as_alu_or_null(value.def);
+   if (!alu || alu->op != nir_op_bcsel || value.def->bit_size != 32)
+      return false;
+   nir_alu_instr *cond = nir_def_as_alu_or_null(alu->src[0].src.ssa);
+   nir_alu_instr *sign = nir_def_as_alu_or_null(alu->src[1].src.ssa);
+   if (!cond || !sign || cond->op != nir_op_ult || sign->op != nir_op_iand)
+      return false;
+   nir_alu_instr *mag = nir_def_as_alu_or_null(cond->src[0].src.ssa);
+   if (!mag || mag->op != nir_op_iand)
+      return false;
+   uint64_t bound, mask;
+   nir_scalar cmp = nir_scalar_chase_alu_src(value, 0);
+   nir_scalar zero = nir_scalar_chase_alu_src(value, 1);
+   nir_scalar magnitude = nir_scalar_chase_alu_src(cmp, 0);
+   if (!nir_alu_src_comp_get_uint(cond->src[1], cmp.comp, &bound) ||
+       bound != 0x00800000u ||
+       !nir_alu_src_comp_get_uint(sign->src[1], zero.comp, &mask) ||
+       mask != 0x80000000u ||
+       !nir_alu_src_comp_get_uint(mag->src[1], magnitude.comp, &mask) ||
+       mask != 0x7fffffffu)
+      return false;
+   nir_scalar x = nir_scalar_chase_alu_src(magnitude, 0);
+   if (!nir_scalar_equal(nir_scalar_chase_alu_src(zero, 0), x) ||
+       !nir_scalar_equal(nir_scalar_chase_alu_src(value, 2), x))
+      return false;
+   *source = x;
+   return true;
+}
+
+static bool
+lco_fold_redundant_flush(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->def.num_components != 1 ||
+       nir_is_denorm_preserve(b->shader->info.float_controls_execution_mode, 32))
+      return false;
+
+   nir_scalar x, inner;
+   if (!lco_match_flush(nir_get_scalar(&alu->def, 0), &x))
+      return false;
+   if (lco_match_flush(x, &inner))
+      goto replace;
+   /* Only use the producer after NIR algebraic lowering. An earlier
+    * simplification can turn an arithmetic producer into a bitwise copy. */
+   if (data && lco_flushes_f32_result(x))
+      goto replace;
+   nir_foreach_use_including_if(use, &alu->def) {
+      if (nir_src_is_if(use))
+         return false;
+      nir_instr *user = nir_src_use_instr(use);
+      if (user->type != nir_instr_type_alu)
+         return false;
+      switch (nir_instr_as_alu(user)->op) {
+      case nir_op_fmul:
+      case nir_op_ffma:
+      case nir_op_ffma_weak:
+      case nir_op_fadd:
+      case nir_op_fsub:
+      case nir_op_fmin:
+      case nir_op_fmax:
+      case nir_op_fabs:
+      case nir_op_frcp:
+      case nir_op_frsq:
+      case nir_op_fsqrt:
+      case nir_op_ffloor:
+      case nir_op_fceil:
+      case nir_op_ffract:
+      case nir_op_flt:
+      case nir_op_fge:
+      case nir_op_feq:
+      case nir_op_fneu:
+         break;
+      default:
+         return false;
+      }
+   }
+replace:
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def_replace(&alu->def, nir_channel(b, x.def, x.comp));
+   return true;
+}
+
 static bool
 lco_preprocess_nir_internal(nir_shader *nir, bool sample_v_flip,
                              unsigned scratch_spill_budget,
@@ -2285,6 +2402,10 @@ lco_preprocess_nir_internal(nir_shader *nir, bool sample_v_flip,
    NIR_PASS(_, nir, nir_inline_functions);
    if (vulkan)
       nir_remove_non_entrypoints(nir);
+   if (nir_shader_alu_pass(nir, lco_fold_redundant_flush,
+                           nir_metadata_control_flow, NULL)) {
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
 
    /* Cube samples become 2D-array fetches with the projected face as the layer
     * (LOONG_CUBE_PROJECT=1; see lco_nir_lower_cube.c).  The view has to be
@@ -3665,6 +3786,15 @@ lco_legalize_selector_widths(nir_shader *nir)
    }
    if (nir_shader_alu_pass(nir, lco_split_byte_dot_add, nir_metadata_control_flow, NULL))
       NIR_PASS(_, nir, nir_opt_cse);
+
+   /* Later passes (the alpha-test and interpolation helpers among them) build
+    * the same wrapper again after inlining, so fold it once more before the
+    * selector sees it. */
+   bool late = true;
+   if (nir_shader_alu_pass(nir, lco_fold_redundant_flush, nir_metadata_control_flow, &late)) {
+      NIR_PASS(_, nir, nir_opt_cse);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
 }
 
 static bool

@@ -701,6 +701,7 @@ main(int argc, char **argv)
    RUN_TEST(test_f64_compile());
    RUN_TEST(test_f64_unary_compile());
    RUN_TEST(test_bool_invert_isel());
+   RUN_TEST(test_lco_fold_redundant_flush());
    RUN_TEST(test_bool_lane_results());
    RUN_TEST(test_bool_round_trip_reaching_mask());
    RUN_TEST(test_int64_alu_lowering_compile());

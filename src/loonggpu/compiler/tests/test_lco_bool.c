@@ -205,3 +205,74 @@ test_bool_round_trip_reaching_mask(void)
       lco_program_finish(&program);
    }
 }
+
+/* D3D9 flushes denormals by wrapping every value it consumes:
+ *   r = (|x| < 0x00800000) ? (x & 0x80000000) : x
+ * The vector unit already reads a denormal operand as zero and flushes a
+ * denormal result, so a float arithmetic reader cannot see the difference and
+ * the wrapper is dead there.  A stored value must keep it: the store is the
+ * one path the hardware does not flush. */
+static nir_def *
+flush_wrapper(nir_builder *b, nir_def *x)
+{
+   nir_def *magnitude = nir_iand_imm(b, x, 0x7fffffff);
+   nir_def *small = nir_ult_imm(b, magnitude, 0x00800000);
+   nir_def *sign = nir_iand_imm(b, x, 0x80000000);
+   return nir_bcsel(b, small, sign, x);
+}
+
+static unsigned
+flush_shader_size(nir_op consumer, bool crossed_channels, bool arithmetic_producer, bool nested)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &lco_nir_options, "LCO flush wrapper");
+   nir_def *x = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0), .base = 0,
+                               .component = 0, .dest_type = nir_type_float32,
+                               .io_semantics.location = VERT_ATTRIB_GENERIC0);
+   nir_def *channel = nir_channel(&b, x, 0);
+   if (arithmetic_producer)
+      channel = nir_fadd(&b, channel, nir_channel(&b, x, 1));
+   nir_def *wrapped = flush_wrapper(&b, channel);
+   if (crossed_channels) {
+      nir_alu_instr *select = nir_def_as_alu(wrapped);
+      nir_alu_instr *condition = nir_def_as_alu(select->src[0].src.ssa);
+      nir_alu_instr *sign = nir_def_as_alu(select->src[1].src.ssa);
+      nir_alu_instr *magnitude = nir_def_as_alu(condition->src[0].src.ssa);
+      nir_src_rewrite(&magnitude->src[0].src, x);
+      nir_src_rewrite(&sign->src[0].src, x);
+      nir_src_rewrite(&select->src[2].src, x);
+      select->src[2].swizzle[0] = 1;
+   }
+   nir_def *value = nested ? flush_wrapper(&b, wrapped) : wrapped;
+   if (consumer == nir_op_fmul)
+      value = nir_fmul(&b, wrapped, nir_imm_float(&b, 2.0f));
+   else if (consumer == nir_op_fneg)
+      value = nir_fneg(&b, wrapped);
+   nir_store_ssbo(&b, value, nir_imm_int(&b, 0), nir_imm_int(&b, 16),
+                  .write_mask = 1, .align_mul = 4);
+
+   lco_preprocess_nir(b.shader);
+   struct lco_binary binary = {0};
+   expect(lco_compile_shader_nir(b.shader, NULL, &binary) == LCO_SUCCESS, binary.error);
+   const unsigned instructions = binary.instruction_count;
+   lco_binary_finish(&binary);
+   ralloc_free(b.shader);
+   return instructions;
+}
+
+void
+test_lco_fold_redundant_flush(void)
+{
+   const unsigned arithmetic = flush_shader_size(nir_op_fmul, false, false, false);
+   const unsigned stored = flush_shader_size(nir_op_mov, false, false, false);
+   expect(flush_shader_size(nir_op_mov, false, false, true) == stored,
+          "a repeated denormal flush gives the same stored bits");
+   expect(stored >= arithmetic + 3,
+          "a float arithmetic reader lets the denormal wrapper fold away");
+   expect(flush_shader_size(nir_op_fneg, false, false, false) >= stored,
+          "a stored sign change still needs the denormal wrapper");
+   expect(flush_shader_size(nir_op_fmul, true, false, false) >= stored,
+          "a select from different channels is not a denormal wrapper");
+   expect(flush_shader_size(nir_op_mov, false, true, false) < stored,
+          "a native f32 add flushes its result before the store");
+}

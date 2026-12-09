@@ -82,6 +82,7 @@ void test_uniform_reaching_reload(void);
 void test_masked_lds_spill_reload(void);
 
 void test_bool_invert_isel(void);
+void test_lco_fold_redundant_flush(void);
 void test_bool_lane_results(void);
 void test_bool_round_trip_reaching_mask(void);
 
