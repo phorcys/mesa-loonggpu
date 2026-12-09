@@ -1679,8 +1679,17 @@ lco_ra_plan_intervals(struct lco_program *program,
        * rounds a difficult shader takes.  The switches that ask for validation
        * keep it: LCO_VALIDATE_PASSES already covers every boundary, and
        * LCO_RA_VERIFY names this check directly. */
+      /* An assertion build runs it by default: the replay is the only check
+       * that would notice a wrong interference decision - the interval-home
+       * replay below re-runs the same model's own spans - and it costs 3.4%
+       * of a corpus compile (measured: 290.5 -> 300.3 ms over 38 programs).
+       * A release build keeps it behind the flags. */
+#ifndef NDEBUG
+      const bool verify_words = true;
+#else
       const bool verify_words = lco_flag_value(LCO_FLAG_RA_VERIFY) != NULL ||
                                 lco_flag_bool(LCO_FLAG_VALIDATE_PASSES);
+#endif
       if (verify_words) {
          program->failure = lco_ra_verify_values(program, &physical, error, error_size);
          verified = program->failure == LCO_FAILURE_NONE;

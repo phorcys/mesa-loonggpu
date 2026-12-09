@@ -25,7 +25,7 @@ hailstone_xfb	0	75	7	0	0	0	0	24	13	24	13
 if_else@shapes	5	43	7	0	0	0	0	28	8	32	8
 if_else_ref@shapes	5	33	4	0	0	0	0	28	9	28	9
 join_with_stores@shapes	5	37	9	0	0	0	0	20	7	24	7
-local2d_spill	5	6949	388	0	0	512	0	32	186	32	186
+local2d_spill	5	6949	388	0	0	512	0	32	222	32	186
 mask_clobber	5	47	12	0	0	0	0	20	8	24	8
 mask_depth	5	138	31	0	0	0	0	28	6	28	6
 mask_depth100	5	1035	219	15	15	0	120	100	9	100	9

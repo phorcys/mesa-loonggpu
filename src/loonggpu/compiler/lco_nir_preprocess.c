@@ -3861,6 +3861,10 @@ lco_compile_shader_nir_inner(nir_shader *nir,
     * untouched so the post-RA retry can still start from it. */
    nir_shader *proactive = NULL;
    nir_shader *selection_nir = nir;
+   /* What the pre-selection spill already parked.  A retry that spills
+    * less than this is guaranteed to fail the same way, so the ladder
+    * starts above it instead of at 8. */
+   unsigned spent_spill_budget = 0;
    if (nir->info.stage == MESA_SHADER_COMPUTE && options &&
        options->abi.cs_push_constant_staged &&
        (!test || !test->disable_pre_scratch_spill)) {
@@ -3884,6 +3888,8 @@ lco_compile_shader_nir_inner(nir_shader *nir,
          if (proactive) {
             const bool forced_spilled =
                lco_scratch_spill_attempt(proactive, budget);
+            if (!forced_budget)
+               spent_spill_budget = budget;
             if (forced_budget)
                fprintf(stderr,
                        "lco: probe forced scratch spill budget=%u -> %s\n",
@@ -3944,11 +3950,21 @@ lco_compile_shader_nir_inner(nir_shader *nir,
        * budget still converges.  The explicit flag keeps its one-shot
        * budget. */
       unsigned budgets[] = { 8, 32, 128 };
+      if (spent_spill_budget) {
+         const unsigned floor = spent_spill_budget * 2;
+         if (budgets[0] < floor)
+            budgets[0] = floor;
+      }
       if (out->ra_demand.valid &&
           out->ra_demand.required > out->ra_demand.available) {
          const unsigned deficit =
             out->ra_demand.required - out->ra_demand.available;
-         budgets[0] = deficit > 1 ? deficit * 4 : 8;
+         /* The refusal names the register the allocator could not place, not
+          * how much has to be parked to make room for it, so this is a floor
+          * rather than the answer. */
+         const unsigned demand = deficit > 1 ? deficit * 4 : 8;
+         if (budgets[0] < demand)
+            budgets[0] = demand;
          if (budgets[1] < budgets[0] * 4)
             budgets[1] = budgets[0] * 4;
          if (budgets[2] < budgets[1] * 4)

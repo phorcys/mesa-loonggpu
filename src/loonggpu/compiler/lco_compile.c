@@ -221,12 +221,27 @@ lco_pass_oom(struct lco_pass_ctx *ctx, const char *what, char *error,
                            LCO_ERROR_OUT_OF_MEMORY);
 }
 
+/* The second check reconstructs the waits from the spill accesses instead of
+ * from the placer own bookkeeping, so it can disagree with the model that
+ * placed them.  A debug build pays for it by default; LCO_DEBUG_WAIT_MODEL=0
+ * turns it off, and a release build only runs it when asked. */
+static bool
+lco_wait_model_contract_enabled(void)
+{
+#ifndef NDEBUG
+   const char *flag = lco_flag_value(LCO_FLAG_DEBUG_WAIT_MODEL);
+   return !flag || strtoul(flag, NULL, 10) != 0;
+#else
+   return lco_flag_value(LCO_FLAG_DEBUG_WAIT_MODEL) != NULL;
+#endif
+}
+
 static enum lco_status
 lco_pass_verify_hazards(struct lco_pass_ctx *ctx, char *error,
                         size_t error_size)
 {
    if (lco_verify_hazard_waits(ctx->program, error, error_size) &&
-       (!lco_flag_value(LCO_FLAG_DEBUG_WAIT_MODEL) ||
+       (!lco_wait_model_contract_enabled() ||
         lco_validate_spill_waits(ctx->program, error, error_size)))
       return LCO_SUCCESS;
    return lco_pass_failure(ctx->program, LCO_FAILURE_INVALID_IR,
