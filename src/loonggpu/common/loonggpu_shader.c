@@ -16,6 +16,7 @@
 #include "lco_abi.h"
 #include "lco_alloc.h"
 #include "lco_compile.h"
+#include "lco_debug.h"
 #include "instruction_selection/lco_gs_plan.h"
 #include "util/os_time.h"
 
@@ -115,6 +116,9 @@ loonggpu_shader_compile(mesa_shader_stage stage, const uint32_t *spirv,
 	struct lco_compile_options options = {
 		.target = LCO_LG200_TARGET_INIT,
 		.validate_ir = true,
+		/* One knob for every stage: the compute path used to ignore
+		 * LCO_DUMP_IR, so only graphics shaders could be dumped. */
+		.dump_ir = lco_debug_enabled(LCO_DEBUG_IR),
 		.pipeline = {
 			.robust_ubo_access = robust_buffer_access,
 			.robust_ssbo_access = robust_buffer_access,
@@ -542,8 +546,8 @@ loonggpu_compile_nir(nir_shader *input, const struct lco_compile_options *option
 	}
 	if (result.status != LCO_SUCCESS) {
 		if (getenv("LOONGGPU_DEBUG"))
-			fprintf(stderr, "loonggpu: lco compile failed: status=%d stage=%d reason=%s: %s\n",
-				(int)status, (int)nir->info.stage, lco_failure_reason_name(binary.failure),
+			fprintf(stderr, "loonggpu: lco compile failed: pid=%u status=%d stage=%d reason=%s: %s\n",
+				(unsigned)getpid(), (int)status, (int)nir->info.stage, lco_failure_reason_name(binary.failure),
 				binary.error[0] ? binary.error : "(no diagnostic)");
 		if (getenv("LCO_DUMP_NIR_FAIL"))
 			nir_print_shader(nir, stderr);
@@ -756,7 +760,7 @@ loonggpu_graphics_options(void)
 	return (struct lco_compile_options) {
 		.target = LCO_LG200_TARGET_INIT,
 		.validate_ir = true,
-		.dump_ir = getenv("LCO_DUMP_IR") != NULL,
+		.dump_ir = lco_debug_enabled(LCO_DEBUG_IR),
 		.abi.draw_params_offset = LCO_ABI_DRAW_PARAMS_OFFSET,
 		.frontend = {
 			.ssbo_descriptor_indices_are_slots = false,

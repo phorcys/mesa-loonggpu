@@ -36,6 +36,17 @@ VkResult loonggpu_vk_compute_submit(struct loonggpu_vk_device *dev,
 	uint32_t view_count;
 	size_t len = 0;
 	int ret;
+	/* LOONG_VK_TIME_DISPATCH: what one dispatch costs the CPU.  A compute
+	 * command buffer executes one submission per recorded dispatch, so this
+	 * is the floor under every dispatch in the stream: measured 0.35-0.5 ms
+	 * on the reference part, of which 0.25-0.4 ms is the arena GEM create
+	 * that replaces a busy pool entry.  A dispatch-heavy workload (600+
+	 * dispatches per token) therefore spends about a third of its wall time
+	 * here, which no amount of shader tuning reaches. */
+	const bool timed = getenv("LOONG_VK_TIME_DISPATCH") != NULL;
+	struct timespec tt0, tt1, tt2;
+	if (timed)
+		clock_gettime(CLOCK_MONOTONIC, &tt0);
 
 	/* A logical device can compile pipelines and submit graphics without
 	 * occupying the VM's firmware process slot. Serialize first dispatch
@@ -157,6 +168,13 @@ VkResult loonggpu_vk_compute_submit(struct loonggpu_vk_device *dev,
 			owns_arena = true;
 		}
 	}
+	if (timed)
+		fprintf(stderr, "dispatch: block=%ux%ux%u group=%ux%ux%u sets=%u push=%u scratch=%u\n",
+			state->block_count[0], state->block_count[1], state->block_count[2],
+			state->group_size[0], state->group_size[1], state->group_size[2],
+			state->set_count, state->push_constant_size, state->scratch_size);
+	if (timed)
+		clock_gettime(CLOCK_MONOTONIC, &tt1);
 	memset(arena->map, 0, tables_offset);
 	root = arena->map;
 	kernel = root + kernel_offset;
@@ -258,6 +276,12 @@ VkResult loonggpu_vk_compute_submit(struct loonggpu_vk_device *dev,
 					in_syncs, in_count, out_syncs, out_count,
 					views, view_count);
 	free(views);
+	if (timed) {
+		clock_gettime(CLOCK_MONOTONIC, &tt2);
+		const double a_ms = (tt1.tv_sec - tt0.tv_sec) * 1e3 + (tt1.tv_nsec - tt0.tv_nsec) / 1e6;
+		const double b_ms = (tt2.tv_sec - tt1.tv_sec) * 1e3 + (tt2.tv_nsec - tt1.tv_nsec) / 1e6;
+		fprintf(stderr, "dispatch: arena+bo=%.3f ms fill+submit=%.3f ms\n", a_ms, b_ms);
+	}
 
 out:
 	/* Accepted or failed DMA remains with the existing common resource owner;

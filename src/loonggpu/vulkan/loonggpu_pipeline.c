@@ -284,12 +284,41 @@ loonggpu_compute_pipeline_key(blake3_hash key, const uint32_t *spirv,
    _mesa_blake3_final(&hash, key);
 }
 
+/* LOONGGPU_DUMP_SPV=<dir> keeps every module the application hands over, so a
+ * shader that only fails in game can be compiled offline unchanged.  DXVK under
+ * LOONGGPU_DXVK_COMPAT passes its shaders inline through maintenance5 and never
+ * calls vkCreateShaderModule, so both paths dump here. */
+static void
+loonggpu_dump_spv(const void *code, size_t size)
+{
+   const char *dir = getenv("LOONGGPU_DUMP_SPV");
+   static unsigned dumped;
+   char path[512];
+   FILE *file;
+
+   if (!dir || !code || !size)
+      return;
+   /* Wine runs DXVK in more than one process and every process numbers its
+    * own modules, so the pid is part of the name: without it a shader that
+    * only the game compiles can be overwritten by the same ordinal from a
+    * helper process, which is exactly the one worth looking at. */
+   snprintf(path, sizeof(path), "%s/module_%u_%04u.spv", dir,
+            (unsigned)getpid(), __atomic_fetch_add(&dumped, 1, __ATOMIC_RELAXED));
+   file = fopen(path, "wb");
+   if (!file)
+      return;
+   fwrite(code, 1, size, file);
+   fclose(file);
+   fprintf(stderr, "loonggpu: dump[%u] %s bytes=%zu\n", (unsigned)getpid(), path, size);
+}
+
 static const uint32_t *
 loonggpu_stage_spirv(const struct loonggpu_device *device,
                      const VkPipelineShaderStageCreateInfo *stage, size_t *size)
 {
    const struct loonggpu_shader *module = loonggpu_shader_from_handle(stage->module);
    if (module) {
+      loonggpu_dump_spv(module->spirv, module->spirv_size);
       *size = module->spirv_size;
       return module->spirv;
    }
@@ -301,6 +330,7 @@ loonggpu_stage_spirv(const struct loonggpu_device *device,
       return NULL;
 
    *size = info->codeSize;
+   loonggpu_dump_spv(info->pCode, info->codeSize);
    return info->pCode;
 }
 
