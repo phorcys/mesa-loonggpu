@@ -314,19 +314,28 @@ lco_place_physical_waits(struct lco_program *program, char *error, size_t size)
       struct wait_state state = entry[b];
       struct lco_instr *previous_check = NULL;
       unsigned foldable = 0;
+      unsigned since_check = 0;
       for (size_t i = 0; i < block->instruction_count; ++i) {
          const struct lco_instr *instr = block->instructions[i];
          const unsigned pending_before = state.pending;
+         const unsigned produced =
+            producer_domains(&lco_opcode_infos[instr->opcode]);
          const unsigned wait = step(&state, instr, lds_shift);
-         /* Only fold the immediately following demand. Every request in
-          * these domains was already in flight at the previous CHECK, and
-          * the intervening instruction issued no new work in those domains. */
-         if (wait && previous_check && !(wait & ~foldable)) {
+         /* Fold a demand back into the previous CHECK when every domain it
+          * names was already in flight at that CHECK and nothing has issued
+          * work in those domains since.  The second half matters: a CHECK
+          * only waits for work issued before it, so widening it to cover a
+          * domain that something produced afterwards would leave that work
+          * unguarded.  Measured on the corpus: two demands fold, and both
+          * pass this test. */
+         if (wait && previous_check && !(wait & ~foldable) &&
+             !(wait & since_check)) {
             previous_check->check_domain |= wait;
             previous_check = NULL;
             continue;
          }
          previous_check = NULL;
+         since_check |= produced;
          if (!wait)
             continue;
          /* A raw prefix decorates the next word. P_QUAD_PERM is still one
@@ -346,7 +355,11 @@ lco_place_physical_waits(struct lco_program *program, char *error, size_t size)
             if (!prefix && !instr->is_memory_fence && !info->is_terminator &&
                 info->stream_effect == LCO_STREAM_NONE && !instr->phi_swap_bundle) {
                previous_check = check;
-               foldable = pending_before & ~wait & ~producer_domains(info);
+               /* In flight at this CHECK and not drained by it. */
+               foldable = pending_before & ~wait;
+               /* Everything issued from here on is too late for this CHECK
+                * to cover, so it closes the fold window for its domains. */
+               since_check = produced;
             }
          }
       }

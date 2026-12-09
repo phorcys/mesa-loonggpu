@@ -125,6 +125,34 @@ lco_load_hoist_blocker(const struct lco_instr *instr)
           (info->mem_kind & LCO_MEM_WRITE) || info->stream_effect == LCO_STREAM_STAGE_IO;
 }
 
+/* Does the region [first, last] define this fixed register?
+ *
+ * A scalar load may only leave a loop when every fixed register it reads
+ * still holds the value the preheader saw.  The first version of this pass
+ * skipped every fixed source on the grounds that a fixed register is not a
+ * temporary, which is true of the kernarg base a descriptor load reads and
+ * false of anything the loop itself writes. */
+static bool
+lco_region_writes_fixed(const struct lco_program *program, size_t first,
+                        size_t last, struct lco_index reg)
+{
+   if (reg.kind != LCO_INDEX_FIXED)
+      return false;
+   for (size_t b = first; b <= last && b < program->block_count; ++b) {
+      const struct lco_block *block = program->blocks[b];
+      for (size_t i = 0; i < block->instruction_count; ++i) {
+         const struct lco_instr *instr = block->instructions[i];
+         for (unsigned d = 0; d < instr->num_defs; ++d) {
+            const struct lco_index def = instr->defs[d];
+            if (def.kind == LCO_INDEX_FIXED && def.reg_class == reg.reg_class &&
+                def.value == reg.value)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
 static struct lco_instr *
 lco_block_take(struct lco_block *block, size_t index)
 {
@@ -396,11 +424,32 @@ lco_hoist_loop_loads(struct lco_program *program)
                continue;
 
             bool invariant = true;
-            for (unsigned s = 0; s < instr->num_srcs; ++s) {
+            const size_t region_end = loop_end_at[h];
+            /* The load executes only on the lanes its gate selects.  Leaving
+             * the loop keeps that only when the gate cannot be recomputed
+             * inside it; an unproven gate would run the load on the
+             * preheader's mask instead. */
+            if (instr->gate.kind == LCO_INDEX_TEMP) {
+               if (!(hoisted[instr->gate.value] &&
+                     def_block[instr->gate.value] == (unsigned)(h - 1)) &&
+                   !(cfg_built ? lco_program_temp_defined_on_entry_cfg(
+                                    &cfg, program, instr->gate.value, h - 1)
+                               : lco_program_temp_defined_on_entry(
+                                    program, instr->gate.value, h - 1)))
+                  invariant = false;
+            } else if (lco_region_writes_fixed(program, h, region_end,
+                                               instr->gate)) {
+               invariant = false;
+            }
+            for (unsigned s = 0; invariant && s < instr->num_srcs; ++s) {
                const struct lco_index src = instr->srcs[s];
-               if (src.kind == LCO_INDEX_CONSTANT ||
-                   src.kind == LCO_INDEX_FIXED)
+               if (src.kind == LCO_INDEX_CONSTANT)
                   continue;
+               if (src.kind == LCO_INDEX_FIXED) {
+                  if (lco_region_writes_fixed(program, h, region_end, src))
+                     invariant = false;
+                  continue;
+               }
                if (src.kind == LCO_INDEX_TEMP) {
                   /* A temp this pass already hoisted is defined in the
                    * preheader and ordered before this load in the batch. */

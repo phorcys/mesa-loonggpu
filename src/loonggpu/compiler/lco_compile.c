@@ -1222,9 +1222,35 @@ lco_pass_waitcnt_late(struct lco_pass_ctx *ctx, char *error, size_t error_size)
    return lco_pass_failure(ctx->program, LCO_FAILURE_INVALID_IR, LCO_ERROR_INVALID_IR);
 }
 
+/* Selection marks each source-level fence with a NOP that carries
+ * is_memory_fence, so the wait placer knows where an ordering point is and
+ * the hazard verifier knows where to look for the drain.  By the time the
+ * machine pseudos are lowered both have run: the drain is an encoded CHECK in
+ * front of the marker, and the marker itself is a word that encodes nothing.
+ * Dropping it also matches the shape the ISA review recorded as the vendor's -
+ * `check` immediately in front of the `barrier`, with no filler between.
+ *
+ * This is the last point where that is safe: waitcnt-late and verify-hazards
+ * both read the flag, and everything after this pass only encodes. */
+static void
+lco_drop_fence_markers(struct lco_program *program)
+{
+   for (size_t b = 0; b < program->block_count; ++b) {
+      struct lco_block *block = program->blocks[b];
+      for (size_t i = block->instruction_count; i-- > 0;) {
+         struct lco_instr *instr = block->instructions[i];
+         if (!instr->is_memory_fence || instr->opcode != LCO_OPCODE_NOP)
+            continue;
+         lco_block_remove_instr_at(block, i);
+         lco_free(instr);
+      }
+   }
+}
+
 static enum lco_status
 lco_pass_lower(struct lco_pass_ctx *ctx, char *error, size_t error_size)
 {
+   lco_drop_fence_markers(ctx->program);
    if (lco_lower_machine_pseudos(ctx->program, error, error_size))
       return LCO_SUCCESS;
    return lco_pass_failure(ctx->program, LCO_FAILURE_UNENCODABLE,
