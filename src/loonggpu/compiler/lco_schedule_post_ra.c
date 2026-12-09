@@ -203,14 +203,25 @@ lco_post_ra_block_floor(const struct lco_program *program, size_t block)
    return floor;
 }
 
+struct lco_hoist_stats {
+   unsigned moved;
+   unsigned bundle;
+   unsigned may_cross;
+   unsigned reg_conflict;
+};
+
 static bool
-lco_post_ra_hoist_block(struct lco_program *program, struct lco_block *block, size_t floor, unsigned *moved)
+lco_post_ra_hoist_block(struct lco_program *program, struct lco_block *block,
+                       size_t floor, struct lco_hoist_stats *stats)
 {
    size_t region_start = floor;
+   bool bundle_boundary = false;
    for (size_t i = 0; i < block->instruction_count; ++i) {
       struct lco_instr *instr = block->instructions[i];
-      if (instr->opcode == LCO_OPCODE_CHECK || lco_instr_in_schedule_bundle(program, block, i)) {
+      const bool bundled = lco_instr_in_schedule_bundle(program, block, i);
+      if (instr->opcode == LCO_OPCODE_CHECK || bundled) {
          region_start = i + 1;
+         bundle_boundary = bundled;
          continue;
       }
       if (!lco_post_ra_is_load(instr))
@@ -222,20 +233,29 @@ lco_post_ra_hoist_block(struct lco_program *program, struct lco_block *block, si
           * pseudo, so lco_post_ra_may_cross() cannot identify this boundary
           * from the blocked instruction alone.  Do not insert a load between
           * the prefix and its consumer. */
-         if (lco_instr_in_schedule_bundle(program, block, target - 1))
+         if (lco_instr_in_schedule_bundle(program, block, target - 1)) {
+            ++stats->bundle;
             break;
+         }
          const struct lco_instr *before = block->instructions[target - 1];
-         if (!lco_post_ra_may_cross(before, instr) ||
-             lco_registers_conflict(before, instr))
+         if (!lco_post_ra_may_cross(before, instr)) {
+            ++stats->may_cross;
             break;
+         }
+         if (lco_registers_conflict(before, instr)) {
+            ++stats->reg_conflict;
+            break;
+         }
          --target;
       }
+      if (target == region_start && bundle_boundary)
+         stats->bundle++;
       if (target == i)
          continue;
       if (!lco_block_insert_instr_at(block, target, instr))
          return false;
       lco_block_remove_instr_at(block, i + 1);
-      ++*moved;
+      ++stats->moved;
    }
    return true;
 }
@@ -248,11 +268,11 @@ lco_schedule_post_ra(struct lco_program *program, char *error,
    (void)error_size;
    if (!program)
       return true;
-   unsigned moved = 0;
+   struct lco_hoist_stats stats = {0};
    for (size_t b = 0; b < program->block_count; ++b) {
       if (!lco_post_ra_hoist_block(program, program->blocks[b],
                                    lco_post_ra_block_floor(program, b),
-                                   &moved)) {
+                                   &stats)) {
          if (error && error_size)
             snprintf(error, error_size, "post-RA load scheduling failed");
          return false;
@@ -263,7 +283,9 @@ lco_schedule_post_ra(struct lco_program *program, char *error,
          return false;
       }
    }
-   if (moved && lco_flag_value(LCO_FLAG_WAITCNT_STATS))
-      fprintf(stderr, "schedule-post-ra: hoisted %u load(s)%c", moved, 10);
+   if (lco_flag_value(LCO_FLAG_WAITCNT_STATS)) {
+      fprintf(stderr, "schedule-post-ra: hoisted %u load(s), stopped bundle=%u may_cross=%u reg_conflict=%u%c",
+              stats.moved, stats.bundle, stats.may_cross, stats.reg_conflict, 10);
+   }
    return true;
 }
