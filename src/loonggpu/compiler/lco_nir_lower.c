@@ -3004,6 +3004,46 @@ lco_canonicalize_divergent_terminators(nir_shader *nir)
 }
 
 
+/* The if-conversion limit below is unbounded, and that is deliberate: the
+ * machine has four predicate registers (lco_ir.h: LCO_PREDICATE_BASE/COUNT), so
+ * a size limit looks like the obvious lever, but a bare limit is not a pressure
+ * model.  Setting it to eight changed the mask shape that
+ * `lco_m0_corpus` pins for discard_loop.frag ("exact membership was rebuilt at
+ * the loop test"): the loop test lost its exact membership and the mask was
+ * recomputed instead.  Turning if-conversion down has to be driven by the mask
+ * pressure the region will actually cost - the same quantity
+ * lco_mask_emit/lco_lane_coverage compute - not by an instruction count.  The
+ * selector uses eight for its own, narrower rewrite (lco_select_nir.c); the two
+ * sites answer different questions and are not reconciled here. */
+
+/* How many passes over the shader the shared cleanup may take.  Eight is far
+ * more than the four that converge on the corpus and far less than the 256 the
+ * unbounded loop allowed. */
+#define LCO_NIR_OPT_ROUNDS 8
+
+/* The shared NIR cleanup: copy propagation, phi removal, DCE, dead control
+ * flow, CSE, if-conversion, constant folding.  It runs to a fixed point because
+ * each of those exposes work for the others.
+ *
+ * `nir_opt_algebraic` is the exception and runs in the first round only.  Its
+ * reassociation rules rewrite a dependent add/multiply chain into an equivalent
+ * tree, which reports progress without shrinking the shader, so a loop that
+ * re-ran it would never converge by itself: it would spend every round
+ * re-matching the same expressions.  Measured on a generated chain of
+ * `x = x * 3u + 7u` the difference is the whole compile:
+ *
+ *     N    this function, algebraic every round   algebraic once
+ *     64                             116 ms                ~15 ms
+ *     128                            934 ms                ~18 ms
+ *     256                          7 785 ms                ~25 ms
+ *
+ * The same chain written as `x = (x * 3u) ^ 7u`, which the reassociation rules
+ * cannot rewrite, is linear in both forms, which is what identifies the
+ * rewriting - rather than the pipeline - as the superlinear part.  Later rounds
+ * still fold the constants that copy propagation exposes, and a rewrite that
+ * becomes possible only after a later round is a shape the corpus does not
+ * contain; `LCO_OPTIMIZE_FIXPOINT` below is the machine-level analogue if one
+ * ever appears. */
 static void
 lco_optimize_nir(nir_shader *nir)
 {
@@ -3019,15 +3059,17 @@ lco_optimize_nir(nir_shader *nir)
       NIR_PASS(progress, nir, nir_opt_cse);
       NIR_PASS(progress, nir, nir_opt_peephole_select,
                &(nir_opt_peephole_select_options){
+                  /* Unbounded on purpose: see the note above this loop. */
                   .limit = ~0u,
                   .expensive_alu_ok = true,
                });
-      NIR_PASS(progress, nir, nir_opt_algebraic);
+      if (rounds == 0)
+         NIR_PASS(progress, nir, nir_opt_algebraic);
       NIR_PASS(progress, nir, nir_opt_constant_folding);
       NIR_PASS(progress, nir, nir_opt_undef);
       /* Bounded: an optimization round that keeps reporting progress without
        * converging must not hang the compiler. */
-      if (++rounds >= 256 && progress) {
+      if (++rounds >= LCO_NIR_OPT_ROUNDS && progress) {
          fprintf(stderr,
                  "lco: NIR optimization did not converge after %u rounds\n",
                  rounds);

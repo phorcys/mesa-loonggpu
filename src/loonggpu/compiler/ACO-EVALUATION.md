@@ -10,7 +10,7 @@ ACO is a source of published techniques for SSA allocation, live-range
 splitting, parallel copies and scheduling. Its implementation consumes AMD
 instructions, register classes and execution rules. Sharing an algorithm
 would require an interface that represents the LG200 constraints and a
-comparison against both LCO allocation paths.
+comparison against the current placement engine.
 
 For that comparison the standalone compiler reports the selected engine,
 attempts and their parentage, failure reasons, clone bytes, spill accesses,

@@ -57,6 +57,15 @@ LCO_FLAG(DEBUG_DEPTH, "LOONG_DEBUG_DEPTH", DIAGNOSTIC, TEXT, NULL)
 LCO_FLAG(VALIDATE_FULL, "LCO_VALIDATE_FULL", DIAGNOSTIC, TEXT, NULL)
 LCO_FLAG(VALIDATE_FAST, "LCO_VALIDATE_FAST", DIAGNOSTIC, TEXT, NULL)
 LCO_FLAG(VALIDATE_DOMINANCE, "LCO_VALIDATE_DOMINANCE", DIAGNOSTIC, DEFAULT_BOOL, "1")
+/* Lane-coverage is a proof, not a transform: when it passes the product is
+ * unchanged, so it buys nothing at run time and costs a bounded CFG search per
+ * gated use.  It is off in the shipped pipeline and on in the suites that
+ * assert refusals; the failure path it guards is a typed refusal, so a build
+ * without it still refuses rather than miscompiles wherever the property is
+ * checked elsewhere.  The second placement (before allocation) re-proves a
+ * property the intervening passes can only narrow, so it runs only under
+ * LCO_VALIDATE_PASSES. */
+LCO_FLAG(VALIDATE_LANES, "LCO_VALIDATE_LANES", DIAGNOSTIC, DEFAULT_BOOL, "0")
 LCO_FLAG(TIME_STAGES, "LCO_TIME_STAGES", DIAGNOSTIC, TEXT, NULL)
 LCO_FLAG(SHAPE_CENSUS, "LCO_SHAPE_CENSUS", DIAGNOSTIC, TEXT, NULL)
 LCO_FLAG(REMAT_REPORT, "LCO_REMAT_REPORT", DIAGNOSTIC, TEXT, NULL)

@@ -767,6 +767,16 @@ bool lco_validate_program(const struct lco_program *program, bool after_ra,
 bool lco_validate_program_classified(const struct lco_program *program,
                                      bool after_ra, bool *resource_failure,
                                      char *error, size_t error_size);
+/* Same validation, handing the graph it built to the caller instead of freeing
+ * it, so the dominance check that follows the same boundary does not rebuild
+ * it.  On a return that did not build one, shared_cfg->block_count is 0 and
+ * the caller must not finish it. */
+struct lco_cfg;
+bool lco_validate_program_classified_shared(const struct lco_program *program,
+                                            bool after_ra,
+                                            bool *resource_failure,
+                                            struct lco_cfg *shared_cfg,
+                                            char *error, size_t error_size);
 /* Structural-only tier used by pass boundaries when LCO_VALIDATE_FAST is set;
  * it skips the CFG and the definition-on-entry dataflow. */
 bool lco_validate_program_fast(const struct lco_program *program, bool after_ra,

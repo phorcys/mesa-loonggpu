@@ -34,26 +34,31 @@
 #include <stdlib.h>
 
 bool
-lco_validate_dominance(const struct lco_program *program, bool *oom,
-                       char *error, size_t error_size)
+lco_validate_dominance_with_cfg(const struct lco_program *program,
+                                const struct lco_cfg *shared,
+                                bool *oom, char *error, size_t error_size)
 {
    if (oom)
       *oom = false;
    if (!program || !program->block_count)
       return true;
 
-   struct lco_cfg cfg = {0};
-   if (!lco_cfg_build_checked(program, &cfg, oom, error, error_size))
-      return false;
-   if (!lco_cfg_compute_idom(&cfg)) {
-      lco_cfg_finish(&cfg);
-      goto no_memory;
+   struct lco_cfg built = {0};
+   const struct lco_cfg *cfg = shared;
+   if (!cfg) {
+      if (!lco_cfg_build_checked(program, &built, oom, error, error_size))
+         return false;
+      if (!lco_cfg_compute_idom(&built)) {
+         lco_cfg_finish(&built);
+         goto no_memory;
+      }
+      cfg = &built;
    }
 
    struct lco_def_use summary = {0};
    bool out_of_memory = false;
    if (!lco_def_use_build(program, &summary, &out_of_memory)) {
-      lco_cfg_finish(&cfg);
+      lco_cfg_finish(&built);
       if (out_of_memory)
          goto no_memory;
       if (error && error_size)
@@ -69,7 +74,7 @@ lco_validate_dominance(const struct lco_program *program, bool *oom,
          const struct lco_opcode_info *info = &lco_opcode_infos[instr->opcode];
          size_t inputs = instr->num_srcs;
          if (info->is_phi) {
-            inputs = cfg.pred_start[b + 1] - cfg.pred_start[b];
+            inputs = cfg->pred_start[b + 1] - cfg->pred_start[b];
             if (!lco_phi_has_inputs(instr, inputs)) {
                if (error && error_size)
                   snprintf(error, error_size, "invalid phi inputs for %zu incoming edges at block %zu",
@@ -80,7 +85,7 @@ lco_validate_dominance(const struct lco_program *program, bool *oom,
          }
          for (size_t s = 0; s <= inputs && ok; ++s) {
             bool edge = info->is_phi && s < inputs;
-            size_t use_block = edge ? cfg.preds[cfg.pred_start[b] + s] : b;
+            size_t use_block = edge ? cfg->preds[cfg->pred_start[b] + s] : b;
             size_t use_index = edge ? program->blocks[use_block]->instruction_count : i;
             const struct lco_index src = edge ? lco_phi_input(instr, program->blocks[use_block], s) :
                                          s == inputs ? instr->gate : instr->srcs[s];
@@ -100,7 +105,7 @@ lco_validate_dominance(const struct lco_program *program, bool *oom,
                if (def->block == use_block)
                   reached = def->instr <= use_index;
                else
-                  reached = lco_cfg_dominates(&cfg, def->block, use_block);
+                  reached = lco_cfg_dominates(cfg, def->block, use_block);
             }
             if (reached)
                continue;
@@ -112,7 +117,7 @@ lco_validate_dominance(const struct lco_program *program, bool *oom,
                     dd < summary.def_start[src.value + 1]; ++dd)
                   fprintf(stderr, " b%u i%u", summary.defs[dd].block,
                           summary.defs[dd].instr);
-               fprintf(stderr, " idom(b%zu)=%u\n", b, cfg.idom[b]);
+               fprintf(stderr, " idom(b%zu)=%u\n", b, cfg->idom[b]);
             }
             if (edge && error && error_size) {
                snprintf(error, error_size, "phi input %zu on edge %zu -> %zu has no dominating definition for t%u",
@@ -127,7 +132,7 @@ lco_validate_dominance(const struct lco_program *program, bool *oom,
    }
 
    lco_def_use_finish(&summary);
-   lco_cfg_finish(&cfg);
+   lco_cfg_finish(&built);
    return ok;
 
 no_memory:
@@ -136,4 +141,11 @@ no_memory:
    if (error && error_size)
       snprintf(error, error_size, "out of memory building dominance information");
    return false;
+}
+
+bool
+lco_validate_dominance(const struct lco_program *program, bool *oom,
+                       char *error, size_t error_size)
+{
+   return lco_validate_dominance_with_cfg(program, NULL, oom, error, error_size);
 }

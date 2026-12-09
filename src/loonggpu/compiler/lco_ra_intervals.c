@@ -1121,6 +1121,31 @@ lco_ra_intervals_from_ranges_ex(const struct lco_program *program,
    }
    size_t w = occupied ? fixed_predicate_intervals(occupied, base[blocks], list) : 0;
    free(occupied);
+   /* One bucket per union-find root.  The group walk below used to scan every
+    * temporary for every root, which is O(temps^2) and dominated interval
+    * construction once the file is wide (the 4191-instruction spill entry has
+    * over a thousand).  The buckets are built once and freed after the two
+    * walks that read them; nothing between the allocation and the frees can
+    * return. */
+   const uint32_t bucket_count = temp_count ? temp_count : 1;
+   uint32_t *group_head = malloc(bucket_count * sizeof(*group_head));
+   uint32_t *group_next = malloc(bucket_count * sizeof(*group_next));
+   if (!group_head || !group_next) {
+      free(group_head);
+      free(group_next);
+      free(list);
+      free(parent);
+      free(align);
+      free(members);
+      free(base);
+      return false;
+   }
+   memset(group_head, 0xff, bucket_count * sizeof(*group_head));
+   for (uint32_t m = 0; m < temp_count; ++m) {
+      const uint32_t root = lco_ra_uf_find(parent, m);
+      group_next[m] = group_head[root];
+      group_head[root] = m;
+   }
    /* One interval per tuple component, covering every member's ranges. */
    for (uint32_t t = 0; t < temp_count; ++t) {
       if (lco_ra_uf_find(parent, t) != t || members[t] <= 1)
@@ -1128,9 +1153,7 @@ lco_ra_intervals_from_ranges_ex(const struct lco_program *program,
       enum lco_reg_class cls = LCO_REG_CLASS_COUNT;
       uint32_t start = UINT32_MAX, end = 0;
       bool any = false, class_conflict = false;
-      for (uint32_t m = 0; m < temp_count; ++m) {
-         if (lco_ra_uf_find(parent, m) != t)
-            continue;
+      for (uint32_t m = group_head[t]; m != UINT32_MAX; m = group_next[m]) {
          if (cls == LCO_REG_CLASS_COUNT)
             cls = (enum lco_reg_class)classes[m];
          else if (cls != (enum lco_reg_class)classes[m])
@@ -1175,6 +1198,8 @@ lco_ra_intervals_from_ranges_ex(const struct lco_program *program,
          .alignment = align[t] ? align[t] : 1,
       };
    }
+   free(group_head);
+   free(group_next);
    for (uint32_t t = 0; t < ranges->temp_count; ++t) {
       if (classes[t] != LCO_REG_VGPR && classes[t] != LCO_REG_SGPR &&
           classes[t] != LCO_REG_LANE_MASK && classes[t] != LCO_REG_SCC)

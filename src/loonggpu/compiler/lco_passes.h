@@ -93,11 +93,22 @@ bool lco_fold_lane_mask_round_trip_program(struct lco_program *program);
 /* The descriptor fetches all read the driver-built resource root, which no
  * shader store can write; two of them are one value (lco_abi.h). */
 bool lco_cse_pure_loads(struct lco_program *program);
+/* Move a constant addend of a buffer access's address register into the
+ * access's twelve-bit displacement, so `v[i + k]` costs one word instead of
+ * two and leaves no address temporary behind for the allocator to reuse. */
+bool lco_fold_buffer_displacements(struct lco_program *program);
 /* Every read of a temporary has a definition that dominates it (or precedes it
  * in the same block): the de-SSA form of the property SSA provides.  A
  * loop-carried value without a phi fails it. */
 bool lco_validate_dominance(const struct lco_program *program, bool *oom,
                             char *error, size_t error_size);
+/* The same check with a graph the caller already built and still owns; NULL
+ * asks for the standalone form.  The def-use index is always built here: it is
+ * O(instructions), while rebuilding the graph is O(blocks^2). */
+struct lco_cfg;
+bool lco_validate_dominance_with_cfg(const struct lco_program *program,
+                                     const struct lco_cfg *cfg, bool *oom,
+                                     char *error, size_t error_size);
 /* The same pass with the live ranges the pipeline already built: a fold
  * that reuses a representative which is still live past the use adds no
  * live range, so it is taken even at a distance. */

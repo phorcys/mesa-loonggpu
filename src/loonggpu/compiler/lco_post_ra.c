@@ -502,10 +502,13 @@ lco_post_ra_source_takes_constant(const struct lco_instr *instr, unsigned slot)
  * can spell (lco_vop_constant_selector), and the register to have this consumer
  * as its only reader up to its next definition.  The copy itself is left to the
  * dead-copy sweep below. */
-static void
+/* Returns the number of sources it folded: the caller only has to rebuild the
+ * analysis when this is non-zero. */
+static unsigned
 lco_post_ra_fold_immediates(struct lco_program *program,
                             const struct lco_post_ra_liveness *liveness)
 {
+   unsigned folded = 0;
    for (size_t b = 0; b < program->block_count; ++b) {
       struct lco_block *block = program->blocks[b];
       for (size_t i = 0; i < block->instruction_count; ++i) {
@@ -562,9 +565,11 @@ lco_post_ra_fold_immediates(struct lco_program *program,
             if (!lco_post_ra_compose_modifiers(copy->srcs[0], src.modifiers, &replacement) ||
                 !lco_instr_set_src(instr, s, replacement))
                continue;
+            ++folded;
          }
       }
    }
+   return folded;
 }
 
 /* Copies whose destination is dead on every path cost an instruction and a
@@ -572,13 +577,10 @@ lco_post_ra_fold_immediates(struct lco_program *program,
  * above cannot fold a copy into its producer, and the self-copy fold creates
  * them by construction (the merged value now reads its own register). */
 static bool
-lco_post_ra_drop_dead_copies(struct lco_program *program, char *error,
-                             size_t error_size)
+lco_post_ra_drop_dead_copies(struct lco_program *program,
+                             const struct lco_post_ra_liveness *liveness,
+                             char *error, size_t error_size)
 {
-
-   struct lco_post_ra_liveness *liveness = NULL;
-   if (!lco_post_ra_liveness_build(program, &liveness, error, error_size))
-      return false;
    for (size_t b = 0; b < program->block_count; ++b) {
       struct lco_block *block = program->blocks[b];
       /* Descending, so removing an instruction never moves one this loop has
@@ -617,7 +619,7 @@ lco_post_ra_drop_dead_copies(struct lco_program *program, char *error,
          lco_post_ra_remove_at(block, i);
       }
    }
-   lco_post_ra_liveness_finish(liveness);
+   /* The caller owns the analysis: it is shared with the immediate fold. */
    return true;
 }
 
@@ -639,9 +641,20 @@ lco_post_ra_simplify(struct lco_program *program, bool optimize_copies,
       struct lco_post_ra_liveness *liveness = NULL;
       if (!lco_post_ra_liveness_build(program, &liveness, error, error_size))
          return false;
-      lco_post_ra_fold_immediates(program, liveness);
+      const unsigned folded = lco_post_ra_fold_immediates(program, liveness);
+      /* The fold only drops reads, so the analysis stays sound - but it would
+       * go on believing a read that no longer exists and keep a copy that is
+       * now dead.  It fires so rarely (the corpus never does) that rebuilding
+       * on the path that fired costs nothing. */
+      if (folded) {
+         lco_post_ra_liveness_finish(liveness);
+         if (!lco_post_ra_liveness_build(program, &liveness, error, error_size))
+            return false;
+      }
+      const bool swept = lco_post_ra_drop_dead_copies(program, liveness, error,
+                                                      error_size);
       lco_post_ra_liveness_finish(liveness);
-      if (!lco_post_ra_drop_dead_copies(program, error, error_size))
+      if (!swept)
          return false;
    }
 

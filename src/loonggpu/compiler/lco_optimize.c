@@ -225,8 +225,12 @@ lco_optimize_program(struct lco_program *program)
       LCO_OPT_TIME("hoist");
       const bool copy_ok = hoist_ok && lco_copy_propagate_program(program);
       LCO_OPT_TIME("copy-prop");
+      /* Before DCE, so the address add the fold leaves behind is removed in
+       * the same round it stops being needed. */
+      const bool fold_ok = copy_ok && lco_fold_buffer_displacements(program);
+      LCO_OPT_TIME("addr-fold");
       const bool dce_ok =
-         copy_ok && lco_dce_liveness_program(program);
+         fold_ok && lco_dce_liveness_program(program);
       LCO_OPT_TIME("dce");
       if (!(hoist_ok && copy_ok && dce_ok)) {
          /* Each pass records the structured reason before returning false, so

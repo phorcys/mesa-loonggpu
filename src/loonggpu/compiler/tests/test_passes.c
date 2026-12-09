@@ -538,7 +538,72 @@ test_phi_narrowing_on_edge(void)
    }
 }
 
+/* The twelve-bit displacement of a buffer access and the address add that
+ * fed it say the same thing.  The fold is a rewrite of one access, so the
+ * cases here are the three the pass has to tell apart: the shape it folds,
+ * a shared address (two readers) and a displacement that does not fit. */
 static void
+test_buffer_displacement_fold(void)
+{
+   struct lco_program program;
+   lco_program_init(&program, MESA_SHADER_COMPUTE);
+   struct lco_builder b =
+      lco_builder_init(&program, lco_program_create_block(&program));
+   const struct lco_index desc = lco_temp(&program, LCO_REG_SGPR);
+   const struct lco_index base = lco_temp(&program, LCO_REG_VGPR);
+   const struct lco_index addr = lco_temp(&program, LCO_REG_VGPR);
+   const struct lco_index data = lco_temp(&program, LCO_REG_VGPR);
+   struct lco_instr *add =
+      lco_build_v_add_imm_u32(&b, addr, base, lco_constant(16));
+   struct lco_instr *load =
+      lco_build_load_v_buff_b32(&b, data, addr, desc, lco_constant(0));
+   expect(add && load && lco_build_exit(&b), "build a folded buffer access");
+   expect(lco_fold_buffer_displacements(&program), "fold the displacement");
+   expect(load->srcs[load->num_srcs - 3].kind == LCO_INDEX_TEMP &&
+          load->srcs[load->num_srcs - 3].value == base.value,
+          "the access reads the base register");
+   expect(load->srcs[load->num_srcs - 1].kind == LCO_INDEX_CONSTANT &&
+          load->srcs[load->num_srcs - 1].value == 16,
+          "the addend moves into the displacement");
+   lco_program_finish(&program);
+
+   /* A second reader keeps the add alive, and rewriting one of the two would
+    * leave the other reading a register that no longer holds the address. */
+   lco_program_init(&program, MESA_SHADER_COMPUTE);
+   b = lco_builder_init(&program, lco_program_create_block(&program));
+   const struct lco_index shared = lco_temp(&program, LCO_REG_VGPR);
+   const struct lco_index shared_base = lco_temp(&program, LCO_REG_VGPR);
+   const struct lco_index shared_desc = lco_temp(&program, LCO_REG_SGPR);
+   const struct lco_index first = lco_temp(&program, LCO_REG_VGPR);
+   const struct lco_index second = lco_temp(&program, LCO_REG_VGPR);
+   expect(lco_build_v_add_imm_u32(&b, shared, shared_base, lco_constant(4)) &&
+          lco_build_load_v_buff_b32(&b, first, shared, shared_desc,
+                                    lco_constant(0)) &&
+          lco_build_load_v_buff_b32(&b, second, shared, shared_desc,
+                                    lco_constant(0)) &&
+          lco_build_exit(&b), "build a shared address");
+   expect(lco_fold_buffer_displacements(&program), "leave the shared address");
+   expect(program.blocks[0]->instructions[1]->srcs[0].kind == LCO_INDEX_TEMP &&
+          program.blocks[0]->instructions[1]->srcs[0].value == shared.value,
+          "the shared address is not rewritten");
+   lco_program_finish(&program);
+
+   /* Outside UO12 the fold would need a second add, so it declines. */
+   lco_program_init(&program, MESA_SHADER_COMPUTE);
+   b = lco_builder_init(&program, lco_program_create_block(&program));
+   const struct lco_index far = lco_temp(&program, LCO_REG_VGPR);
+   const struct lco_index far_base = lco_temp(&program, LCO_REG_VGPR);
+   const struct lco_index far_desc = lco_temp(&program, LCO_REG_SGPR);
+   const struct lco_index far_data = lco_temp(&program, LCO_REG_VGPR);
+   expect(lco_build_v_add_imm_u32(&b, far, far_base, lco_constant(0x1000)) &&
+          lco_build_load_v_buff_b32(&b, far_data, far, far_desc,
+                                    lco_constant(0)) &&
+          lco_build_exit(&b), "build an oversized displacement");
+   expect(lco_fold_buffer_displacements(&program), "decline the oversized fold");
+   expect(program.blocks[0]->instructions[1]->srcs[0].value == far.value,
+          "the oversized address is left alone");
+   lco_program_finish(&program);
+}static void
 test_physical_move_cleanup(void)
 {
    const struct lco_index v = lco_fixed(LCO_REG_VGPR, 5);
@@ -7804,6 +7869,7 @@ main(int argc, char **argv)
    RUN_TEST(test_phi_narrowing_on_edge());
    RUN_TEST(test_tp4_load_hoist());
    RUN_TEST(test_post_ra_chain_schedule());
+   RUN_TEST(test_buffer_displacement_fold());
    RUN_TEST(test_physical_move_cleanup());
    RUN_TEST(test_spill_loop_phi_input());
    RUN_TEST(test_liveness_loop());

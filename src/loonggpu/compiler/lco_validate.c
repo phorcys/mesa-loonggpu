@@ -1572,10 +1572,17 @@ lco_ra_check_selected_scc(struct lco_program *program, const bool *selected, cha
 /* One graph for the whole program: rebuilding it per unresolved use would make
  * the must-definition query quadratic, because each build fills its predecessor
  * lists with a scan over every block pair. */
+/* \p shared_cfg, when non-NULL, receives the graph this call built instead of
+ * having it freed: the dominance check that follows every boundary needs the
+ * same graph, and building it twice is the largest repeated analysis in the
+ * pipeline (the predecessor lists are a scan over every block pair, O(B^2) on
+ * the 600-block mask corpus entry).  Ownership transfers only on a return that
+ * built one; on failure the caller sees block_count == 0. */
 bool
-lco_validate_program_classified(const struct lco_program *program,
-                                bool after_ra, bool *resource_failure,
-                                char *error, size_t error_size)
+lco_validate_program_classified_shared(const struct lco_program *program,
+                                       bool after_ra, bool *resource_failure,
+                                       struct lco_cfg *shared_cfg,
+                                       char *error, size_t error_size)
 {
    if (resource_failure)
       *resource_failure = false;
@@ -1625,8 +1632,21 @@ lco_validate_program_classified(const struct lco_program *program,
    }
    /* Named SCC temporaries may interfere. RA chooses which truth values
     * need an SGPR when their definitions cannot remain in the singleton. */
-   lco_cfg_finish(&cfg);
+   if (shared_cfg && have_cfg)
+      *shared_cfg = cfg;
+   else
+      lco_cfg_finish(&cfg);
    return valid;
+}
+
+bool
+lco_validate_program_classified(const struct lco_program *program,
+                                bool after_ra, bool *resource_failure,
+                                char *error, size_t error_size)
+{
+   return lco_validate_program_classified_shared(program, after_ra,
+                                                 resource_failure, NULL, error,
+                                                 error_size);
 }
 
 bool

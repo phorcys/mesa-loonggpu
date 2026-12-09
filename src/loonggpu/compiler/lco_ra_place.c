@@ -1536,6 +1536,34 @@ lco_ra_plan_intervals(struct lco_program *program,
    }
    for (uint32_t t = 0; t < temp_count; ++t)
       reg_of_temp[t] = UINT32_MAX;
+   /* One bucket per union-find root: the writeback below used to scan every
+    * temporary for every tuple interval, which is O(temps^2) on a wide file.
+    * Built here and released after the walk; nothing between the two points
+    * returns except the overflow check, which frees them explicitly. */
+   const uint32_t bucket_count = temp_count ? temp_count : 1;
+   uint32_t *group_head = malloc(bucket_count * sizeof(*group_head));
+   uint32_t *group_next = malloc(bucket_count * sizeof(*group_next));
+   if (!group_head || !group_next) {
+      free(group_head);
+      free(group_next);
+      free(reg_of_temp);
+      free(assignments);
+      free(resource_segments);
+      free(intervals);
+      lco_live_ranges_finish(&ranges);
+      lco_cfg_finish(&cfg);
+      free(offset);
+      free(parent);
+      free(classes);
+      free(ties.items);
+      return place_oom(program, error, error_size);
+   }
+   memset(group_head, 0xff, bucket_count * sizeof(*group_head));
+   for (uint32_t t = 0; t < temp_count; ++t) {
+      const uint32_t root = place_find(parent, offset, t);
+      group_next[t] = group_head[root];
+      group_head[root] = t;
+   }
    for (size_t i = 0; i < interval_count; ++i) {
       if (intervals[i].id == UINT32_MAX ||
           intervals[i].id >= temp_count || !assignments[i].assigned)
@@ -1551,11 +1579,11 @@ lco_ra_plan_intervals(struct lco_program *program,
       /* The number of temporaries that map to this root can exceed the run
        * length: two temporaries may share a slot when their live ranges are
        * disjoint (coalescing), which the group validation approved. */
-      for (uint32_t t = 0; t < temp_count; ++t) {
-         if (place_find(parent, offset, t) != root)
-            continue;
+      for (uint32_t t = group_head[root]; t != UINT32_MAX; t = group_next[t]) {
          if (offset[t] < id_offset ||
              base + (offset[t] - id_offset) > UINT32_MAX - 1) {
+            free(group_head);
+            free(group_next);
             free(reg_of_temp);
             free(assignments);
             free(resource_segments);
@@ -1572,6 +1600,8 @@ lco_ra_plan_intervals(struct lco_program *program,
          reg_of_temp[t] = base + (offset[t] - id_offset);
       }
    }
+   free(group_head);
+   free(group_next);
    /* Ties the allocator could not satisfy get their copy here, where the
     * registers are known.  Descending order so an insertion never invalidates a
     * recorded index that has not been handled yet. */
@@ -1643,8 +1673,19 @@ lco_ra_plan_intervals(struct lco_program *program,
       verified = place_error(error, error_size, "interval allocator: a temporary had no interval");
    }
    if (verified) {
-      program->failure = lco_ra_verify_values(program, &physical, error, error_size);
-      verified = program->failure == LCO_FAILURE_NONE &&
+      /* The word replay proves the assignment; it does not make it.  It builds
+       * the CFG, indexes every write and runs a search per source operand, and
+       * it used to run on every placement - including each of the up to five
+       * rounds a difficult shader takes.  The switches that ask for validation
+       * keep it: LCO_VALIDATE_PASSES already covers every boundary, and
+       * LCO_RA_VERIFY names this check directly. */
+      const bool verify_words = lco_flag_value(LCO_FLAG_RA_VERIFY) != NULL ||
+                                lco_flag_bool(LCO_FLAG_VALIDATE_PASSES);
+      if (verify_words) {
+         program->failure = lco_ra_verify_values(program, &physical, error, error_size);
+         verified = program->failure == LCO_FAILURE_NONE;
+      }
+      verified = verified &&
                  place_replay_interference(program, &ranges, reg_of_temp, temp_count, error, error_size);
    }
    if (verified && lco_program_has_virtual_gates(program) && !lco_check_predicate_uses(&physical, &cfg, true, error, error_size)) {

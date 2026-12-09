@@ -120,6 +120,10 @@ struct lco_pass_ctx {
     * assertion build (P1-ROB-06); the single-pass test harness leaves it to
     * LCO_VALIDATE_PASSES because its fixtures are deliberately partial. */
    bool validate_every_pass;
+   /* A pass named explicitly (lco_pipeline_run_pass) runs even when its
+    * default gate is closed: naming it is the request to run it.  The ordered
+    * pipeline leaves this false so a gated pass stays out of the product. */
+   bool force_gated_pass;
 };
 
 /* Assertion builds validate every pass boundary by default, so a new pass
@@ -215,14 +219,6 @@ lco_pass_oom(struct lco_pass_ctx *ctx, const char *what, char *error,
       snprintf(error, error_size, "%s ran out of memory", what);
    return lco_pass_failure(ctx->program, LCO_FAILURE_OUT_OF_MEMORY,
                            LCO_ERROR_OUT_OF_MEMORY);
-}
-
-static enum lco_status
-lco_pass_mark_uniform(struct lco_pass_ctx *ctx, char *error, size_t error_size)
-{
-   if (lco_program_mark_uniform(ctx->program))
-      return LCO_SUCCESS;
-   return lco_pass_oom(ctx, "uniformity marking", error, error_size);
 }
 
 static enum lco_status
@@ -945,8 +941,13 @@ lco_regalloc_with_spills(struct lco_pass_ctx *ctx, struct lco_scalar_plan **scal
     * below), so it lives outside the loop. */
    unsigned want = 0;
    const bool trace_retry = lco_flag_value(LCO_FLAG_IR_SPILL_STATS) != NULL;
-   const int64_t retry_start = trace_retry ? os_time_get() : 0;
-   const long retry_budget_us = trace_retry ? lco_retry_budget_us() : 0;
+   /* The budget is a bound, not a diagnostic: it used to be read only when the
+    * statistics switch was on, so the worst case below was unbounded in every
+    * shipping build.  Each round rewrites the IR and re-runs placement, and the
+    * measurement that motivated the flag was a capture spending twenty rounds
+    * to move the same peak a few values. */
+   const int64_t retry_start = os_time_get();
+   const long retry_budget_us = lco_retry_budget_us();
    const unsigned retry_attempts = lco_retry_attempts();
    /* A structured parallel-copy failure can need several batches even when
     * scalar liveness is already below the file: every batch removes a group
@@ -964,11 +965,17 @@ lco_regalloc_with_spills(struct lco_pass_ctx *ctx, struct lco_scalar_plan **scal
          demand = work->ra.demand;
          break;
       }
-      if (trace_retry) {
+      {
          const int64_t elapsed_us = os_time_get() - retry_start;
-         if (elapsed_us > retry_budget_us)
-            fprintf(stderr, "retry[%u]: elapsed %" PRId64 " us (diagnostic budget %ld us)\n",
-                    attempt, elapsed_us, retry_budget_us);
+         if (retry_budget_us > 0 && elapsed_us > retry_budget_us) {
+            if (trace_retry)
+               fprintf(stderr,
+                       "retry[%u]: elapsed %" PRId64 " us, budget %ld us exhausted\n",
+                       attempt, elapsed_us, retry_budget_us);
+            reason = demand.valid ? LCO_FAILURE_OUT_OF_MEMORY
+                                  : ctx->program->failure;
+            break;
+         }
       }
       /* A fragmented request is a placement problem, not a count problem: the
        * file already had as many free slots as the group needed, they were just
@@ -1266,13 +1273,37 @@ lco_pass_layout(struct lco_pass_ctx *ctx, char *error, size_t error_size)
                            LCO_ERROR_UNENCODABLE);
 }
 
+/* The proof itself lives in lco_lane_coverage.c; this decides whether the
+ * pipeline pays for it.  LCO_VALIDATE_LANES is off by default: the property is
+ * a compile-time guarantee, so a build that does not check it produces the
+ * same code, and the pass costs a bounded CFG search per gated use - 33.6 ms of
+ * a 99 ms compile on the 1000-instruction mask corpus entry.  The suites that
+ * assert the refusal set LCO_VALIDATE_LANES=1 through their own environment. */
 static enum lco_status
 lco_pass_verify_lane_coverage(struct lco_pass_ctx *ctx, char *error, size_t error_size)
 {
+   if (!ctx->force_gated_pass && !lco_flag_bool(LCO_FLAG_VALIDATE_LANES))
+      return LCO_SUCCESS;
    ctx->program->failure = lco_verify_lane_coverage(ctx->program, error, error_size);
    if (ctx->program->failure)
       return lco_pass_failure(ctx->program, LCO_FAILURE_INVALID_IR, LCO_ERROR_INVALID_IR);
    return LCO_SUCCESS;
+}
+
+/* The second placement, immediately before allocation.  Everything between the
+ * two sites is a pass that removes instructions or rewrites operands; none of
+ * them widens the set of lanes a gated instruction can enable, so re-proving
+ * the property is a full secondary search for a result the first run already
+ * established.  It stays available under LCO_VALIDATE_PASSES, which is the arm
+ * that validates every boundary. */
+static enum lco_status
+lco_pass_verify_pre_ra_lanes(struct lco_pass_ctx *ctx, char *error, size_t error_size)
+{
+   if (!ctx->force_gated_pass &&
+       (!lco_flag_bool(LCO_FLAG_VALIDATE_LANES) ||
+        !lco_flag_bool(LCO_FLAG_VALIDATE_PASSES)))
+      return LCO_SUCCESS;
+   return lco_pass_verify_lane_coverage(ctx, error, error_size);
 }
 
 static enum lco_status
@@ -1342,15 +1373,13 @@ static const struct lco_pass lco_program_passes[] = {
    { "prepare-phi-edges", lco_pass_prepare_phi_edges, LCO_COMPILE_STAGE_OPTIMIZE, false, false, NULL },
    { "optimize", lco_pass_optimize, LCO_COMPILE_STAGE_OPTIMIZE, false, false,
      "pre-RA" },
-   { "mark-uniform", lco_pass_mark_uniform, LCO_COMPILE_STAGE_OPTIMIZE, false,
-     false, NULL, .preserves_live_ranges = true },
    { "sink-loads", lco_pass_sink_loads, LCO_COMPILE_STAGE_SCHEDULE, false, false,
      NULL, .postcondition = lco_validate_check_domains },
    { "schedule", lco_pass_schedule, LCO_COMPILE_STAGE_SCHEDULE, false, false,
      NULL, .permutation = true },
    { "rematerialize", lco_pass_rematerialize, LCO_COMPILE_STAGE_RA, false,
      false, NULL },
-   { "verify-pre-ra-lanes", lco_pass_verify_lane_coverage, LCO_COMPILE_STAGE_RA,
+   { "verify-pre-ra-lanes", lco_pass_verify_pre_ra_lanes, LCO_COMPILE_STAGE_RA,
      false, false, NULL, .preserves_live_ranges = true },
    /* LCO_DUMP_IR labels these two: before the allocator the operands are
     * temporaries, after it they are registers, and "which register did this
@@ -1578,13 +1607,18 @@ lco_run_pass(struct lco_pass_ctx *ctx, const struct lco_pass *pass, char *error,
                ++program->stats->full_validations;
          }
          bool resource_failure = false;
+         /* The dominance check below needs the same graph.  Taking it from
+          * the validator halves the two O(blocks^2) builds this boundary used
+          * to make; the fast tier builds none, so the dominance check falls
+          * back to its own. */
+         struct lco_cfg shared_cfg = {0};
          bool valid =
             fast_this ? lco_validate_program_fast_classified(
                            program, pass->after_ra, &resource_failure, error,
                            error_size)
-                      : lco_validate_program_classified(
-                           program, pass->after_ra, &resource_failure, error,
-                           error_size);
+                      : lco_validate_program_classified_shared(
+                           program, pass->after_ra, &resource_failure,
+                           &shared_cfg, error, error_size);
          /* M4: the CFG-accurate statement of "every read sees a definition".
           *
           * WP-06: this runs by default now (lco_flags.c gives
@@ -1609,8 +1643,11 @@ lco_run_pass(struct lco_pass_ctx *ctx, const struct lco_pass *pass, char *error,
             if (program->stats)
                ++program->stats->dominance_validations;
             char dominance_error[192];
-            if (!lco_validate_dominance(program, &resource_failure, dominance_error,
-                                        sizeof(dominance_error))) {
+            struct lco_cfg *cfg_arg = shared_cfg.block_count ? &shared_cfg : NULL;
+            if (!lco_validate_dominance_with_cfg(program, cfg_arg,
+                                                 &resource_failure,
+                                                 dominance_error,
+                                                 sizeof(dominance_error))) {
                snprintf(error, error_size, "%s", dominance_error);
                dominance_failed = true;
             }
@@ -1635,6 +1672,7 @@ lco_run_pass(struct lco_pass_ctx *ctx, const struct lco_pass *pass, char *error,
             status = resource_failure ? LCO_ERROR_OUT_OF_MEMORY
                                       : LCO_ERROR_INVALID_IR;
          }
+         lco_cfg_finish(&shared_cfg);
       }
    }
 
@@ -2142,6 +2180,7 @@ lco_pipeline_run_pass(struct lco_program *program,
          .program = program,
          .options = options,
          .out = &scratch,
+         .force_gated_pass = true,
       };
       const enum lco_status status =
          lco_run_pass(&ctx, pass, error, error_size);

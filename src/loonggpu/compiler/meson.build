@@ -62,6 +62,7 @@ liblco_compiler = static_library(
     'lco_copy_prop.c',
     'lco_bool_roundtrip.c',
     'lco_mem_cse.c',
+    'lco_addr_fold.c',
     'lco_dominance.c',
     'lco_lower_phis.c',
     'lco_stats.c',
