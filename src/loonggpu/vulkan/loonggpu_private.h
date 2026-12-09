@@ -1534,7 +1534,11 @@ struct loonggpu_queue {
    /* The compute arena (KD, root, descriptor tables, dispatch stream).  Only
     * the host writes it, so a returned one can back the next dispatch of the
     * same shape without another GEM create or VM_BIND. */
-   struct loonggpu_vk_bo *compute_arena;
+   /* Arena ring: a dispatch reuses an idle slot instead of creating a GEM BO.
+    * One slot is not enough because the next dispatch is recorded while the
+    * previous one is still in flight, and a busy slot forces a fresh GEM
+    * create + VM_BIND (measured 0.25-0.4 ms) for every second dispatch. */
+   struct loonggpu_vk_bo *compute_arena[LOONGGPU_COMPUTE_ARENA_SLOTS];
 };
 
 VK_DEFINE_HANDLE_CASTS(loonggpu_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)

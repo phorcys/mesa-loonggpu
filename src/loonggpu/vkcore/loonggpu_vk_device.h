@@ -11,6 +11,14 @@
 #define LOONGGPU_VK_DEVICE_H
 
 #define LOONGGPU_VERTEX_BINDINGS 32
+/* Depth of the per-queue compute arena ring.  One slot is not enough: the
+ * next dispatch is recorded while the previous one is still in flight, and a
+ * busy slot forces a fresh GEM create + VM_BIND for that dispatch.  Four is
+ * not enough either: once the record thread runs ahead of the GPU all four
+ * slots stay busy, and the bench measures the per-dispatch arena cost jumping
+ * from 0.01 ms to 0.21 ms, i.e. a GEM create for every dispatch.  The arena is
+ * sixteen kilobytes per slot, so a deeper ring costs nothing worth counting. */
+#define LOONGGPU_COMPUTE_ARENA_SLOTS 32
 
 #include <vulkan/vulkan.h>
 
@@ -60,8 +68,8 @@ struct loonggpu_vk_dispatch_state {
 	uint32_t group_size[3];
 	/* vkCmdDispatchBase first group, written into the implicit block. */
 	int64_t global_offset[3];
-	/* Optional: the caller's private arena, reused across dispatches when it
-	 * is big enough and idle.  It is host-written, so a returned one can back
+	/* Optional ring: the caller's private arenas, reused across dispatches
+	 * when big enough and idle.  It is host-written, so a returned one can back
 	 * the next dispatch unchanged; a busy or undersized one is replaced and
 	 * that dispatch uses a temporary.  NULL disables reuse. */
 	struct loonggpu_vk_bo **arena_pool;

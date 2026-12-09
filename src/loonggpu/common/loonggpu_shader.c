@@ -639,8 +639,14 @@ loonggpu_spirv_to_nir_stage(const struct loonggpu_graphics_stage *shader,
 {
 	nir_shader *nir = loonggpu_spirv_to_nir(stage, shader->spirv, shader->word_count,
 					       shader->entrypoint, shader->specialization);
-	if (!nir)
+	if (!nir) {
+		/* Nothing downstream can name this: the pipeline just reports
+		 * VK_ERROR_UNKNOWN.  Say which stage stopped and where. */
+		if (getenv("LOONGGPU_DEBUG"))
+			fprintf(stderr, "loonggpu: stage %d SPIR-V to NIR failed (%zu words)\n",
+				(int)stage, shader->word_count);
 		return NULL;
+	}
 
 	/* Preserve the built-in locations of gl_PerVertex members before IO
 	 * lowering assigns channels. Remove unused distance members before
@@ -671,6 +677,9 @@ loonggpu_spirv_to_nir_stage(const struct loonggpu_graphics_stage *shader,
 	nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
 	if (!loonggpu_shader_lower_descriptors(nir, layout)) {
+		if (getenv("LOONGGPU_DEBUG"))
+			fprintf(stderr, "loonggpu: stage %d descriptor lowering failed\n",
+				(int)stage);
 		ralloc_free(nir);
 		return NULL;
 	}

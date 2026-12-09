@@ -582,8 +582,10 @@ loonggpu_DestroyDevice(VkDevice _device,
       queue->transfer_staging = NULL;
       loonggpu_vk_bo_destroy(device->core, queue->gfx_batch);
       queue->gfx_batch = NULL;
-      loonggpu_vk_bo_destroy(device->core, queue->compute_arena);
-      queue->compute_arena = NULL;
+      for (unsigned a = 0; a < LOONGGPU_COMPUTE_ARENA_SLOTS; ++a) {
+         loonggpu_vk_bo_destroy(device->core, queue->compute_arena[a]);
+         queue->compute_arena[a] = NULL;
+      }
       loonggpu_winsys_syncobj_destroy(device->core->ws, queue->serial);
    }
 
@@ -3106,7 +3108,7 @@ loonggpu_queue_compute(struct loonggpu_queue *queue, struct vk_queue_submit *sub
       .set_count = descriptors->count, .descriptor_bytes = table_bytes,
       .scratch_size = pipeline->scratch_size,
       .push_constants = record->push.data, .push_constant_size = record->push.size,
-      .arena_pool = &queue->compute_arena,
+      .arena_pool = queue->compute_arena,
    };
    memcpy(state.descriptor_offsets, table_offsets, sizeof(table_offsets));
    memcpy(state.block_count, count, sizeof(count));

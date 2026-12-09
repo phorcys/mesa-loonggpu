@@ -665,8 +665,10 @@ static void queue_compute(unsigned mode)
       assert(!wait_retired_result(job, 2000000000));
       loonggpu_vk_device_wait_all(&core);
       /* The accepted dispatch left its arena pooled on the queue. */
-      loonggpu_vk_bo_destroy(&core, queue.compute_arena);
-      queue.compute_arena = NULL;
+      for (unsigned a = 0; a < LOONGGPU_COMPUTE_ARENA_SLOTS; ++a) {
+         loonggpu_vk_bo_destroy(&core, queue.compute_arena[a]);
+         queue.compute_arena[a] = NULL;
+      }
       /* The idle worker closes the code, data, null page and dispatch arena. */
       drain_idle_retirement(ws);
       assert(!core.submissions && !ws->resources && closes == 4);

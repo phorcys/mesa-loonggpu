@@ -353,10 +353,10 @@ static void compute_arena_pool(void)
       expected_access[0]=DMA_BUF_SYNC_RW;
       storage_submit(d);
       if (!pass) {
-         pooled=queue->compute_arena;
+         pooled=queue->compute_arena[0];
          assert(pooled);
       } else {
-         assert(queue->compute_arena==pooled);
+         assert(queue->compute_arena[0]==pooled);
       }
    }
    dispatch_finish(&f,before);

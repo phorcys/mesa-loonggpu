@@ -144,11 +144,16 @@ VkResult loonggpu_vk_compute_submit(struct loonggpu_vk_device *dev,
 	bool owns_arena = false;
 	if (pool) {
 		pthread_mutex_lock(&dev->submit_lock);
-		if (*pool && (*pool)->size >= arena_bytes && loonggpu_vk_bo_idle(*pool))
-			arena = *pool;
-		else if (*pool && loonggpu_vk_bo_idle(*pool)) {
-			loonggpu_vk_bo_destroy(dev, *pool);
-			*pool = NULL;
+		for (unsigned i = 0; i < LOONGGPU_COMPUTE_ARENA_SLOTS; i++) {
+			if (!pool[i] || !loonggpu_vk_bo_idle(pool[i]))
+				continue;
+			if (pool[i]->size >= arena_bytes) {
+				arena = pool[i];
+				break;
+			}
+			/* Idle but too small for this shape: hand the slot back. */
+			loonggpu_vk_bo_destroy(dev, pool[i]);
+			pool[i] = NULL;
 		}
 		pthread_mutex_unlock(&dev->submit_lock);
 	}
@@ -290,9 +295,11 @@ out:
 	 * the captured reference is what makes the next dispatch see it busy. */
 	if (ret == VK_SUCCESS && pool && owns_arena) {
 		pthread_mutex_lock(&dev->submit_lock);
-		if (!*pool) {
-			*pool = arena;
-			owns_arena = false;
+		for (unsigned i = 0; i < LOONGGPU_COMPUTE_ARENA_SLOTS && owns_arena; i++) {
+			if (!pool[i]) {
+				pool[i] = arena;
+				owns_arena = false;
+			}
 		}
 		pthread_mutex_unlock(&dev->submit_lock);
 	}
