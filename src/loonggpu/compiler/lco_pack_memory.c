@@ -519,7 +519,10 @@ lco_pack_scalar_memory(const struct lco_instr *instr,
       break;
    }
    default:
-      return false;
+      /* A bare false here reaches the driver as "compile failed" with no
+       * reason: the caller copies the error buffer and it stays empty. */
+      return lco_pack_error(error, error_size,
+                            "%s has no memory encoding", info->name);
    }
    return true;
 }

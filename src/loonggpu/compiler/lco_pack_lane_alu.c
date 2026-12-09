@@ -182,9 +182,14 @@ lco_pack_lane_alu(const struct lco_instr *instr,
                   struct lg200_instruction *instruction, char *error,
                   size_t error_size)
 {
+   /* Every lane-ALU format has a row; a miss here is a table that lost an
+    * entry, and a bare false would reach the driver as "compile failed" with
+    * no reason at all. */
    if (info->format >= LCO_FORMAT_COUNT ||
        !lane_alu_formats[info->format].fields)
-      return false;
+      return lco_pack_error(error, error_size,
+                            "%s has no lane-ALU operand table for format %d",
+                            info->name, (int)info->format);
    if (info->format == LCO_FORMAT_VOP2_DP4A) {
       uint32_t reg;
       if (!lco_pack_reg(&instr->srcs[2], LCO_REG_SGPR, &reg) || reg != 0)

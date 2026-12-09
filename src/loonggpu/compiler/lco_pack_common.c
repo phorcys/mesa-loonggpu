@@ -171,6 +171,7 @@ static const char *const lco_pack_operand_names[] = {
    [LCO_PACK_OP_WIDE_SRC] = "a 64-bit source",
    [LCO_PACK_OP_IMM32] = "a 32-bit immediate",
    [LCO_PACK_OP_IMM32_PLAIN] = "a 32-bit immediate",
+   [LCO_PACK_OP_IMM12] = "a 12-bit immediate",
    [LCO_PACK_OP_VGPR_RUN] = "a consecutive, aligned VGPR run",
    [LCO_PACK_OP_SGPR_RUN] = "a consecutive, aligned SGPR run",
 };
@@ -343,8 +344,15 @@ lco_pack_fields(const struct lco_instr *instr,
                "(%u vs %u)",
                info->name, spec->index, value, other);
       }
-      if (i < ARRAY_SIZE(emitted))
-         emitted[i] = value;
+      /* The table only ever records a handful of operands today, but an index
+       * past the end used to stop recording silently: a later equals_row would
+       * then compare against zero and fail closed with a confusing message
+       * instead of naming the row that grew. */
+      if (i >= ARRAY_SIZE(emitted))
+         return lco_pack_error(error, error_size,
+                               "%s has more than %u operands to record",
+                               info->name, (unsigned)ARRAY_SIZE(emitted));
+      emitted[i] = value;
       if (spec->field == LCO_PACK_NO_FIELD)
          continue;
       value |= spec->or_bits;

@@ -2,6 +2,7 @@
 """Check LCO operand contracts and legacy overrides against LG200 machine rows."""
 import csv
 from pathlib import Path
+import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "isa"))
@@ -53,6 +54,83 @@ def validate_operand_roles(op, row):
                          f"found {op.defs} and {op.srcs}")
 
 
+# The lane-ALU packer names its operands positionally in a table that repeats
+# what each machine row already states in its layout.  Nothing compares the
+# two, so a transposed pair would pack, pass the packed-bits check and pass the
+# fuzz.  Derive the expected order from the rows and require the table to
+# agree - the check lives here rather than in C because the rows do.
+_FIELD_ENTRY = re.compile(
+    r"\{\s*LG200_FIELD_(\w+),\s*LCO_PACK_OP_\w+,\s*(\d+),\s*(true|false),")
+_TABLE_HEAD = re.compile(
+    r"static const struct lco_pack_field_spec (\w+)\[\] = \{")
+_FORMAT_TABLES = {
+    "vop2": "vop2_fields",
+    "vop2_dp4a": "vop2_fields",
+    "vop2_carry": "vop2_carry_fields",
+    "vop2_carry_in": "vop2_carry_in_fields",
+    "vop2_compare": "vop2_compare_fields",
+}
+
+
+def _read_lane_alu_tables(path):
+    tables, current = {}, None
+    for line in path.read_text().splitlines():
+        head = _TABLE_HEAD.search(line)
+        if head:
+            current = head.group(1)
+            tables[current] = []
+            continue
+        if current is None:
+            continue
+        if line.strip() == "};":
+            current = None
+            continue
+        entry = _FIELD_ENTRY.search(line)
+        if entry:
+            tables[current].append(
+                (entry.group(1), int(entry.group(2)), entry.group(3) == "true"))
+    if not tables:
+        raise ValueError(f"{path}: no field tables found; the parse must not pass silently")
+    return tables
+
+
+def validate_lane_alu_fields(compiler_dir, opcodes, rows):
+    """Require every format's operand table to match the row's own order."""
+    tables = _read_lane_alu_tables(compiler_dir / "lco_pack_lane_alu.c")
+    checked = 0
+    for name, op in ((op.machine, op) for op in opcodes):
+        table = _FORMAT_TABLES.get(op.format)
+        if table is None:
+            continue
+        row = rows.get(name)
+        if row is None:
+            raise ValueError(f"{op.name}: machine row {name} is missing")
+        if table not in tables:
+            raise ValueError(f"{op.name}: field table {table} is not in the packer")
+        layout = [part.partition("@")[0].partition("x")[0]
+                  for part in row["layout"].split(";") if part]
+        entries = tables[table]
+        known = {field for field, _, _ in entries}
+        unknown = known - set(layout)
+        if unknown:
+            raise ValueError(
+                f"{op.name}: {table} names {sorted(unknown)} that the row does not carry")
+        # A source's slot must follow the order its field appears in the row.
+        sources = [(field, slot) for field, slot, is_def in entries if not is_def]
+        by_field = {field: slot for field, slot in sources}
+        positions = [layout.index(field) for field in by_field]
+        if positions != sorted(positions):
+            raise ValueError(
+                f"{op.name}: {table} transposes its sources: "
+                f"{sorted(by_field.items(), key=lambda kv: kv[1])} against row order {layout}")
+        defs = [slot for _, slot, is_def in entries if is_def]
+        if defs != list(range(len(defs))):
+            raise ValueError(f"{op.name}: {table} numbers its definitions {defs}")
+        checked += 1
+    if not checked:
+        raise ValueError("lane-ALU field tables matched no opcode")
+
+
 def read_overrides(opcodes, table=None, projection=None):
     here = Path(__file__).resolve().parent
     if projection is None:
@@ -66,6 +144,7 @@ def read_overrides(opcodes, table=None, projection=None):
         if not op.pseudo:
             validate_operand_roles(op, rows[op.machine])
             variants.add((op.machine, op.format))
+    validate_lane_alu_fields(here, [op for op in opcodes if not op.pseudo], rows)
     overrides = {}
     with table.open(newline="") as handle:
         for rule in csv.DictReader(handle, delimiter="\t"):
