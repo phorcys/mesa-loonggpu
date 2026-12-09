@@ -141,6 +141,20 @@ lco_post_ra_def_slot(const struct lco_instr *instr, struct lco_index reg)
  * an aligned consecutive run the packer checks, so such instructions never
  * coalesce.  The only two-def form accepted here is the VOP2 carry pair, whose
  * second def is the comparison mask rather than a member of a register run. */
+/* A lane-ALU instruction reads every source before it writes the definition,
+ * so rewriting it to write one of its own sources is the same shape the ISA
+ * already gives a two-address opcode.  The generic guard below refuses the
+ * case outright, which is why a three-source v_fma never coalesces with the
+ * tuple store that follows it and the value is gathered with moves instead. */
+static bool
+lco_post_ra_producer_may_alias_source(const struct lco_instr *producer)
+{
+   const struct lco_opcode_info *info = &lco_opcode_infos[producer->opcode];
+   return producer->num_defs == 1 && info->two_address_src < 0 &&
+          info->def_group_size <= 1 &&
+          lco_format_is_lane_alu_table[info->format];
+}
+
 static bool
 lco_post_ra_def_is_free(const struct lco_instr *instr)
 {
@@ -283,7 +297,9 @@ lco_post_ra_coalesce(struct lco_program *program, char *error,
                      ++src_alive;
                   } else if (!lco_post_ra_def_is_free(producer) ||
                              lco_post_ra_writes_reg(producer, dst) ||
-                             lco_post_ra_reads_reg(producer, dst)) {
+                             (lco_post_ra_reads_reg(producer, dst) &&
+                              !lco_post_ra_producer_may_alias_source(
+                                 producer))) {
                      ++producer_busy;
                   } else {
                      ++coalesced_count;
@@ -645,7 +661,12 @@ lco_post_ra_simplify(struct lco_program *program, bool optimize_copies,
       /* The fold only drops reads, so the analysis stays sound - but it would
        * go on believing a read that no longer exists and keep a copy that is
        * now dead.  It fires so rarely (the corpus never does) that rebuilding
-       * on the path that fired costs nothing. */
+       * on the path that fired costs nothing.
+       *
+       * It costs 0.7 ms of the 9.5 ms post-ra total and finds nothing in the
+       * corpus, but its two candidates are correctly declined rather than
+       * missed: 3.0 and 0.25 have no VOP inline encoding.  Keep it - deleting
+       * a correct fold to save 0.7 ms is the wrong trade. */
       if (folded) {
          lco_post_ra_liveness_finish(liveness);
          if (!lco_post_ra_liveness_build(program, &liveness, error, error_size))

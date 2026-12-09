@@ -204,6 +204,13 @@ lco_optimize_program(struct lco_program *program)
          return program->failure == LCO_FAILURE_OUT_OF_MEMORY
                    ? LCO_ERROR_OUT_OF_MEMORY
                    : LCO_ERROR_INVALID_IR;
+      /* The three transforms below are kept although the corpus never takes
+       * them: measured with each one's early return forced, optimize moves
+       * 34.75 -> 32.94 (bool), -> 34.58 (phi) and -> 33.11 (addr) ms, i.e.
+       * each is inside the +/-1.5 ms noise band or just outside it, and all
+       * three together are under 1.5% of a compile.  What they need is a
+       * corpus shape that exercises them, not removal - the frozen program
+       * set is why that has not happened yet. */
       const bool bool_fold_ok =
          lco_flag_value(LCO_FLAG_NO_BOOL_FOLD) != NULL ||
          lco_fold_lane_mask_round_trip_program(program);
@@ -226,7 +233,10 @@ lco_optimize_program(struct lco_program *program)
       const bool copy_ok = hoist_ok && lco_copy_propagate_program(program);
       LCO_OPT_TIME("copy-prop");
       /* Before DCE, so the address add the fold leaves behind is removed in
-       * the same round it stops being needed. */
+       * the same round it stops being needed.  Selection already folds a
+       * constant addend into the access offset, so what reaches here is the
+       * case selection could not: an add the program materialised into a
+       * register first.  That shape is worth a corpus entry; see above. */
       const bool fold_ok = copy_ok && lco_fold_buffer_displacements(program);
       LCO_OPT_TIME("addr-fold");
       const bool dce_ok =
