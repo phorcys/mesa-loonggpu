@@ -58,6 +58,83 @@ debian-x86_64:
     reports:
       junit: artifacts/ci_scripts_report.xml
 
+.debian-x86_64-loonggpu:
+  extends:
+    - .build-linux
+    - .use-debian/x86_64_build
+    - .build-only-delayed-rules
+    - .build-run-long
+  stage: build-only
+  script:
+    - >-
+      meson setup _build -Dgallium-drivers=loong -Dvulkan-drivers=loonggpu
+      -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dglx=disabled
+      -Degl=disabled -Dbuild-tests=true -Db_sanitize="$LCO_SANITIZER"
+    - src/loonggpu/ci/test-offline.sh _build "$LCO_TEST_MODE"
+  artifacts:
+    when: always
+    paths:
+      - _build/meson-logs/
+
+
+debian-x86_64-loonggpu:
+  extends: .debian-x86_64-loonggpu
+  parallel:
+    matrix:
+      - LCO_TEST_MODE: suite
+        LCO_SANITIZER: none
+      - LCO_TEST_MODE: thread
+        LCO_SANITIZER: thread
+
+debian-x86_64-loonggpu-quick:
+  extends:
+    - .debian-x86_64-loonggpu
+    - .loonggpu-quick-rules
+  variables:
+    LCO_TEST_MODE: quick
+    LCO_SANITIZER: none
+
+
+loonggpu-application-trend:
+  stage: build-only
+  inherit:
+    default: false
+  tags:
+    - $LG200_RUNNER_TAG
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $LG200_RUNNER_TAG'
+  needs: []
+  resource_group: loonggpu-application-trend
+  timeout: 1h
+  script:
+    - >-
+      meson setup _build-lg200 --buildtype=release -Dgallium-drivers=loong
+      -Dvulkan-drivers=loonggpu -Dplatforms= -Dglx=disabled -Degl=enabled
+      -Dgles2=enabled -Dopengl=true -Dgbm=enabled -Dllvm=disabled -Dglvnd=enabled
+    - meson compile -C _build-lg200
+    - mkdir -p artifacts/loonggpu-trend
+    - |
+      set -- _build-lg200/src/loonggpu/vulkan/loonggpu_devenv_icd.*.json
+      test "$#" -eq 1 && test -f "$1" || exit 1
+      ci=src/loonggpu/ci
+      out=artifacts/loonggpu-trend
+      status=0
+      python3 "$ci/time-applications.py" --gl-capture "$GLMARK_CAPTURE" \
+        --gallium-build _build-lg200 --icd "$1" --cpu "$BENCH_CPU" \
+        --vkmark "$VKMARK_BIN" --vkmark-plugins "$VKMARK_PLUGINS" \
+        --vkmark-data "$VKMARK_DATA" "$out/timings.json" || status=$?
+      if [ -n "${LCO_TREND_BASELINE:-}" ] && [ -f "$out/timings.json" ]; then
+        python3 "$ci/application-trend.py" "$LCO_TREND_BASELINE" "$out/timings.json" \
+          > "$out/comparison.json" || status=1
+      fi
+      exit "$status"
+  artifacts:
+    when: always
+    paths:
+      - artifacts/loonggpu-trend/
+      - _build-lg200/meson-logs/meson-log.txt
+
+
 debian-x86_64-asan:
   extends:
     - debian-x86_64

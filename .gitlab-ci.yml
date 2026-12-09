@@ -451,6 +451,21 @@ include:
     # manually triggered
     - when: manual
 
+.loonggpu-quick-rules:
+  rules:
+    - !reference [.common-rules, rules]
+    - !reference [.never-post-merge-rules, rules]
+    - if: *is-merge-attempt
+      when: never
+    - if: *is-merge-request
+      changes:
+        - src/loonggpu/**/*
+        - src/gallium/drivers/loong/**/*
+        - src/gallium/winsys/loong/**/*
+        - src/compiler/nir/**/*
+        - .gitlab-ci/build/gitlab-ci.yml
+        - .gitlab-ci.yml
+
 # Sanity checks of MR settings and commit logs
 sanity:
   extends:

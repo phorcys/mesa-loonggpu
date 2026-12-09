@@ -1,0 +1,123 @@
+{
+  "schema_version": 1,
+  "glmark2": {
+    "url": "https://github.com/glmark2/glmark2",
+    "revision": "22c527cb0556f3a1ac4445aaa52cc532760928d5",
+    "license": "GPL-3.0-or-later (glmark2), upstream COPYING and per-file notices",
+    "frontend": "OpenGL ES, glShaderSource, glCompileShader, glAttachShader(VS, FS), glLinkProgram",
+    "capture": "GLESv2 flavor, Scene::load_shaders_from_strings on entry, after upstream ShaderSource substitutions",
+    "specialization": "default scene precision and no custom attribute bindings",
+    "programs": {
+      "build": {
+        "options": "build",
+        "vertex_sha256": "56204bda9661e883aa63fbd4fd037bb58c630bce37a7ccd050512a72100a1c50",
+        "fragment_sha256": "692b9ec85475f3392f39ae011c4489d97cc9e69e70ec09e302ae8f2f344fcf60",
+        "active_attributes": 3,
+        "active_uniforms": 2
+      },
+      "phong1": {
+        "options": "shading:shading=phong:num-lights=1",
+        "vertex_sha256": "f08b42aa97b7ceaaa5b7aa785fc64b46d7267680df98b177dd95be2fb6431dd0",
+        "fragment_sha256": "2389fbaee2366a28a1b279b583200cae66b0f2778c19d11a1df228b0c42eff7a",
+        "active_attributes": 2,
+        "active_uniforms": 3
+      },
+      "phong2": {
+        "options": "shading:shading=phong:num-lights=2",
+        "vertex_sha256": "f08b42aa97b7ceaaa5b7aa785fc64b46d7267680df98b177dd95be2fb6431dd0",
+        "fragment_sha256": "7628b0670844c291cad6a0feb322a2a39b1f56311de2be1facae71dfe995c7fb",
+        "active_attributes": 2,
+        "active_uniforms": 3
+      }
+    },
+    "source_sha256": {
+      "src/scene-build.cpp": "a1eadf2609f81d900ff2b207a7f2204aafb2260f8baa4b382046dfae5603205f",
+      "src/scene-shading.cpp": "f437555fa9c792811d794d910201f4adfc9903a4129dc7b1479d88e90799b958",
+      "src/libmatrix/shader-source.cc": "0ed83c69823d9ff540ad5b79d9930aaa5fdcd917bc33cf49572bf694b40ddc83",
+      "data/shaders/light-basic.vert": "45b986a32e42e5702697c1bbfa394c12e9cee46e3b582495707da4429ee4b250",
+      "data/shaders/light-basic.frag": "49942f9e79a8f856cfe363a3b2fc6e9f9992ef39ce79528cc8de4099d0f29946",
+      "data/shaders/light-phong.vert": "8fcc96b66863adae3ec6f11e1f251fd54ce6b32b39400ebb390d23ef0122dbea",
+      "data/shaders/light-phong.frag": "87d06398e1cec6f50a906d5a5b9478d8e13e72a0e7f50bb2b3311f45397f95ba"
+    }
+  },
+  "vkmark": {
+    "frontend": "Vulkan 1.0, vkmark CubeScene::setup, headless WSI, vkCreateGraphicsPipelines",
+    "license": "LGPL-2.1-or-later (vkmark); original sources and data resolved from the pinned upstream checkout",
+    "license_file_sha256": "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551",
+    "programs": {
+      "B8G8R8A8Unorm": {
+        "scene": "cube",
+        "extent": [
+          64,
+          64
+        ],
+        "present": "fifo",
+        "format": "B8G8R8A8Unorm",
+        "state": [
+          "descriptor binding=0 type=6 count=1 stages=1",
+          "descriptor binding=0 type=6 count=1 stages=1",
+          "descriptor binding=0 type=6 count=1 stages=1",
+          "attachment format=44 samples=1 load=1 store=0 initial=0 final=1000001002",
+          "pipeline stages=2 topology=3 cull=2 front=0 samples=1 depth=0 blend=0 color_mask=15 subpass=0",
+          "stage flags=1 entry=main specialization=0",
+          "stage flags=16 entry=main specialization=0",
+          "vertex binding=0 stride=12 rate=0",
+          "vertex binding=1 stride=12 rate=0",
+          "vertex binding=2 stride=12 rate=0",
+          "attribute location=0 binding=0 format=106 offset=0",
+          "attribute location=1 binding=1 format=106 offset=0",
+          "attribute location=2 binding=2 format=106 offset=0",
+          "viewport width=64 height=64 scissor_w=64 scissor_h=64"
+        ],
+        "state_sha256": "4289cf68ba226d4fd16a4ff7d31e893688e823df65dc50487686955ce24ffc6e",
+        "vertex_sha256": "bd649a579fb0ed818120070dc671f26a257296a91afd0861ae660350b33a1aee",
+        "fragment_sha256": "e0526f01c34547c30bc16b96afc8f850162e0b4e34779ca14fc615261a428ec7"
+      },
+      "B8G8R8A8Srgb": {
+        "scene": "cube",
+        "extent": [
+          64,
+          64
+        ],
+        "present": "fifo",
+        "format": "B8G8R8A8Srgb",
+        "state": [
+          "descriptor binding=0 type=6 count=1 stages=1",
+          "descriptor binding=0 type=6 count=1 stages=1",
+          "descriptor binding=0 type=6 count=1 stages=1",
+          "attachment format=50 samples=1 load=1 store=0 initial=0 final=1000001002",
+          "pipeline stages=2 topology=3 cull=2 front=0 samples=1 depth=0 blend=0 color_mask=15 subpass=0",
+          "stage flags=1 entry=main specialization=0",
+          "stage flags=16 entry=main specialization=0",
+          "vertex binding=0 stride=12 rate=0",
+          "vertex binding=1 stride=12 rate=0",
+          "vertex binding=2 stride=12 rate=0",
+          "attribute location=0 binding=0 format=106 offset=0",
+          "attribute location=1 binding=1 format=106 offset=0",
+          "attribute location=2 binding=2 format=106 offset=0",
+          "viewport width=64 height=64 scissor_w=64 scissor_h=64"
+        ],
+        "state_sha256": "b25660e6268f77c224bdba329559e6925363cd3368af7c5c646b89ca21bedf39",
+        "vertex_sha256": "bd649a579fb0ed818120070dc671f26a257296a91afd0861ae660350b33a1aee",
+        "fragment_sha256": "e0526f01c34547c30bc16b96afc8f850162e0b4e34779ca14fc615261a428ec7"
+      }
+    },
+    "host_requirements": [
+      "Request samplerAnisotropy only when supported (cube has no sampler).",
+      "Request optional TRANSFER_DST swapchain usage only when reported for the headless surface."
+    ],
+    "revision": "83a128d65b1adddfacb4fa2e555a7e90817a7266",
+    "url": "https://github.com/vkmark/vkmark",
+    "source_sha256": {
+      "data/shaders/vkcube.vert.spv": "bd649a579fb0ed818120070dc671f26a257296a91afd0861ae660350b33a1aee",
+      "data/shaders/vkcube.frag.spv": "e0526f01c34547c30bc16b96afc8f850162e0b4e34779ca14fc615261a428ec7",
+      "data/models/kmscube.ply": "f274c0970a42589a8d064c6cb22fa45ebcaa4913f02ce851c004ad98689fb113",
+      "src/scenes/cube_scene.cpp": "0e1056f9a2e470c47d0aaf386dbede1f6d273f2e2635d81cbbdb2874663a41c4",
+      "src/mesh.cpp": "4acb93d008a3689e8d0e10a2dbc707d43a40c390f23c45bdef1141ba4ff0a25c",
+      "src/model.cpp": "f70c1392fa7c399fe5f11f10c7bc1575ef3ef91892027756f6539ad9060e4679",
+      "src/vkutil/pipeline_builder.cpp": "97a896fa47ba83dcaa787f24b2e40227d69577b921df39e3e205ca35b910a668",
+      "src/vkutil/render_pass_builder.cpp": "267e0e2a45b4b2a07f167a2220e47e58dd60ea33b3a3a3b64ce2462a396b2bc5",
+      "src/vkutil/descriptor_set_builder.cpp": "290b5cb4d5a0ffe28c69248f7b01fcef7300ca22895555774d41daf0207aaaf2"
+    }
+  }
+}
