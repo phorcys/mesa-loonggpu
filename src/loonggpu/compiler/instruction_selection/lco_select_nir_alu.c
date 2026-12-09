@@ -4891,14 +4891,49 @@ lco_select_bcsel(struct lco_isel_context *ctx, nir_alu_instr *alu,
 
    for (unsigned i = 0; i < components * words; ++i) {
       const struct lco_index predicate = condition.components[i / words];
+      /* A constant predicate picks one arm unconditionally.  NIR carries that
+       * shape whenever a fold happens after the last pass that revisits
+       * selects, so fold it here instead of failing the shader.  A plain
+       * register arm is aliased (the select costs nothing); anything that
+       * needs a modifier, a constant or a wide pair is copied into the
+       * destination the rest of the loop would have written. */
+      if (predicate.kind == LCO_INDEX_CONSTANT) {
+         const struct lco_index arm =
+            (predicate.value != 0 ? if_true : if_false).components[i];
+         if (alu->def.bit_size == 1) {
+            enum lco_status status = lco_bool_to_lane_mask(
+               ctx, arm, &result.components[i], error, error_size);
+            if (status != LCO_SUCCESS)
+               return status;
+         } else if (words == 1 && lco_is_vgpr_value(arm) && !arm.modifiers) {
+            result.components[i] = arm;
+         } else {
+            const struct lco_index dest =
+               words == 2 ? result.components[i] : lco_temp(ctx->program, LCO_REG_VGPR);
+            struct lco_index source;
+            enum lco_status status = lco_prepare_vop_source(
+               ctx, arm, &source, error, error_size);
+            if (status != LCO_SUCCESS)
+               return status;
+            if (!lco_build_v_mov_b32(&ctx->builder, dest, source))
+               return lco_isel_error(error, error_size,
+                                     lco_builder_failure(ctx),
+                                     "failed to fold a constant bcsel predicate");
+            result.components[i] = dest;
+         }
+         continue;
+      }
       if ((predicate.kind != LCO_INDEX_TEMP &&
            predicate.kind != LCO_INDEX_FIXED) ||
           (predicate.reg_class != LCO_REG_LANE_MASK &&
            predicate.reg_class != LCO_REG_SGPR &&
            predicate.reg_class != LCO_REG_SCC &&
            predicate.reg_class != LCO_REG_VGPR)) {
-         return lco_isel_error(error, error_size, LCO_ERROR_UNSUPPORTED,
-                               "bcsel predicate is not a scalar or lane mask");
+         return lco_isel_errorf(error, error_size, LCO_ERROR_UNSUPPORTED,
+                               "bcsel %u predicate (kind %u class %u) is not a "
+                               "scalar or lane mask", alu->def.index,
+                               (unsigned)predicate.kind,
+                               (unsigned)predicate.reg_class);
       }
 
       const bool scalar_select =
