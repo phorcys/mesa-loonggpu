@@ -1904,43 +1904,34 @@ arithmetic_compare(const struct lco_isel_context *ctx, nir_alu_instr *alu)
    return NULL;
 }
 
-/* NIR's fmin/fmax are min_num/max_num: a NaN operand is ignored and the other
- * one is returned.  v_min_f32/v_max_f32 do the opposite - they propagate the
- * NaN - so a plain mapping makes isnan(min(x, 1.0)) false in the shader while
- * the value reads back as NaN.  This predicate answers "can this operand be NaN
- * at all", and only then does the selector pay for the correction; a wrong
- * "yes" costs instructions, a wrong "no" would cost correctness, so the list of
- * producers is deliberately short. */
+/* A numeric operand of minimumNumber or maximumNumber guarantees a numeric
+ * result. Limit the search through producer chains to keep selection bounded. */
 static bool
-lco_scalar_is_nan_free(const nir_scalar *scalar)
+lco_scalar_is_nan_free(nir_scalar scalar, unsigned depth)
 {
-   if (!scalar || !scalar->def)
+   if (!depth)
       return false;
-   if (nir_scalar_is_const(*scalar)) {
-      if (scalar->def->bit_size != 32)
-         return true;
-      return !isnan(nir_scalar_as_float(*scalar));
-   }
-   const nir_alu_instr *producer = nir_def_as_alu_or_null(scalar->def);
-   if (!producer)
+   if (nir_scalar_is_const(scalar))
+      return !isnan(nir_scalar_as_float(scalar));
+   if (!nir_scalar_is_alu(scalar))
       return false;
-   switch (producer->op) {
-   /* Integer and boolean to float: finite by construction (a large integer
-    * can reach an infinity, which is not a NaN). */
+
+   switch (nir_scalar_alu_op(scalar)) {
    case nir_op_i2f32:
    case nir_op_u2f32:
    case nir_op_b2f32:
       return true;
-   /* A select is NaN-free when both arms are, which is the shape the front
-    * ends leave behind for "this value or a default". */
-   case nir_op_bcsel: {
-      const nir_scalar taken = {.def = producer->src[1].src.ssa,
-                                .comp = scalar->comp};
-      const nir_scalar otherwise = {.def = producer->src[2].src.ssa,
-                                    .comp = scalar->comp};
-      return lco_scalar_is_nan_free(&taken) &&
-             lco_scalar_is_nan_free(&otherwise);
-   }
+   case nir_op_fabs:
+   case nir_op_fneg:
+   case nir_op_frcp:
+      return lco_scalar_is_nan_free(nir_scalar_chase_alu_src(scalar, 0), depth - 1);
+   case nir_op_fmin:
+   case nir_op_fmax:
+      return lco_scalar_is_nan_free(nir_scalar_chase_alu_src(scalar, 0), depth - 1) ||
+             lco_scalar_is_nan_free(nir_scalar_chase_alu_src(scalar, 1), depth - 1);
+   case nir_op_bcsel:
+      return lco_scalar_is_nan_free(nir_scalar_chase_alu_src(scalar, 1), depth - 1) &&
+             lco_scalar_is_nan_free(nir_scalar_chase_alu_src(scalar, 2), depth - 1);
    default:
       return false;
    }
@@ -2243,8 +2234,8 @@ lco_select_binary_alu(struct lco_isel_context *ctx, nir_alu_instr *alu,
             nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[i]);
          const nir_scalar right_scalar =
             nir_get_scalar(alu->src[1].src.ssa, alu->src[1].swizzle[i]);
-         const bool left_nan_free = lco_scalar_is_nan_free(&left_scalar);
-         const bool right_nan_free = lco_scalar_is_nan_free(&right_scalar);
+         const bool left_nan_free = lco_scalar_is_nan_free(left_scalar, 6);
+         const bool right_nan_free = lco_scalar_is_nan_free(right_scalar, 6);
          /* Both operands are known numbers: hardware min/max already is
           * min_num/max_num, so the single instruction is exact. */
          if (left_nan_free && right_nan_free) {
@@ -2254,6 +2245,29 @@ lco_select_binary_alu(struct lco_isel_context *ctx, nir_alu_instr *alu,
                              : lco_build_v_max_f32(&ctx->builder, dest, src0,
                                                    src1);
             break;
+         }
+         const nir_scalar bound = left_nan_free ? left_scalar : right_scalar;
+         const nir_scalar value = left_nan_free ? right_scalar : left_scalar;
+         if (nir_scalar_is_const(bound)) {
+            const float limit = nir_scalar_as_float(bound);
+            const nir_op producer = nir_scalar_is_alu(value)
+                                      ? nir_scalar_alu_op(value) : nir_num_opcodes;
+            /* An ordered comparison selects the bound for NaN. A normal
+             * bound has bit-identical ties. The selected value cannot be
+             * subnormal if it is beyond the bound away from zero, or if
+             * it comes from a native reciprocal. */
+            if (isnormal(limit) &&
+                ((is_min ? limit < 0.0f : limit > 0.0f) ||
+                 producer == nir_op_frcp || producer == nir_op_frsq)) {
+               const struct lco_index known = left_nan_free ? src0 : src1;
+               const struct lco_index maybe = left_nan_free ? src1 : src0;
+               const struct lco_index take = lco_temp(ctx->program, LCO_REG_LANE_MASK);
+               if (!(is_min ? lco_build_v_cmp_lt_f32(&ctx->builder, take, maybe, known)
+                            : lco_build_v_cmp_lt_f32(&ctx->builder, take, known, maybe)))
+                  break;
+               instruction = lco_build_v_select_b32(&ctx->builder, dest, maybe, known, take);
+               break;
+            }
          }
          const struct lco_index ordered =
             lco_temp(ctx->program, LCO_REG_VGPR);
@@ -2979,9 +2993,7 @@ selected:
 }
 
 
-/* clamp(x, lo, hi) arriving as fmax(fmin(x, hi), lo) (or the mirrored
- * fmin(fmax(x, lo), hi)) lower to the ternary median: v_med3_f32 sorts a NaN
- * to a bound, while the plain fmin/fmax pair propagates NaN. */
+/* Select saturation and clamps expressed as nested min/max operations. */
 enum lco_status
 lco_try_select_clamp(struct lco_isel_context *ctx, nir_alu_instr *alu,
                      bool *matched, char *error, size_t error_size)
@@ -2996,16 +3008,8 @@ lco_try_select_clamp(struct lco_isel_context *ctx, nir_alu_instr *alu,
          return status;
    }
    const nir_op inner_op = alu->op == nir_op_fmax ? nir_op_fmin : nir_op_fmax;
-    /* clamp(x, lo, hi) reaches the backend as fmin(fmax(x, lo), hi) (or the
-     * mirrored fmax(fmin(x, hi), lo)).  That pair propagates a NaN input on
-     * this hardware, but NIR's fmin/fmax are NaN-ignoring (nir_opt_algebraic
-     * rewrites bcsel(flt(b, a), b, a) with "a is a number" into fmin), so NIR
-     * folds isnan(clamp()) to false and the shader reports "not NaN" for a
-     * value that reads back as NaN.  v_med3_f32 sorts a NaN to one of the
-     * bounds, which matches the folded expectation, and for lo <= hi the median
-     * is exactly the clamp.  The two bounds are the inner op's operands and
-     * the outer op's other operand; the median is symmetric, so which inner
-     * operand is x and which is lo does not matter. */
+   /* Ordered constant bounds let a median implement the numeric portion
+    * of either min/max nesting. The inner bound is the answer for NaN. */
    for (unsigned inner_side = 0; inner_side < 2; ++inner_side) {
       nir_alu_instr *inner =
          nir_def_as_alu_or_null(alu->src[inner_side].src.ssa);
@@ -3081,26 +3085,38 @@ lco_try_select_clamp(struct lco_isel_context *ctx, nir_alu_instr *alu,
          if (prep != LCO_SUCCESS)
             return prep;
       }
-      /* The median needs a fresh VGPR definition: an uninitialized index makes
-       * lco_builder_insert reject the opcode's VGPR def type. */
-      const struct lco_index median =
-         lco_temp(ctx->program, LCO_REG_VGPR);
-      if (!lco_build_v_med3_f32(&ctx->builder, median, vop[0], vop[1],
-                                vop[2]))
-         return lco_isel_error(error, error_size, lco_builder_failure(ctx),
-                               "failed to build a clamp median");
-      /* v_med3_f32 propagates a NaN operand, so the median needs the value
-       * NIR's own min/max pair would produce for a NaN input.  A NaN operand
-       * makes the inner op return its other operand - the inner bound - and the
-       * outer op then keeps whichever of that bound and the outer constant it
-       * selects.  That is the inner bound, vop[bound_side]. */
-      const struct lco_index nan = lco_temp(ctx->program, LCO_REG_LANE_MASK);
       const struct lco_index result = lco_temp(ctx->program, LCO_REG_VGPR);
-      if (!lco_build_v_cmp_neq_f32(&ctx->builder, nan, median, median) ||
-          !lco_build_v_select_b32(&ctx->builder, result, vop[bound_side],
-                                  median, nan))
-         return lco_isel_error(error, error_size, lco_builder_failure(ctx),
-                               "failed to build a NaN-safe clamp");
+      const nir_scalar inner_bound =
+         nir_scalar_chase_alu_src(nir_get_scalar(&inner->def, 0), bound_side);
+      const bool saturate = outer_is_min && c_value == 1.0 &&
+                            nir_scalar_as_uint(inner_bound) == 0 &&
+                            !nir_is_denorm_preserve(ctx->nir->info.float_controls_execution_mode, 32);
+      if (saturate) {
+         /* v_add.f32 with clmp1 also maps either sign of NaN to +0.
+          * Adding +0 preserves finite values and gives +0 for -0. */
+         struct lco_instr *add = lco_build_v_add_f32(
+            &ctx->builder, result, vop[1 - bound_side], lco_constant(0));
+         if (!add)
+            return lco_isel_error(error, error_size, lco_builder_failure(ctx),
+                                  "failed to build native saturation");
+         add->clamp_result = true;
+      } else {
+         const nir_scalar value =
+            nir_scalar_chase_alu_src(nir_get_scalar(&inner->def, 0), 1 - bound_side);
+         const bool numeric = lco_scalar_is_nan_free(value, 6);
+         const struct lco_index median =
+            numeric ? result : lco_temp(ctx->program, LCO_REG_VGPR);
+         if (!lco_build_v_med3_f32(&ctx->builder, median, vop[0], vop[1], vop[2]))
+            return lco_isel_error(error, error_size, lco_builder_failure(ctx),
+                                  "failed to build a clamp median");
+         if (!numeric) {
+            const struct lco_index nan = lco_temp(ctx->program, LCO_REG_LANE_MASK);
+            if (!lco_build_v_cmp_neq_f32(&ctx->builder, nan, median, median) ||
+                !lco_build_v_select_b32(&ctx->builder, result, vop[bound_side], median, nan))
+               return lco_isel_error(error, error_size, lco_builder_failure(ctx),
+                                     "failed to build a NaN-safe clamp");
+         }
+      }
       struct lco_isel_value result_value = {
          .num_components = 1,
          .bit_size = 32,

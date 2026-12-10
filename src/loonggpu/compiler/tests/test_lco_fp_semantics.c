@@ -360,6 +360,71 @@ case_clamp(struct lco_contract_run *run, const char *name,
 }
 
 static void
+case_saturate(struct lco_contract_run *run)
+{
+   const char *name = "saturate_nan_and_signed_zero";
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &lco_nir_options, "%s", name);
+   store_result(&b, nir_fsat(&b, shader_input(&b)));
+   struct lco_program program = {0};
+   char error[256] = {0};
+   bool ok = select_for_evaluation(b.shader, &program, error, sizeof(error));
+   bool native = false;
+   for (size_t j = 0; j < program.block_count; ++j) {
+      const struct lco_block *block = program.blocks[j];
+      for (size_t i = 0; i < block->instruction_count; ++i) {
+         const struct lco_instr *instr = block->instructions[i];
+         native |= instr->opcode == LCO_OPCODE_V_ADD_F32 && instr->clamp_result;
+      }
+   }
+   const float inputs[] = {-INFINITY, -2.0f, -0.0f, 0.0f, 0.5f, 2.0f, INFINITY, NAN, -NAN};
+   for (unsigned i = 0; i < ARRAY_SIZE(inputs) && ok; ++i) {
+      uint32_t actual;
+      const float x = inputs[i];
+      const float expected = x > 0.0f ? fminf(x, 1.0f) : 0.0f;
+      ok = evaluate(&program, bits_of_float(x), 0, &actual, error, sizeof(error)) &&
+           actual == bits_of_float(expected);
+   }
+   lco_contract_check(run, name, ok && native, native ? error : "native clamp was not selected");
+   lco_program_finish(&program);
+   ralloc_free(b.shader);
+}
+
+static void
+case_ordered_minmax(struct lco_contract_run *run, bool is_min)
+{
+   const char *name = is_min ? "min_with_negative_bound" : "max_with_positive_bound";
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &lco_nir_options, "%s", name);
+   const float bound = is_min ? -1.0f : 1.0f;
+   nir_def *x = shader_input(&b);
+   nir_def *limit = nir_imm_float(&b, bound);
+   store_result(&b, is_min ? nir_fmin(&b, x, limit) : nir_fmax(&b, x, limit));
+   struct lco_program program = {0};
+   char error[256] = {0};
+   bool ok = select_for_evaluation(b.shader, &program, error, sizeof(error));
+   bool ordered = false;
+   for (size_t j = 0; j < program.block_count; ++j) {
+      const struct lco_block *block = program.blocks[j];
+      for (size_t i = 0; i < block->instruction_count; ++i)
+         ordered |= block->instructions[i]->opcode == LCO_OPCODE_V_CMP_LT_F32;
+   }
+   const float inputs[] = {-INFINITY, -2.0f, -1.0f, -0.0f, 0.0f,
+                           0x1p-126f, 1.0f, 2.0f, INFINITY, NAN};
+   for (unsigned i = 0; i < ARRAY_SIZE(inputs) && ok; ++i) {
+      uint32_t actual;
+      const float value = inputs[i];
+      const float expected = is_min ? fminf(value, bound) : fmaxf(value, bound);
+      ok = evaluate(&program, bits_of_float(value), 0, &actual, error, sizeof(error)) &&
+           actual == bits_of_float(expected);
+   }
+   lco_contract_check(run, name, ok && ordered,
+                      ordered ? error : "ordered comparison was not selected");
+   lco_program_finish(&program);
+   ralloc_free(b.shader);
+}
+
+static void
 case_modified_add(struct lco_contract_run *run, unsigned scale, bool clamp)
 {
    const float factors[] = {1.0f, 2.0f, 4.0f, 0.5f};
@@ -586,6 +651,8 @@ main(void)
    case_fp64_subnormal_fma(&run);
    case_fmax(&run, "fmax_raw", true);
    case_fmax(&run, "fmax_maximum_number", false);
+   case_ordered_minmax(&run, true);
+   case_ordered_minmax(&run, false);
 
    /* NaN is part of every clamp case: NIR's min/max ignore it, so the answer
     * is decided by which operand each instruction keeps, and the fused median
@@ -595,6 +662,7 @@ main(void)
    /* The reversed-bound pair is the constant 2, not a clamp to [1, 2]; folding
     * it into v_med3_f32 makes every finite input come back as the inner
     * bound. */
+   case_saturate(&run);
    case_clamp(&run, "clamp_reversed_bounds_not_fused", CLAMP_REVERSED,
               clamp_inputs, 4);
    /* The canonical form is the one the NaN case is about: clamp(NaN, 1, 2) is
