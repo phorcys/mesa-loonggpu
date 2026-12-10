@@ -84,6 +84,7 @@ static void
 loonggpu_cmd_buffer_reset_state(struct loonggpu_cmd_buffer *buffer)
 {
    loonggpu_cmd_reset_resolves(buffer);
+   loonggpu_cmd_reset_depth_clear_views(buffer);
    while (buffer->push_pool) {
       struct loonggpu_descriptor_pool *pool = buffer->push_pool;
       buffer->push_pool = pool->next_push_pool;
@@ -1509,6 +1510,8 @@ loonggpu_CmdBeginRendering(VkCommandBuffer _buffer,
    };
    buffer->depth_attachment = NULL;
    buffer->depth_stencil_aspects = 0;
+   VkImageAspectFlags clear_aspects = 0, discard_aspects = 0;
+   VkClearDepthStencilValue clear = {0};
 
    for (unsigned i = 0; i < ARRAY_SIZE(depth_stencil); i++) {
       const VkRenderingAttachmentInfo *attachment = depth_stencil[i];
@@ -1527,19 +1530,43 @@ loonggpu_CmdBeginRendering(VkCommandBuffer _buffer,
             loonggpu_image_view_from_handle(attachment->resolveImageView);
          buffer->depth_stencil_resolves[i].mode = attachment->resolveMode;
       }
-      if (resuming || attachment->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR ||
-          !loonggpu_transfer_image_mapped(view->image))
-         continue;
-
-      const VkRect2D area = buffer->render_area;
-      u_foreach_bit(layer, buffer->render_view_mask ? buffer->render_view_mask : 1) {
-         if (!loonggpu_cmd_record_depth_stencil_clear(
-                buffer, view->image, view->vk.base_mip_level, view->vk.base_array_layer + layer,
-                buffer->render_view_mask ? 1 : buffer->render_layer_count,
-                area.offset.x, area.offset.y, area.extent.width, area.extent.height,
-                aspect, attachment->clearValue.depthStencil))
-            buffer->draw_conflict = true;
+      if (attachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+         clear_aspects |= aspect;
+         if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT)
+            clear.depth = attachment->clearValue.depthStencil.depth;
+         else
+            clear.stencil = attachment->clearValue.depthStencil.stencil;
+      } else if (attachment->loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
+         discard_aspects |= aspect;
       }
+   }
+
+   struct loonggpu_image_view *view = buffer->depth_attachment;
+   if (resuming || !clear_aspects)
+      return;
+
+   /* Clearing both packed aspects together lets the transfer path fill a
+    * whole depth surface without preserving any bytes from the old one; the
+    * depth unit takes the shapes it cannot, including unmapped surfaces. */
+   const VkRect2D area = buffer->render_area;
+   const uint32_t layers = buffer->render_view_mask ? 1 : buffer->render_layer_count;
+   u_foreach_bit(layer, buffer->render_view_mask ? buffer->render_view_mask : 1) {
+      const bool on_gpu = loonggpu_cmd_try_depth_stencil_clear_gpu(
+             buffer, view->image, view->vk.base_mip_level, view->vk.base_array_layer + layer,
+             layers, area.offset.x, area.offset.y, area.extent.width, area.extent.height,
+             clear_aspects | discard_aspects, clear, false);
+      loonggpu_depth_clear_trace(clear_aspects | discard_aspects, view->vk.base_mip_level,
+                                 area.extent.width, area.extent.height, on_gpu);
+      if (on_gpu)
+         continue;
+      /* A surface without a host mapping has no fallback, as before. */
+      if (!loonggpu_transfer_image_mapped(view->image))
+         continue;
+      if (!loonggpu_cmd_record_depth_stencil_clear(
+             buffer, view->image, view->vk.base_mip_level, view->vk.base_array_layer + layer,
+             layers, area.offset.x, area.offset.y, area.extent.width, area.extent.height,
+             clear_aspects | discard_aspects, clear))
+         buffer->draw_conflict = true;
    }
 }
 

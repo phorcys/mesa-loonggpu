@@ -350,6 +350,10 @@ static VkImage cache_image(VkDevice dev, VkDeviceMemory memory, bool depth)
 }
 static void transfer_kinds(unsigned kind)
 {
+   /* Kind 7 clears a depth image.  This case models the DRM lease graph, not
+    * rendering, so keep the clear on the host fill instead of letting it
+    * record a GPU draw. */
+   setenv("LOONVK_DEPTH_CLEAR_GPU", "0", 1);
    unsigned before = fd_count(); struct runtime_fixture f; VkDevice dev = cache_init(&f);
    VkDeviceMemory a = cache_memory(&f);
    VkDeviceMemory b = cache_memory_fd(&f, kind == 7 ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT :

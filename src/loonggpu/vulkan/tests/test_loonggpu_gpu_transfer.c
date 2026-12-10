@@ -310,10 +310,53 @@ static void selection(void)
    b.gpu_va = 0x200000; b.va_token = 0; assert(!loonggpu_transfer_native_size(&t));
    puts("PASS alias/backing, offset, alignment and mapping admission");
 }
+
+static void image_copy_selection(void)
+{
+   struct loonggpu_bo bo = {0};
+   struct loonggpu_device_memory memory = {.bo = &bo};
+   struct loonggpu_image src = {
+      .vk = {
+         .image_type = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_B8G8R8A8_UNORM,
+         .extent = {64, 16, 1}, .samples = VK_SAMPLE_COUNT_1_BIT,
+      },
+      .memory = &memory, .gpu_va = 0x100000, .va_token = 1,
+      .row_pitch = 256, .allocation_size = 4096,
+   };
+   struct loonggpu_image dst = src;
+   dst.gpu_va = 0x200000;
+   dst.offset = src.allocation_size;
+   struct loonggpu_transfer t = {
+      .kind = LOONGGPU_TRANSFER_IMAGE_COPY, .src_image = &src, .image = &dst,
+      .width = 12, .height = 7, .src_offset = 5, .dst_offset = 3,
+      .image_x = 21, .image_y = 2, .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+      .texel_bytes = 4,
+   };
+
+   uint32_t ib[LOON_BPIPE_FILL_DW];
+   assert(loonggpu_transfer_bpipe_pack(&t, NULL) == ARRAY_SIZE(ib));
+   assert(loonggpu_transfer_bpipe_pack(&t, ib) == ARRAY_SIZE(ib));
+   assert(ib[2 + 0x08 / 4] == (21u | (2u << 16)));
+   assert(ib[2 + 0x10 / 4] == 5u << 15);
+   assert(ib[2 + 0x14 / 4] == 3u << 15);
+   assert(ib[2 + 0x20 / 4] == src.gpu_va);
+   assert(ib[2 + 0x30 / 4] == dst.gpu_va);
+
+   dst.offset = src.offset;
+   assert(!loonggpu_transfer_bpipe_pack(&t, NULL));
+   dst.offset = src.allocation_size;
+   dst.layer_stride = src.allocation_size;
+   assert(!loonggpu_transfer_bpipe_pack(&t, NULL));
+   dst.layer_stride = 0;
+   dst.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   assert(!loonggpu_transfer_bpipe_pack(&t, NULL));
+   puts("PASS BPIPE image copy encoding and fallback selection");
+}
+
 int main(void)
 {
    setbuf(stdout, NULL); alarm(40); unsetenv("LOONGVK_VA_OFFSET");
-   selection(); queue_creation();
+   selection(); image_copy_selection(); queue_creation();
    for (unsigned i = 0; i < 6; i++) transfer_case(i);
    for (uint32_t h = 1001; h <= next_sync; h++) assert(!syncs[h].alive);
    return 0;

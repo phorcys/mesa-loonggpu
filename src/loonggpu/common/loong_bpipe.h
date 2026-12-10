@@ -22,8 +22,15 @@ struct loong_bpipe_fill {
    uint32_t pixel;
 };
 
+struct loong_bpipe_copy {
+   struct loong_bpipe_surface src, dst;
+   uint32_t src_x, src_y, dst_x, dst_y, width, height;
+};
+
 /* Returns the packet size in dwords, or 0 when the shape is not encodable. */
 uint32_t loong_bpipe_fill_pack(uint32_t *ib, uint32_t capacity,
                                const struct loong_bpipe_fill *fill);
+uint32_t loong_bpipe_copy_pack(uint32_t *ib, uint32_t capacity,
+                               const struct loong_bpipe_copy *copy);
 
 #endif

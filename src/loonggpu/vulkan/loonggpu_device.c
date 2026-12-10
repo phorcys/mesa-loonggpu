@@ -482,6 +482,7 @@ loonggpu_CreateDevice(VkPhysicalDevice physicalDevice,
       goto fail_alloc;
    }
    simple_mtx_init(&device->descriptor_lock, mtx_plain);
+   simple_mtx_init(&device->depth_clear_lock, mtx_plain);
    list_inithead(&device->address_buffers);
    result = vk_device_init(&device->vk, &pdev->vk, &dispatch_table,
                            pCreateInfo, pAllocator);
@@ -553,6 +554,7 @@ fail_ws:
    vk_device_finish(&device->vk);
    loonggpu_winsys_release_shared(ws, capture_replay);
 fail_address_buffers:
+   loonggpu_depth_clear_finish(device);
    simple_mtx_destroy(&device->descriptor_lock);
    mtx_destroy(&device->address_buffers_lock);
 fail_alloc:
@@ -591,6 +593,7 @@ loonggpu_DestroyDevice(VkDevice _device,
       loonggpu_winsys_syncobj_destroy(device->core->ws, queue->serial);
    }
 
+   loonggpu_depth_clear_finish(device);
    if (device->resolve_cache)
       vk_pipeline_cache_destroy(device->resolve_cache, NULL);
    loonggpu_vk_bo_destroy(device->core, device->border_table);
@@ -2632,7 +2635,7 @@ loonggpu_queue_draws(struct loonggpu_queue *queue, struct vk_queue_submit *submi
 struct loonggpu_transfer_batch {
    struct loonggpu_vk_bo *storage;
    struct drm_loonggpu_exec_ib *ibs; /* one slot per recorded transfer */
-   /* Clears that the 2D ring can fill; a non-zero size_dw means the slot is a
+   /* Transfers that the 2D ring can handle. A non-zero size_dw means the slot is a
     * BPIPE packet and goes to core->bpipe_queue instead of the copy engine. */
    struct drm_loonggpu_exec_ib *bpipe_ibs;
    bool owns_storage; /* temporary BO: destroyed after the submission */
@@ -2647,8 +2650,10 @@ loonggpu_transfer_bpipe_fill(const struct loonggpu_transfer *t,
 {
    const struct loonggpu_image *image = t->image;
    const bool depth = t->kind == LOONGGPU_TRANSFER_CLEAR_DEPTH_IMAGE;
+   const bool pair = !depth && t->texel_bytes == 2;
 
-   if (!image || !image->gpu_va || image->layer_stride || image->packed_view_shadow || t->texel_bytes != 4 ||
+   if (!image || !image->gpu_va || image->layer_stride || image->packed_view_shadow ||
+       (t->texel_bytes != 4 && !pair) ||
        (t->kind != LOONGGPU_TRANSFER_CLEAR_COLOR_IMAGE && !depth))
       return false;
    const uint64_t pitch = image->row_pitch / 4;
@@ -2683,18 +2688,118 @@ loonggpu_transfer_bpipe_fill(const struct loonggpu_transfer *t,
        (uint64_t)t->image_x + t->width > image->vk.extent.width ||
        (uint64_t)t->image_y + t->height > image->vk.extent.height)
       return false;
+   /* For aligned RGB565 clears each BPIPE word covers two texels. */
+   if (pair &&
+       ((image->vk.format != VK_FORMAT_R5G6B5_UNORM_PACK16 &&
+         image->vk.format != VK_FORMAT_B5G6R5_UNORM_PACK16) ||
+        ((t->image_x | t->width) & 1) || image->row_pitch % 4))
+      return false;
+   const uint32_t pixel = t->fill_words[0] & 0xffffu;
    *fill = (struct loong_bpipe_fill) {
       .dst = { .addr = image->gpu_va,
                .size = image->row_pitch * image->vk.extent.height,
-               .width = image->vk.extent.width,
+               .width = image->vk.extent.width >> pair,
                .height = image->vk.extent.height,
                .pitch = (uint32_t)pitch },
-      .x = t->image_x, .y = t->image_y, .width = t->width,
-      .height = t->height, .pixel = t->fill_words[0],
+      .x = t->image_x >> pair, .y = t->image_y, .width = t->width >> pair,
+      .height = t->height, .pixel = pair ? pixel | (pixel << 16) : t->fill_words[0],
    };
    return true;
 }
 
+/* The GPU clear path must leave every shape the 2D ring already fills alone:
+ * that fill is one packet (about 1.5 ms here) and a draw would be slower.
+ * Answer the same question the submit-time packer asks, including whether
+ * this device has a 2D ring at all. */
+bool
+loonggpu_transfer_depth_fill_supported(const struct loonggpu_device *device,
+                                       const struct loonggpu_image *image,
+                                       VkImageAspectFlags aspects, unsigned level,
+                                       uint32_t x, uint32_t y,
+                                       uint32_t width, uint32_t height)
+{
+   if (!device->core || !device->core->bpipe_queue || !image)
+      return false;
+
+   const struct loonggpu_transfer transfer = {
+      .kind = LOONGGPU_TRANSFER_CLEAR_DEPTH_IMAGE,
+      .image = (struct loonggpu_image *)image,
+      .dst_level = level,
+      .image_x = x,
+      .image_y = y,
+      .width = width,
+      .height = height,
+      .texel_bytes = loonggpu_depth_storage_bytes(image->vk.format, aspects),
+      .aspect = aspects,
+   };
+   struct loong_bpipe_fill fill;
+
+   return loonggpu_transfer_bpipe_fill(&transfer, &fill);
+}
+
+
+static bool
+loonggpu_transfer_bpipe_copy_surface(const struct loonggpu_image *image,
+                                     struct loong_bpipe_surface *surface)
+{
+   if (!image || !image->va_token || !image->gpu_va ||
+       image->vk.image_type != VK_IMAGE_TYPE_2D || image->layer_stride ||
+       image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       image->packed_view_shadow || image->compressed_offset ||
+       (image->vk.format != VK_FORMAT_B8G8R8A8_UNORM &&
+        image->vk.format != VK_FORMAT_R8G8B8A8_UNORM))
+      return false;
+
+   const uint64_t pitch = image->row_pitch / 4;
+   if (pitch < 64 || pitch > UINT16_MAX || !util_is_power_of_two_nonzero(pitch))
+      return false;
+   *surface = (struct loong_bpipe_surface){
+      .addr = image->gpu_va,
+      .size = image->row_pitch * image->vk.extent.height,
+      .width = image->vk.extent.width,
+      .height = image->vk.extent.height,
+      .pitch = pitch,
+   };
+   return surface->size <= image->allocation_size;
+}
+
+/* With a null output only check eligibility, before allocating IB storage. */
+static uint32_t
+loonggpu_transfer_bpipe_pack(const struct loonggpu_transfer *t, uint32_t *ib)
+{
+   if (t->kind != LOONGGPU_TRANSFER_IMAGE_COPY) {
+      struct loong_bpipe_fill fill;
+      if (!loonggpu_transfer_bpipe_fill(t, &fill))
+         return 0;
+      return ib ? loong_bpipe_fill_pack(ib, LOON_BPIPE_FILL_DW, &fill) :
+                  LOON_BPIPE_FILL_DW;
+   }
+
+   struct loong_bpipe_copy copy = {
+      .src_x = t->src_offset, .src_y = t->dst_offset,
+      .dst_x = t->image_x, .dst_y = t->image_y,
+      .width = t->width, .height = t->height,
+   };
+   const struct loonggpu_image *src = t->src_image, *dst = t->image;
+   if (t->aspect != VK_IMAGE_ASPECT_COLOR_BIT || t->texel_bytes != 4 ||
+       t->src_level || t->dst_level || t->src_layer || t->dst_layer ||
+       !loonggpu_transfer_bpipe_copy_surface(src, &copy.src) ||
+       !loonggpu_transfer_bpipe_copy_surface(dst, &copy.dst) ||
+       src->vk.format != dst->vk.format)
+      return 0;
+
+   const struct loonggpu_bo *src_bo = src->memory ? src->memory->bo :
+                                      src->owned_bo ? src->owned_bo->bo : NULL;
+   const struct loonggpu_bo *dst_bo = dst->memory ? dst->memory->bo :
+                                      dst->owned_bo ? dst->owned_bo->bo : NULL;
+   if (!src_bo || !dst_bo ||
+       (src_bo == dst_bo &&
+        (src->offset <= dst->offset ? dst->offset - src->offset < copy.src.size :
+                                      src->offset - dst->offset < copy.dst.size)))
+      return 0;
+
+   return loong_bpipe_copy_pack(ib, LOON_BPIPE_FILL_DW, &copy);
+}
 
 static uint32_t
 loonggpu_transfer_native_size(const struct loonggpu_transfer *t)
@@ -2751,11 +2856,10 @@ loonggpu_transfer_batch_prepare(struct loonggpu_vk_device *core,
          return VK_ERROR_OUT_OF_HOST_MEMORY;
       count += cmd->transfer_count;
       for (uint32_t i = 0; i < cmd->transfer_count; i++) {
-         uint64_t dw = loonggpu_transfer_native_size(&cmd->transfers[i]);
-         struct loong_bpipe_fill fill_desc;
-         if (core->bpipe_queue &&
-             loonggpu_transfer_bpipe_fill(&cmd->transfers[i], &fill_desc))
-            dw = LOON_BPIPE_FILL_DW;
+         const struct loonggpu_transfer *t = &cmd->transfers[i];
+         uint64_t dw = core->bpipe_queue ? loonggpu_transfer_bpipe_pack(t, NULL) : 0;
+         if (!dw && core->xdma_queue)
+            dw = loonggpu_transfer_native_size(t);
          /* EXEC requires every IB start, not just the enclosing BO, to be
           * page aligned. Round each allocation, retaining its exact IB size. */
          dw = ALIGN_POT(dw, page_dw);
@@ -2813,12 +2917,10 @@ loonggpu_transfer_batch_prepare(struct loonggpu_vk_device *core,
          container_of(submit->command_buffers[j], struct loonggpu_cmd_buffer, vk);
       for (uint32_t i = 0; i < cmd->transfer_count; i++, slot++) {
          const struct loonggpu_transfer *t = &cmd->transfers[i];
-         struct loong_bpipe_fill fill_desc;
          if (core->bpipe_queue &&
-             loonggpu_transfer_bpipe_fill(t, &fill_desc)) {
-            uint32_t dw = loong_bpipe_fill_pack(
-               (uint32_t *)batch->storage->map + offset_dw,
-               LOON_BPIPE_FILL_DW, &fill_desc);
+             loonggpu_transfer_bpipe_pack(t, NULL)) {
+            uint32_t dw = loonggpu_transfer_bpipe_pack(
+               t, (uint32_t *)batch->storage->map + offset_dw);
             if (!dw)
                return VK_ERROR_UNKNOWN;
             batch->bpipe_ibs[slot] = (struct drm_loonggpu_exec_ib) {
@@ -2828,7 +2930,7 @@ loonggpu_transfer_batch_prepare(struct loonggpu_vk_device *core,
             offset_dw += ALIGN_POT((uint64_t)dw, page_dw);
             continue;
          }
-         uint32_t dw = loonggpu_transfer_native_size(t);
+         uint32_t dw = core->xdma_queue ? loonggpu_transfer_native_size(t) : 0;
          if (!dw)
             continue;
          bool fill = t->kind == LOONGGPU_TRANSFER_FILL_BUFFER;
@@ -2888,19 +2990,19 @@ loonggpu_queue_transfer_range(struct loonggpu_queue *queue, struct vk_queue_subm
       return VK_ERROR_UNKNOWN;
    while (first < end) {
       if (bpipe_ibs && bpipe_ibs[first].size_dw) {
-         /* Every fill in a submit is one BPIPE packet; consecutive fills go in
-          * one EXEC so a frame pays one doorbell, not one per attachment. */
+         /* Issue consecutive 2D transfers in one EXEC. */
          if (!queue->serial || queue->serial_point == UINT64_MAX)
             return VK_ERROR_DEVICE_LOST;
          uint32_t group_end = first + 1;
          while (group_end < end && group_end - first < LOONGGPU_TRANSFER_GROUP_MAX &&
                 bpipe_ibs[group_end].size_dw)
             group_end++;
-         struct loonggpu_resource_view views[1 + LOONGGPU_TRANSFER_GROUP_MAX];
+         struct loonggpu_resource_view views[1 + 2 * LOONGGPU_TRANSFER_GROUP_MAX];
          uint32_t view_count = 1;
          views[0] = loonggpu_transfer_ib_view(core->ws, batch->storage, bpipe_ibs, first, group_end);
          for (uint32_t i = first; i < group_end; i++) {
-            const struct loonggpu_image *image = cmd->transfers[i].image;
+            const struct loonggpu_transfer *t = &cmd->transfers[i];
+            const struct loonggpu_image *image = t->image;
 
             if (!image || !image->va)
                return VK_ERROR_DEVICE_LOST;
@@ -2909,6 +3011,13 @@ loonggpu_queue_transfer_range(struct loonggpu_queue *queue, struct vk_queue_subm
                .size = image->tile2 ? image->level_bytes :
                       image->row_pitch * image->vk.extent.height,
                .access = LOONGGPU_RESOURCE_ACCESS_WRITE};
+            if (t->kind == LOONGGPU_TRANSFER_IMAGE_COPY) {
+               const struct loonggpu_image *src = t->src_image;
+               views[view_count++] = (struct loonggpu_resource_view){
+                  .va = src->va, .token = src->va_token,
+                  .size = src->row_pitch * src->vk.extent.height,
+                  .access = LOONGGPU_RESOURCE_ACCESS_READ};
+            }
          }
          uint32_t input_count = wait_count;
          if (queue->serial_point)
@@ -2927,7 +3036,7 @@ loonggpu_queue_transfer_range(struct loonggpu_queue *queue, struct vk_queue_subm
             return result;
          queue->serial_point++;
          if (getenv("LOONGGPU_DEBUG"))
-            fprintf(stderr, "loonggpu: transfer bpipe fills=%u point=%llu\n",
+            fprintf(stderr, "loonggpu: transfer bpipe count=%u point=%llu\n",
                     group_end - first, (unsigned long long)queue->serial_point);
          first = group_end;
          continue;
@@ -3639,7 +3748,10 @@ loonggpu_queue_commands(struct loonggpu_queue *queue, struct vk_queue_submit *su
       if (node->kind != LOONGGPU_RECORDED_DRAW || node->draw_index >= cmd->draw_count)
          return VK_ERROR_UNKNOWN;
       const struct loonggpu_recorded_draw *record = &cmd->draws[node->draw_index];
-      if (discard && !record->internal_draw) {
+      /* A false conditional-rendering predicate skips application draws and
+       * clear draws.  Resolve draws still run: they belong to the rendering
+       * scope that produced them, not to the skipped command. */
+      if (discard && (!record->internal_draw || record->clear_draw)) {
          node = node->next;
          continue;
       }
@@ -3694,7 +3806,8 @@ loonggpu_queue_commands(struct loonggpu_queue *queue, struct vk_queue_submit *su
                 count < LOONGGPU_GFX_BATCH_DRAWS &&
                 next && next->kind == LOONGGPU_RECORDED_DRAW &&
                 next->draw_index == node->draw_index + count && next->draw_index < cmd->draw_count &&
-                (!discard || cmd->draws[next->draw_index].internal_draw) &&
+                (!discard || (cmd->draws[next->draw_index].internal_draw &&
+                              !cmd->draws[next->draw_index].clear_draw)) &&
                 !cmd->draws[next->draw_index].indirect && next->transfers_before == transfer_cursor &&
                 !loonggpu_draw_needs_index_upload(&cmd->draws[next->draw_index]) &&
                 !((statistics.mask & LOONGGPU_ASSEMBLY_STATISTICS) && cmd->draws[next->draw_index].indexed &&

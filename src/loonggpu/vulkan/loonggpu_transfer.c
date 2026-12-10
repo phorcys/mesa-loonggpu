@@ -400,6 +400,12 @@ loonggpu_depth_copy_layout(VkFormat format, VkImageAspectFlags aspect)
    return (struct loonggpu_depth_copy_layout){0};
 }
 
+uint32_t
+loonggpu_depth_storage_bytes(VkFormat format, VkImageAspectFlags aspects)
+{
+   return loonggpu_depth_copy_layout(format, aspects).storage_bytes;
+}
+
 /* Pointers address just the selected aspect. D16 and D24 use three
  * stored UNORM bytes, D32 uses float, and stencil uses one byte. */
 static void
@@ -1558,6 +1564,14 @@ loonggpu_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage _image
       for (unsigned mip = 0; mip < range.levelCount; mip++) {
          const unsigned level = range.baseMipLevel + mip;
          const VkExtent3D extent = vk_image_mip_level_extent(&image->vk, level);
+         /* The depth unit is the cheap path for every shape the 2D ring
+          * cannot fill; the host fill below remains the fallback. */
+         const bool on_gpu = loonggpu_cmd_try_depth_stencil_clear_gpu(
+                buffer, image, level, range.baseArrayLayer, range.layerCount,
+                0, 0, extent.width, extent.height, range.aspectMask, *pDepthStencil, false);
+         loonggpu_depth_clear_trace(range.aspectMask, level, extent.width, extent.height, on_gpu);
+         if (on_gpu)
+            continue;
          if (!loonggpu_cmd_record_depth_stencil_clear(
                 buffer, image, level, range.baseArrayLayer, range.layerCount,
                 0, 0, extent.width, extent.height, range.aspectMask, *pDepthStencil))
@@ -1762,7 +1776,7 @@ loonggpu_CmdClearAttachments(VkCommandBuffer commandBuffer,
          continue;
 
       struct loonggpu_image *image = view->image;
-      if (!loonggpu_transfer_image_host(image)) {
+      if (color && !loonggpu_transfer_image_host(image)) {
          buffer->draw_conflict = true;
          continue;
       }
@@ -1798,6 +1812,16 @@ loonggpu_CmdClearAttachments(VkCommandBuffer commandBuffer,
          u_foreach_bit(view_index, buffer->render_view_mask ? buffer->render_view_mask : 1) {
             const uint32_t first = buffer->render_view_mask ? view_index : rect->baseArrayLayer;
             const uint32_t count = buffer->render_view_mask ? 1 : rect->layerCount;
+            /* The depth unit takes the depth/stencil shapes the 2D ring
+             * cannot fill; colour and the fallback keep the host clear. */
+            const bool on_gpu = !color && loonggpu_cmd_try_depth_stencil_clear_gpu(
+               buffer, image, view->vk.base_mip_level, view->vk.base_array_layer + first,
+               count, x0, y0, x1 - x0, y1 - y0, aspects, clear->clearValue.depthStencil, true);
+            if (!color)
+               loonggpu_depth_clear_trace(aspects, view->vk.base_mip_level,
+                                          x1 - x0, y1 - y0, on_gpu);
+            if (on_gpu)
+               continue;
             bool ok = color ?
                loonggpu_cmd_record_clear(buffer, view, first, count, x0, y0,
                   x1 - x0, y1 - y0, &clear->clearValue.color) :
@@ -1835,6 +1859,32 @@ loonggpu_fill_depth_tile2(uint8_t *host, const struct loonggpu_transfer *transfe
    const uint8_t *value = (const uint8_t *)transfer->fill_words + layout.image_offset;
    const unsigned samples = image->vk.samples == VK_SAMPLE_COUNT_4_BIT ? 4 : 1;
 
+   /* A rectangle aligned to the Morton tiles covers contiguous runs of
+    * packed Z24S8 words. Write depth bytes in address order and leave
+    * stencil untouched, including on write-combined mappings. */
+   const uint64_t x0 = transfer->image_x, y0 = transfer->image_y;
+   if (samples == 1 && loonggpu_depth_layout_tiled(image) &&
+       layout.storage_bytes == 4 && layout.image_offset == 1 && layout.copy_bytes == 3 &&
+       !((x0 | y0 | transfer->width | transfer->height) & 3)) {
+      const uint8_t low = value[0];
+      uint16_t high;
+      memcpy(&high, value + 1, sizeof(high));
+      const unsigned height = transfer->height;
+      const unsigned level = transfer->dst_level;
+      const uint64_t row_bytes = (uint64_t)transfer->width * 16;
+      for (uint32_t y = 0; y < height; y += 4) {
+         uint8_t *texel = host + loonggpu_depth_texel_offset(image, level, x0, y0 + y, 4);
+         const uint8_t *end = texel + row_bytes;
+         for (; texel != end; texel += 8) {
+            texel[1] = low;
+            memcpy(texel + 2, &high, sizeof(high));
+            texel[5] = low;
+            memcpy(texel + 6, &high, sizeof(high));
+         }
+      }
+      return;
+   }
+
    for (uint32_t y = 0; y < transfer->height; y++) {
       for (uint32_t x = 0; x < transfer->width; x++) {
          const uint64_t offset = loonggpu_depth_texel_offset(
@@ -1864,8 +1914,15 @@ loonggpu_fill_clear_rect(uint8_t *host, uint64_t pitch, uint32_t x,
          break;
       case 2: {
          uint16_t *p = (uint16_t *)row;
-         for (uint64_t i = 0; i < row_texels; i++)
-            p[i] = (uint16_t)words[0];
+         const uint16_t value = words[0];
+         const uint64_t pattern = UINT64_C(0x0001000100010001) * value;
+         uint64_t i = 0;
+         if (((uintptr_t)row & 7) == 0) {
+            for (; i + 4 <= row_texels; i += 4)
+               memcpy(p + i, &pattern, sizeof(pattern));
+         }
+         for (; i < row_texels; i++)
+            p[i] = value;
          break;
       }
       case 4:
@@ -1967,6 +2024,35 @@ loonggpu_copy_depth_rect(uint8_t *dst, const struct loonggpu_image *dst_image,
          if (!dst_image && layout.buffer_bytes > layout.copy_bytes)
             dst[dst_offset + layout.copy_bytes] = 0;
       }
+   }
+}
+
+/* Gather rows into Morton tiles in cached stack memory. Store each tile
+ * contiguously so device-local mappings can combine the writes. */
+static void
+loonggpu_upload_tile2_rgba8(uint8_t *image, const uint8_t *buffer,
+                           const struct loonggpu_transfer *transfer)
+{
+   const uint64_t stride = transfer->buffer_stride;
+   const struct loonggpu_image_level *level =
+      &transfer->image->levels[transfer->dst_level];
+   uint8_t *dst = image + level->offset +
+      loonggpu_tile2_offset(level->row_pitch, transfer->image_x, transfer->image_y, 4);
+   for (uint32_t y = 0; y < transfer->height; y += 4) {
+      const uint8_t *src = buffer + y * stride;
+      for (uint32_t x = 0; x < transfer->width; x += 4, src += 16) {
+         uint64_t tile[8];
+         memcpy(&tile[0], src, 8);
+         memcpy(&tile[1], src + stride, 8);
+         memcpy(&tile[2], src + 8, 8);
+         memcpy(&tile[3], src + stride + 8, 8);
+         memcpy(&tile[4], src + 2 * stride, 8);
+         memcpy(&tile[5], src + 3 * stride, 8);
+         memcpy(&tile[6], src + 2 * stride + 8, 8);
+         memcpy(&tile[7], src + 3 * stride + 8, 8);
+         memcpy(dst + 16 * x, tile, sizeof(tile));
+      }
+      dst += 4 * level->row_pitch;
    }
 }
 
@@ -2111,6 +2197,14 @@ static bool loonggpu_execute_transfer_bytes(struct loonggpu_cmd_buffer *buffer,
 				}
 				break;
 			}
+
+         if (transfer->kind == LOONGGPU_TRANSFER_BUFFER_TO_IMAGE &&
+             transfer->texel_bytes == 4 && loonggpu_color_layout_tiled(image) &&
+             !((transfer->image_x | transfer->image_y | transfer->width |
+                transfer->height) & 3)) {
+            loonggpu_upload_tile2_rgba8(image_host, buffer_host, transfer);
+            break;
+         }
 
 			if (transfer->image->layer_stride) {
 				for (uint32_t y = 0; y < transfer->height; y++) {

@@ -508,6 +508,9 @@ struct loonggpu_recorded_draw {
    uint32_t color_count;
    bool occlusion_query_active;
    bool internal_draw;
+   /* A clear recorded as a draw has to disappear inside a false conditional
+    * rendering predicate; internal resolve draws still run there. */
+   bool clear_draw;
    bool depth_clamp_enable;
    bool user_depth_clamp_range;
    VkDepthClampRangeEXT depth_clamp_range;
@@ -918,6 +921,8 @@ struct loonggpu_cmd_buffer {
    uint32_t color_attachment_count;
    struct loonggpu_image_view *color_resolves[LOONGGPU_MAX_COLOR_ATTACHMENTS];
    struct loonggpu_resolve_resources *resolve_resources;
+   /* Views the GPU depth/stencil clear created for this recording. */
+   struct loonggpu_depth_clear_view *depth_clear_views;
    /* Each draw snapshots its rendering scope. Transfer markers preserve
     * clears and uploads between scopes without modifying these snapshots. */
    bool rendering_active;
@@ -1033,6 +1038,7 @@ VkResult loonggpu_query_pool_copy_results(struct loonggpu_query_pool *pool,
 bool loonggpu_cmd_buffer_reserve(struct loonggpu_cmd_buffer *buffer,
                                  uint32_t draws, uint32_t transfers);
 void loonggpu_cmd_reset_resolves(struct loonggpu_cmd_buffer *cmd);
+void loonggpu_cmd_reset_depth_clear_views(struct loonggpu_cmd_buffer *cmd);
 VkResult loonggpu_cmd_resolve_color(struct loonggpu_cmd_buffer *cmd,
                                    struct loonggpu_image *src, struct loonggpu_image *dst,
                                    VkFormat src_format, VkFormat dst_format,
@@ -1094,6 +1100,8 @@ bool loonggpu_restore_logic_float(struct loonggpu_device *device,
                                   uint32_t layer,
                                   const struct loonggpu_vk_bo *aux, struct loonggpu_vk_bo *deferred);
 bool loonggpu_transfer_image_mapped(const struct loonggpu_image *image);
+/* Stored bytes per texel of a depth/stencil aspect (0 when unsupported). */
+uint32_t loonggpu_depth_storage_bytes(VkFormat format, VkImageAspectFlags aspects);
 bool loonggpu_refresh_image_view(struct vk_device *device,
                                  const struct loonggpu_image_view *view,
                                  unsigned base_layer, unsigned layer_count);
@@ -1105,6 +1113,27 @@ bool loonggpu_cmd_record_depth_stencil_clear(struct loonggpu_cmd_buffer *buffer,
                                              uint32_t width, uint32_t height,
                                              VkImageAspectFlags aspects,
                                              VkClearDepthStencilValue value);
+
+/* GPU-side depth/stencil clear (loonggpu_depth_clear.c).  Records an internal
+ * draw and returns true when the shape is taken; false leaves the caller on
+ * the host fill, which stays the only path for the shapes the 2D ring fills. */
+bool loonggpu_depth_clear_gpu_enabled(void);
+void loonggpu_depth_clear_trace(VkImageAspectFlags aspects, unsigned level,
+                                uint32_t width, uint32_t height, bool gpu);
+bool loonggpu_cmd_try_depth_stencil_clear_gpu(struct loonggpu_cmd_buffer *cmd,
+                                              struct loonggpu_image *image,
+                                              unsigned level, uint32_t base_layer,
+                                              uint32_t layer_count, uint32_t x, uint32_t y,
+                                              uint32_t width, uint32_t height,
+                                              VkImageAspectFlags aspects,
+                                              VkClearDepthStencilValue value, bool conditional);
+void loonggpu_depth_clear_finish(struct loonggpu_device *device);
+/* True when the 2D ring would fill this depth clear itself (loonggpu_device.c). */
+bool loonggpu_transfer_depth_fill_supported(const struct loonggpu_device *device,
+                                            const struct loonggpu_image *image,
+                                            VkImageAspectFlags aspects, unsigned level,
+                                            uint32_t x, uint32_t y,
+                                            uint32_t width, uint32_t height);
 
 /*
  * VK_KHR_display: the driver's view of one DRM connector.
@@ -1552,6 +1581,16 @@ VkResult loonggpu_init_sync_types(struct loonggpu_physical_device *pdev,
                                   struct util_sync_provider *provider);
 VkResult loonggpu_device_check_status(struct vk_device *vk);
 
+/* One compiled depth/stencil clear pipeline per attachment format and sample
+ * count.  A clear is recorded many times per frame, so the pipeline (and the
+ * program behind it) is built once per device instead of once per clear. */
+#define LOONGGPU_DEPTH_CLEAR_PIPELINES 8
+struct loonggpu_depth_clear_pipeline {
+   VkFormat format;
+   VkSampleCountFlagBits samples;
+   VkPipeline pipeline;
+};
+
 struct loonggpu_device {
    struct vk_device vk;
    struct vk_pipeline_cache *resolve_cache;
@@ -1564,6 +1603,10 @@ struct loonggpu_device {
    simple_mtx_t descriptor_lock;
    mtx_t address_buffers_lock;
    struct list_head address_buffers;
+   simple_mtx_t depth_clear_lock;
+   VkPipelineLayout depth_clear_layout;
+   struct loonggpu_depth_clear_pipeline depth_clear_pipelines[LOONGGPU_DEPTH_CLEAR_PIPELINES];
+   uint32_t depth_clear_pipeline_count;
 };
 
 VK_DEFINE_HANDLE_CASTS(loonggpu_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)

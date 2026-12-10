@@ -29,6 +29,7 @@ libloonggpu_icd = static_library(
       'loonggpu_clip.c',
       'loonggpu_transfer.c',
       'loonggpu_resolve.c',
+      'loonggpu_depth_clear.c',
       'loonggpu_gfx_root.c',
       'loonggpu_image.c',
       'loonggpu_memory.c',
@@ -307,6 +308,21 @@ if with_tests
     executable(
       'loonggpu_cpu_access_tests',
       files('tests/test_loonggpu_cpu_access.c'),
+      sources : [loonggpu_entrypoints[0], lco_opcodes_h, lco_builder_h, lg200_isa_h],
+      link_with : libloonggpu_icd,
+      include_directories : [inc_src, inc_include],
+      dependencies : [dep_libdrm, idep_loonggpu_vkcore, idep_vulkan_runtime,
+                      idep_vulkan_util, idep_mesautil],
+      c_args : ['-UNDEBUG', '-ffunction-sections', '-fdata-sections'],
+      link_args : [ld_args_gc_sections],
+    ),
+    suite : ['loonggpu-offline'],
+  )
+  test(
+    'loonggpu_depth_clear_tests',
+    executable(
+      'loonggpu_depth_clear_tests',
+      files('tests/test_loonggpu_depth_clear.c'),
       sources : [loonggpu_entrypoints[0], lco_opcodes_h, lco_builder_h, lg200_isa_h],
       link_with : libloonggpu_icd,
       include_directories : [inc_src, inc_include],
