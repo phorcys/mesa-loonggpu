@@ -2644,6 +2644,29 @@ void loonggpu_winsys_bind_cancel(struct loonggpu_resources *set)
 	loonggpu_winsys_bind_resolve(set, -ECANCELED, false);
 }
 
+uint32_t loonggpu_winsys_resources_exec_ranges(
+   const struct loonggpu_resources *set, struct drm_loonggpu_exec_range *ranges)
+{
+   uint32_t count = 0;
+   /* Views are sorted by VA. Capture keeps both the address and the mapping
+    * span stable through admission, including when destruction races us. */
+   for (uint32_t i = 0; i < set->count; i++) {
+      const struct loonggpu_va *va = set->views[i].va;
+      if (count && va->addr <= ranges[count - 1].addr + ranges[count - 1].range) {
+         const uint64_t end = va->addr + va->range;
+         if (end > ranges[count - 1].addr + ranges[count - 1].range)
+            ranges[count - 1].range = end - ranges[count - 1].addr;
+         continue;
+      }
+      if (count == DRM_LOONGGPU_EXEC_SCOPE_MAX_RANGES)
+         return 0;
+      ranges[count++] = (struct drm_loonggpu_exec_range) {
+         .addr = va->addr, .range = va->range,
+      };
+   }
+   return count;
+}
+
 bool loonggpu_winsys_resources_cover(struct loonggpu_resources *set,
 				    const struct drm_loonggpu_exec_ib *ibs, uint32_t count)
 {

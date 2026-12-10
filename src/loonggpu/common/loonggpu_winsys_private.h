@@ -130,6 +130,8 @@ int loonggpu_winsys_resources_release(struct loonggpu_resources *resources);
  * on the idle worker. Never report enqueue as completed resource retirement.
  * VM_BIND cancellation must use bind_cancel/admitted to restore its state. */
 void loonggpu_winsys_resources_cancel(struct loonggpu_resources *resources);
+uint32_t loonggpu_winsys_resources_exec_ranges(
+   const struct loonggpu_resources *set, struct drm_loonggpu_exec_range *ranges);
 bool loonggpu_winsys_resources_cover(struct loonggpu_resources *resources,
                                     const struct drm_loonggpu_exec_ib *ibs, uint32_t count);
 int loonggpu_winsys_bind_prepare_hazards(

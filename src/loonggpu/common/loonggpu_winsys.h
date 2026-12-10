@@ -408,7 +408,10 @@ int loonggpu_winsys_submit(struct loonggpu_winsys *ws, uint32_t queue_id,
                           const struct loonggpu_resource_view *views, uint32_t view_count,
                           struct loonggpu_job **job);
 /* Vulkan's host fallback on another queue can hold a transient CPU lease.
- * Wait for conflicting local leases before capturing and submitting an EXEC. */
+ * Wait for conflicting local leases before capturing and submitting an EXEC.
+ * Views must enumerate all mappings reachable by the IB (including indirect
+ * shader accesses). A scope may include the entire captured mapping for each
+ * view, including when its byte extent is unspecified. */
 int loonggpu_winsys_submit_explicit(struct loonggpu_winsys *ws, uint32_t queue_id,
                           const struct drm_loonggpu_exec_ib *ibs, uint32_t ib_count,
                           const struct drm_loonggpu_sync *inputs, uint32_t in_count,

@@ -318,6 +318,34 @@ static void exact_span_exec_path(void)
    loonggpu_winsys_destroy(ws);
    puts("PASS: exact resource extents use scoped EXEC and unknown extents keep whole-VM admission");
 }
+static void complete_mapping_exec_path(void)
+{
+   struct loonggpu_winsys *ws = make_submit_ws();
+   const uint32_t page = ws->info.gpu_page_size;
+   struct loonggpu_bo *bo = loonggpu_winsys_bo_create(ws, page, 0);
+   uint64_t va = bind_bo(ws, bo, 0);
+   struct drm_loonggpu_exec_ib ib = {.addr = va, .size_dw = 16};
+   struct loonggpu_resource_view views[DRM_LOONGGPU_EXEC_SCOPE_MAX_RANGES + 1];
+   for (unsigned i = 0; i < ARRAY_SIZE(views); i++) {
+      views[i] = view(ws, va);
+      views[i].offset = 4 * i;
+   }
+
+   ws->info.features |= DRM_LOONGGPU_FEATURE_EXEC_VA_SCOPE;
+   struct loonggpu_job *job = NULL;
+   assert(!loonggpu_winsys_submit_explicit(ws, 1, &ib, 1, NULL, 0, NULL, 0,
+                                          views, ARRAY_SIZE(views), &job));
+   assert(job && scoped_exec_calls == 1 && scoped_exec_range_count == 1);
+   assert(scoped_exec_ranges[0].addr == va &&
+          scoped_exec_ranges[0].range == page);
+   signal_job(job->done, 1, 0);
+   assert(!wait_retired_result(job, 2000000000));
+   loonggpu_job_destroy(job);
+   loonggpu_winsys_va_free_token(ws, va, 1, views[0].token);
+   loonggpu_winsys_bo_destroy(ws, bo);
+   loonggpu_winsys_destroy(ws);
+}
+
 static struct loonggpu_job *submit_bo(struct loonggpu_winsys *ws, struct loonggpu_bo *bo,
                                     uint64_t va, bool drop_owners)
 {
@@ -1279,6 +1307,7 @@ int main(void)
    managed_hazard_ordering();
    managed_bind_hazard_and_capacity();
    exact_span_exec_path();
+   complete_mapping_exec_path();
    published_completion_source();
    admission_retry_and_classification();
    for (uint32_t i = 1001; i <= next_sync; i++) {
