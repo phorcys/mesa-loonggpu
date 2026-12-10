@@ -80,8 +80,16 @@ static void capture_oom(bool prior, bool cpu)
 {
    unsigned before = fd_count(); struct draw_fixture f; draw_init(&f);
    if (cpu) { loonggpu_CmdEndRendering(f.cmd); begin_scope(&f, f.cmd, true); }
-   for (unsigned i = 0; i < (prior ? LOONGGPU_GFX_BATCH_DRAWS + 1 : 1); i++)
+   if (prior) {
       loonggpu_CmdDraw(f.cmd, 3, 1, 0, 0);
+      loonggpu_CmdEndRendering(f.cmd);
+      /* Begin a new batch so the second allocation belongs to a submission
+       * after the first frame, regardless of the capture array capacity. */
+      const VkDependencyInfo dependency = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+      loonggpu_CmdPipelineBarrier2(f.cmd, &dependency);
+      begin_scope(&f, f.cmd, false);
+   }
+   loonggpu_CmdDraw(f.cmd, 3, 1, 0, 0);
    loonggpu_CmdEndRendering(f.cmd);
    assert(loonggpu_EndCommandBuffer(f.cmd) == VK_SUCCESS);
    struct vk_command_buffer *cmd = &loonggpu_cmd_buffer_from_handle(f.cmd)->vk;
@@ -255,17 +263,11 @@ static void pending_graphics_batches(unsigned draws)
    assert(loonggpu_WaitForFences(f.dev, 4, fences, true, 3000000000) == VK_SUCCESS);
    assert(loonggpu_DeviceWaitIdle(f.dev) == VK_SUCCESS);
    loonggpu_vk_device_wait_all(&f.runtime.core);
-   pthread_mutex_lock(&arena_ws->lock);
    for (unsigned i = 0; i < arena_count; i++) {
-      /* The queue keeps exactly one accepted batch pooled (the first one);
-       * every other batch is gone once its submission retired. */
-      if (i) {
-         for (struct loonggpu_bo *bo = arena_ws->bos; bo; bo = bo->next)
-            assert(bo->handle != pending_arenas[i].handle);
-      }
+      assert(loonggpu_vk_bo_idle(f.runtime.device->queues[0].gfx_arenas[i]));
+      assert(f.runtime.device->queues[0].gfx_arenas[i]->bo == pending_arenas[i].bo);
       free(pending_arenas[i].bytes);
    }
-   pthread_mutex_unlock(&arena_ws->lock);
    exec_ib_capture_hook = NULL;
    for (unsigned i = 0; i < ARRAY_SIZE(fences); i++) loonggpu_DestroyFence(f.dev, fences[i], NULL);
    draw_finish(&f, before);

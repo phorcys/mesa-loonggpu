@@ -22,6 +22,7 @@
 #include "loonggpu_gfx_root.h"
 #include "loonggpu_private.h"
 #include "util/blend.h"
+#include "util/u_debug.h"
 #include "util/u_math.h"
 #include "vk_blend.h"
 #include "vk_format.h"
@@ -1025,7 +1026,7 @@ loonggpu_draw_build_and_emit(struct loonggpu_device *device,
       root_bo = root_reuse;
       resource_bo = resource_reuse;
    } else {
-      uint32_t domain = getenv("LOONGGPU_GFX_BO_GTT") ?
+      uint32_t domain = debug_get_bool_option("LOONGGPU_GFX_BO_GTT", true) ?
          0 :
          DRM_LOONGGPU_GEM_CREATE_DEVICE_LOCAL;
 

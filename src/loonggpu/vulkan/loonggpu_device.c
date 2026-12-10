@@ -29,6 +29,7 @@
 #include "vk_common_entrypoints.h"
 #include "vk_pipeline_cache.h"
 #include "util/os_time.h"
+#include "util/u_debug.h"
 
 #include <stdio.h>
 #include <sys/stat.h>
@@ -584,8 +585,8 @@ loonggpu_DestroyDevice(VkDevice _device,
       loonggpu_job_destroy(queue->last_submit);
       loonggpu_vk_bo_destroy(device->core, queue->transfer_staging);
       queue->transfer_staging = NULL;
-      loonggpu_vk_bo_destroy(device->core, queue->gfx_batch);
-      queue->gfx_batch = NULL;
+      for (unsigned a = 0; a < LOONGGPU_GFX_ARENA_SLOTS; a++)
+         loonggpu_vk_bo_destroy(device->core, queue->gfx_arenas[a]);
       for (unsigned a = 0; a < LOONGGPU_COMPUTE_ARENA_SLOTS; ++a) {
          loonggpu_vk_bo_destroy(device->core, queue->compute_arena[a]);
          queue->compute_arena[a] = NULL;
@@ -838,6 +839,7 @@ struct loonggpu_gfx_batch {
    /* False when the queue's pool owns the storage: a pooled batch is not
     * destroyed by the submit that borrowed it. */
    bool owns_storage;
+   struct loonggpu_vk_bo **replacement;
    /* One page-aligned slot per draw, with space for its private root and
     * for a resource table only if it owns the descriptor snapshot. */
    uint64_t draw_offset[LOONGGPU_GFX_BATCH_DRAWS];
@@ -931,21 +933,34 @@ loonggpu_gfx_batch_prepare(struct loonggpu_vk_device *core,
       batch->draw_offset[i] = bytes;
       bytes += stride;
    }
-   /* Reuse the queue's batch allocation when it is big enough and no
-    * submission still owns it: same mapping, same VA, no GEM create and no
-    * VM_BIND for the immutable batch of a repeated draw list.  A busy pool BO
-    * is left alone and this submit borrows a temporary one, so reuse never
-    * races an in-flight submission. */
-   struct loonggpu_vk_bo *pooled = queue->gfx_batch;
-   if (pooled && pooled->size >= bytes && loonggpu_vk_bo_idle(pooled)) {
-      batch->storage = pooled;
-      batch->owns_storage = false;
-   } else {
-      if (pooled && loonggpu_vk_bo_idle(pooled)) {
-         loonggpu_vk_bo_destroy(core, pooled);
-         queue->gfx_batch = NULL;
+   /* Pick the smallest idle arena that fits. If none fits, stage a new
+    * allocation and replace an idle undersized slot only after acceptance.
+    * Leave busy arenas for retirement, even when the pool is full. */
+   const unsigned slots = lco_env_flag("LOONGGPU_GFX_SINGLE_ARENA") ?
+      1 : ARRAY_SIZE(queue->gfx_arenas);
+   struct loonggpu_vk_bo **empty = NULL, **undersized = NULL;
+   for (unsigned i = 0; i < slots; i++) {
+      struct loonggpu_vk_bo **slot = &queue->gfx_arenas[i];
+      struct loonggpu_vk_bo *arena = *slot;
+      if (!arena) {
+         if (!empty)
+            empty = slot;
+         continue;
       }
-      uint32_t domain = getenv("LOONGGPU_GFX_BO_GTT") ? 0 :
+      if (!loonggpu_vk_bo_idle(arena))
+         continue;
+      if (arena->size >= bytes) {
+         if (!batch->storage || arena->size < batch->storage->size)
+            batch->storage = arena;
+      } else if (!undersized || arena->size < (*undersized)->size) {
+         undersized = slot;
+      }
+   }
+   if (!batch->storage) {
+      batch->replacement = empty ? empty : undersized;
+      /* The CPU fills the arena before each EXEC. On LG200, GTT keeps
+       * these writes off the device-local mapping. */
+      uint32_t domain = debug_get_bool_option("LOONGGPU_GFX_BO_GTT", true) ? 0 :
          DRM_LOONGGPU_GEM_CREATE_DEVICE_LOCAL;
       VkResult result = loonggpu_vk_bo_create(core, bytes, domain, &batch->storage);
       if (result != VK_SUCCESS)
@@ -1293,8 +1308,9 @@ loonggpu_queue_draw_batch(struct loonggpu_queue *queue, struct vk_queue_submit *
     * batch the GPU accepted becomes the queue's pool BO: the captured
     * reference is what makes the next submit see it busy instead of rewriting
     * live state. */
-   if (batch.owns_storage && result == VK_SUCCESS && !queue->gfx_batch) {
-      queue->gfx_batch = batch.storage;
+   if (batch.owns_storage && result == VK_SUCCESS && batch.replacement) {
+      loonggpu_vk_bo_destroy(device->core, *batch.replacement);
+      *batch.replacement = batch.storage;
       batch.owns_storage = false;
    }
    if (result == VK_SUCCESS) {

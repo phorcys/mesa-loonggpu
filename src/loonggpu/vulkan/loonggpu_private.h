@@ -467,7 +467,8 @@ struct loonggpu_push_constants {
 };
 
 /* Submission slot capacity, independent of command-buffer recording length. */
-#define LOONGGPU_GFX_BATCH_DRAWS 8
+#define LOONGGPU_GFX_BATCH_DRAWS 16
+#define LOONGGPU_GFX_ARENA_SLOTS 32
 
 /* Consecutive XDMA transfers share one EXEC.  The cap bounds the private
  * resource-view array (one staging plus at most two buffers per transfer). */
@@ -1555,11 +1556,8 @@ struct loonggpu_queue {
     * GEM create and no VM_BIND.  Only touched while the queue submit lock is
     * held; a still-busy BO is never replaced, the submit uses a temporary one. */
    struct loonggpu_vk_bo *transfer_staging;
-   /* The graphics batch's backing allocation, pooled for the same reason: the
-    * batch is immutable once submitted, so a returned BO can back the next
-    * submit unchanged.  Same rule - a busy or undersized pool BO is left
-    * alone and that submit uses a temporary one. */
-   struct loonggpu_vk_bo *gfx_batch;
+   /* Keep mapped graphics batches available across outstanding submits. */
+   struct loonggpu_vk_bo *gfx_arenas[LOONGGPU_GFX_ARENA_SLOTS];
    /* The compute arena (KD, root, descriptor tables, dispatch stream).  Only
     * the host writes it, so a returned one can back the next dispatch of the
     * same shape without another GEM create or VM_BIND. */

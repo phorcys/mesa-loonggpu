@@ -131,11 +131,11 @@ static void growing_mixed_stream(void)
 {
    unsigned before=fd_count(); struct dispatch_fixture f; dispatch_init(&f);
    struct draw_fixture *d=&f.base.draw;
-   storage_draws(d,d->cmd,9,0);
+   storage_draws(d,d->cmd,17,0);
    storage_updates(d,d->cmd,40,1024);
    bind_dispatch(&f,d->cmd,0,3,0x12345678,0,0,0);
    loonggpu_CmdDispatch(d->cmd,1,1,1);
-   storage_draws(d,d->cmd,16,9);
+   storage_draws(d,d->cmd,8,17);
    storage_updates(d,d->cmd,40,2048);
    assert(loonggpu_EndCommandBuffer(d->cmd)==VK_SUCCESS);
    struct loonggpu_cmd_buffer *cmd=loonggpu_cmd_buffer_from_handle(d->cmd);
@@ -147,9 +147,10 @@ static void growing_mixed_stream(void)
       batches=built_count=0;
       memset(device_bytes[0],0xa5,4096);
       storage_submit(d);
-      assert(batches==5 && built_count==25);
-      const unsigned counts[]={1,1,1,1,1}, queues[]={1,1,2,1,1};
-      for (unsigned i=0;i<5;i++) assert(storage_batch_counts[i]==counts[i] && batch_queues[i]==queues[i]);
+      const unsigned queues[]={1,1,2,1};
+      assert(batches==ARRAY_SIZE(queues) && built_count==25);
+      for (unsigned i=0;i<ARRAY_SIZE(queues);i++)
+         assert(storage_batch_counts[i]==1 && batch_queues[i]==queues[i]);
       for (unsigned i=0;i<25;i++) {
          assert(built_manifests[i].count==i+3 && built_manifests[i].instance_count==1);
          assert(built_draws[i].indexed==!!(i&1) && built_draws[i].first_instance==i);
@@ -163,7 +164,7 @@ static void growing_mixed_stream(void)
    }
    assert(starts==4 && ends==4);
    dispatch_finish(&f,before);
-   puts("PASS dynamic mixed recording: 25 indexed/direct draws, 80 transfers, compute boundary, bounded 8-draw submissions, full backing canary and repeat execution");
+   puts("PASS dynamic mixed recording: 25 indexed/direct draws, 80 transfers, compute and batch boundaries, full backing canary and repeat execution");
 }
 static void growing_secondary(void)
 {
@@ -180,7 +181,7 @@ static void growing_secondary(void)
    for (unsigned i=0;i<40;i++) assert(p->transfers[i+40].update_data!=s->transfers[i].update_data);
    expected_access[0]=DMA_BUF_SYNC_RW; batches=built_count=0;exec_capture_hook=storage_capture;
    storage_submit(d);
-   assert(batches==4 && built_count==25 && starts==1 && ends==1);
+   assert(batches==3 && built_count==25 && starts==1 && ends==1);
    for (unsigned i=0;i<25;i++) assert(built_manifests[i].count==i+3);
    for (unsigned i=0;i<40;i++) {
       assert(read32(device_bytes[0]+1024+i*4)==0x98760000+i);
@@ -323,11 +324,11 @@ static void graphics_batch_pool(void)
       expected_access[0]=DMA_BUF_SYNC_RW;
       storage_submit(d);
       if (!pass) {
-         pooled=queue->gfx_batch;
+         pooled=queue->gfx_arenas[0];
          assert(pooled && pooled->size);
          size=pooled->size;
       } else {
-         assert(queue->gfx_batch==pooled && queue->gfx_batch->size==size);
+         assert(queue->gfx_arenas[0]==pooled && queue->gfx_arenas[0]->size==size);
       }
    }
    dispatch_finish(&f,before);

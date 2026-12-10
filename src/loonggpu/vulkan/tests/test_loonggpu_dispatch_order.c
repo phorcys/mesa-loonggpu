@@ -475,8 +475,10 @@ static void partial_submit_failure(void)
     * measures what the failed submission left behind, not the BOs the accepted
     * one legitimately keeps for the next submit. */
    for (uint32_t q = 0; q < d->runtime.device->queue_count; q++) {
-      loonggpu_vk_bo_destroy(&d->runtime.core, d->runtime.device->queues[q].gfx_batch);
-      d->runtime.device->queues[q].gfx_batch = NULL;
+      for (unsigned a = 0; a < LOONGGPU_GFX_ARENA_SLOTS; a++) {
+         loonggpu_vk_bo_destroy(&d->runtime.core, d->runtime.device->queues[q].gfx_arenas[a]);
+         d->runtime.device->queues[q].gfx_arenas[a] = NULL;
+      }
       for (unsigned a = 0; a < LOONGGPU_COMPUTE_ARENA_SLOTS; ++a) {
          loonggpu_vk_bo_destroy(&d->runtime.core, d->runtime.device->queues[q].compute_arena[a]);
          d->runtime.device->queues[q].compute_arena[a] = NULL;
