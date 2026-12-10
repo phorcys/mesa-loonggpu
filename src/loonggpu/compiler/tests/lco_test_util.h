@@ -138,6 +138,7 @@ void test_loop_phi_rotation(void);
 void test_ubo_dynamic_address_contract(void);
 void test_ubo_window_read_values(void);
 void test_ubo_scalar_offset_beyond_16_bits(void);
+void test_robust_ubo_constant_end_address(void);
 
 
 void test_split_two_address_refused(void);

@@ -169,3 +169,42 @@ test_ubo_scalar_offset_beyond_16_bits(void)
    lco_program_finish(&program);
    ralloc_free(b.shader);
 }
+
+void
+test_robust_ubo_constant_end_address(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &lco_nir_options, "robust UBO constant end address");
+   nir_def *value = nir_load_ubo(&b, 2, 32, nir_imm_int(&b, 0),
+                                 nir_imm_int(&b, UINT32_MAX - 3),
+                                 .align_mul = 4, .range = 8);
+   nir_store_output(&b, nir_pad_vector_imm_int(&b, value, 0, 4),
+                    nir_imm_int(&b, 0), .write_mask = 0xf,
+                    .src_type = nir_type_uint32,
+                    .io_semantics.location = FRAG_RESULT_DATA0);
+
+   const struct lco_compile_options options = {
+      .pipeline.robust_ubo_access = true,
+   };
+   struct lco_program program = {0};
+   char error[160] = {0};
+   enum lco_status status = lco_select_program(b.shader, &options, &program,
+                                                error, sizeof(error));
+   if (status != LCO_SUCCESS)
+      fprintf(stderr, "robust UBO constant end address: %s\n", error);
+   expect(status == LCO_SUCCESS, "select a robust UBO load across 32-bit wrap");
+
+   unsigned loads = 0;
+   for (size_t bi = 0; bi < program.block_count; ++bi) {
+      const struct lco_block *block = program.blocks[bi];
+      for (size_t i = 0; i < block->instruction_count; ++i) {
+         const enum lco_opcode op = block->instructions[i]->opcode;
+         loads += op == LCO_OPCODE_LOAD_V_BUFF_B32;
+         expect(op != LCO_OPCODE_V_ADD_U32,
+                "constant byte ends need no runtime address add");
+      }
+   }
+   expect(loads == 1, "the wrapped word never emits a buffer read");
+   lco_program_finish(&program);
+   ralloc_free(b.shader);
+}

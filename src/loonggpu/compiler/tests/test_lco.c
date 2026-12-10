@@ -795,6 +795,7 @@ main(int argc, char **argv)
    RUN_TEST(test_ubo_dynamic_address_contract());
    RUN_TEST(test_ubo_window_read_values());
    RUN_TEST(test_ubo_scalar_offset_beyond_16_bits());
+   RUN_TEST(test_robust_ubo_constant_end_address());
    RUN_TEST(test_validate_rejects_structural_breaks());
    RUN_TEST(test_switch_fallthrough_shape());
    RUN_TEST(test_switch_series_and_late_width());

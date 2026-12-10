@@ -649,13 +649,8 @@ lco_select_ubo_load_at(struct lco_isel_context *ctx,
          return lco_isel_error(error, error_size, LCO_ERROR_UNSUPPORTED,
                                "robust UBO byte offset exceeds 32 bits");
       }
-      struct lco_index address;
-      enum lco_status status = lco_materialize_vgpr(
-         ctx, lco_constant((uint32_t)byte_offset), &address, error,
-         error_size);
-      if (status != LCO_SUCCESS)
-         return status;
-      return lco_select_robust_ubo_load(ctx, intrinsic, descriptor, address,
+      return lco_select_robust_ubo_load(ctx, intrinsic, descriptor,
+                                        lco_constant((uint32_t)byte_offset),
                                         error, error_size);
    }
 
@@ -765,11 +760,9 @@ lco_select_ubo_load_at(struct lco_isel_context *ctx,
 }
 
 
-/* A dynamically indexed UBO member whose byte offset is already a wave-uniform
- * SGPR value.  Moving that offset into the descriptor's base field keeps the
- * access on the scalar buffer row - descriptor plus a constant UO20 offset -
- * which carries the buffer's byte-size bound.  Offsets that cannot be spelled in the
- * descriptor window (+/- 2^48) fall back to the vector row at the caller. */
+/* Fold a wave-uniform offset into the descriptor base for a scalar buffer
+ * load. The scalar row leaves the byte-size field unenforced. The caller
+ * routes robust loads through explicit bounds checking. */
 static enum lco_status
 lco_select_uniform_dynamic_ubo_load(struct lco_isel_context *ctx,
                                     nir_intrinsic_instr *intrinsic,
@@ -785,18 +778,16 @@ lco_select_uniform_dynamic_ubo_load(struct lco_isel_context *ctx,
                             "uniform dynamic UBO load requires 32-bit "
                             "components or one scalar 64-bit value");
 
-   struct lco_index shifted[4] = {
-      lco_temp(ctx->program, LCO_REG_SGPR),
-      lco_temp(ctx->program, LCO_REG_SGPR),
+   struct lco_index shifted_base[2] = {
       lco_temp(ctx->program, LCO_REG_SGPR),
       lco_temp(ctx->program, LCO_REG_SGPR),
    };
-   if (!lco_build_s_add_u32(&ctx->builder, shifted[0], descriptor[0],
+   if (!lco_build_s_add_u32(&ctx->builder, shifted_base[0], descriptor[0],
                             offset) ||
        !lco_build_s_cmp_lt_u32(&ctx->builder,
-                               lco_scc(), shifted[0],
+                               lco_scc(), shifted_base[0],
                                descriptor[0]) ||
-       !lco_build_s_addc_u32(&ctx->builder, shifted[1], descriptor[1],
+       !lco_build_s_addc_u32(&ctx->builder, shifted_base[1], descriptor[1],
                              lco_constant(0),
                              lco_scc())) {
       return lco_isel_error(error, error_size, lco_builder_failure(ctx) ,
@@ -804,40 +795,16 @@ lco_select_uniform_dynamic_ubo_load(struct lco_isel_context *ctx,
                             "the descriptor base");
    }
 
-   /* The scalar buffer row bounds the access by the descriptor's byte size
-    * (addressing.md: byte size is bits 95:64, i.e. descriptor dword 2), so
-    * folding the offset into the base has to shrink the size as well.  A fold
-    * that does not fit truncates the size to zero, which makes every access of
-    * this descriptor out of bounds and returns zero - the robust answer. */
-   if (!lco_build_s_sub_u32(&ctx->builder, shifted[2], descriptor[2],
-                            offset) ||
-       !lco_build_s_cmp_lt_u32(&ctx->builder,
-                               lco_scc(), offset,
-                               descriptor[2]) ||
-       !lco_build_s_select_b32(&ctx->builder, shifted[2], shifted[2],
-                               lco_constant(0),
-                               lco_scc())) {
-      return lco_isel_error(error, error_size, lco_builder_failure(ctx) ,
-                            "failed to shrink the descriptor size by the "
-                            "folded offset");
-   }
-   /* The shifted base and the untouched stride/flags halves must form one
-    * four-register naturally aligned descriptor group, or the scalar buffer
-    * row cannot encode it: splice them through one group copy. */
-   {
-      struct lco_index group[4];
-      for (unsigned i = 0; i < 4; ++i)
-         group[i] = lco_temp(ctx->program, LCO_REG_SGPR);
-      if (!lco_build_p_parallelcopy_s4(&ctx->builder, group[0], group[1],
-                                       group[2], group[3], shifted[0],
-                                       shifted[1], descriptor[2],
-                                       descriptor[3]))
-         return lco_isel_error(error, error_size, lco_builder_failure(ctx) ,
-                               "failed to align a uniform dynamic UBO "
-                               "descriptor group");
-      for (unsigned i = 0; i < 4; ++i)
-         shifted[i] = group[i];
-   }
+   /* Put the shifted base and the original size and flags into a naturally
+    * aligned scalar descriptor group. */
+   struct lco_index shifted[4];
+   for (unsigned i = 0; i < 4; ++i)
+      shifted[i] = lco_temp(ctx->program, LCO_REG_SGPR);
+   if (!lco_build_p_parallelcopy_s4(&ctx->builder, shifted[0], shifted[1],
+                                    shifted[2], shifted[3], shifted_base[0],
+                                    shifted_base[1], descriptor[2], descriptor[3]))
+      return lco_isel_error(error, error_size, lco_builder_failure(ctx),
+                            "failed to align a uniform dynamic UBO descriptor group");
 
    struct lco_isel_value value = {
       .num_components = components,

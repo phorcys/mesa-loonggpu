@@ -368,9 +368,19 @@ lco_build_robust_buffer_access_valid(
    }
 
    const uint32_t tail = imm_offset + access_size - 1;
+   const bool constant_address = address.kind == LCO_INDEX_CONSTANT;
    struct lco_index last = address;
    struct lco_index carry_value = lco_constant(0);
-   if (tail) {
+   if (constant_address) {
+      if (address.value > UINT32_MAX - tail) {
+         *valid_out = lco_constant(0);
+         return LCO_SUCCESS;
+      }
+      enum lco_status status = lco_materialize_vgpr(
+         ctx, lco_constant(address.value + tail), &last, error, error_size);
+      if (status != LCO_SUCCESS)
+         return status;
+   } else if (tail) {
       struct lco_index tail_value;
       enum lco_status status = lco_materialize_vgpr(
          ctx, lco_constant(tail), &tail_value, error, error_size);
@@ -402,7 +412,7 @@ lco_build_robust_buffer_access_valid(
    }
 
    *valid_out = within_value;
-   if (tail) {
+   if (tail && !constant_address) {
       const struct lco_index no_carry =
          lco_temp(ctx->program, LCO_REG_VGPR);
       *valid_out = lco_temp(ctx->program, LCO_REG_VGPR);
@@ -456,11 +466,20 @@ lco_build_robust_buffer_load(struct lco_isel_context *ctx,
    if (status != LCO_SUCCESS)
       return status;
 
-   /* LG200 descriptor bounds account for VQ but not UO12.  Fold the complete
-    * byte offset into VQ and keep UO12 zero on every robust load.  The explicit
-    * validity value rejects a wrapped addition after the harmless read. */
+   if (valid_value.kind == LCO_INDEX_CONSTANT) {
+      *result = valid_value;
+      return LCO_SUCCESS;
+   }
+
+   /* Clamp the complete byte offset in software. Keep UO12 zero so an
+    * invalid lane addresses the descriptor base after the VQ select. */
    struct lco_index effective_address = address;
-   if (imm_offset) {
+   if (address.kind == LCO_INDEX_CONSTANT) {
+      status = lco_materialize_vgpr(ctx, lco_constant(address.value + imm_offset),
+                                    &effective_address, error, error_size);
+      if (status != LCO_SUCCESS)
+         return status;
+   } else if (imm_offset) {
       struct lco_index offset;
       status = lco_materialize_vgpr(ctx, lco_constant(imm_offset), &offset,
                                     error, error_size);
