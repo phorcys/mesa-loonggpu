@@ -2028,15 +2028,22 @@ lco_select_interpolated_input(struct lco_isel_context *ctx,
        .bit_size = 32,
        .contiguity = components == 1 ? LCO_ISEL_CONTIGUITY_LINEAR : LCO_ISEL_CONTIGUITY_SCATTERED,
     };
+    /* Issue the independent coefficient loads for this varying together.
+     * Keep both interpolation phases together for each channel. */
+    struct lco_index coefficients[4];
     for (unsigned i = 0; i < components; ++i) {
-       const struct lco_index coefficient =
-          lco_temp(ctx->program, LCO_REG_VGPR);
+       coefficients[i] = lco_temp(ctx->program, LCO_REG_VGPR);
+       if (!lco_build_load_sm_interp(&ctx->builder, coefficients[i],
+                                     lco_fixed(LCO_REG_SGPR, 9),
+                                     lco_constant(first_slot + i)))
+          return lco_isel_error(error, error_size, lco_builder_failure(ctx),
+                                "failed to load interpolation coefficient");
+    }
+    for (unsigned i = 0; i < components; ++i) {
+       const struct lco_index coefficient = coefficients[i];
        value.components[i] =
           flat ? coefficient : lco_temp(ctx->program, LCO_REG_VGPR);
-       if (!lco_build_load_sm_interp(&ctx->builder, coefficient,
-                                     lco_fixed(LCO_REG_SGPR, 9),
-                                     lco_constant(first_slot + i)) ||
-           (flat ? !lco_build_v_interp_mov_b32(
+       if (flat ? !lco_build_v_interp_mov_b32(
                       &ctx->builder, coefficient,
                       lco_fixed(LCO_REG_SGPR, 2), coefficient)
                  : (!lco_build_v_interp_1_f32(
@@ -2044,22 +2051,19 @@ lco_select_interpolated_input(struct lco_isel_context *ctx,
                        barycentric.components[0], coefficient) ||
                     !lco_build_v_interp_2_f32(
                        &ctx->builder, value.components[i],
-                       barycentric.components[1], coefficient)))) {
+                       barycentric.components[1], coefficient))) {
           return lco_isel_error(error, error_size, lco_builder_failure(ctx),
                                 "failed to build interpolated input");
        }
-       if (ctx->debug_coords_wanted < 0)
-          ctx->debug_coords_wanted =
-             lco_debug_enabled(LCO_DEBUG_COORDS);
-       if (ctx->debug_coords_wanted && first_slot >= 4) {
-          for (unsigned k = 0; k < 4; ++k)
-             ctx->debug_coords[k] =
-                k < components ? value.components[k]
-                               : lco_constant(0);
-       }
     }
-    if (ctx->debug_coords_wanted && first_slot >= 4)
+    if (ctx->debug_coords_wanted < 0)
+       ctx->debug_coords_wanted = lco_debug_enabled(LCO_DEBUG_COORDS);
+    if (ctx->debug_coords_wanted && first_slot >= 4) {
+       for (unsigned k = 0; k < 4; ++k)
+          ctx->debug_coords[k] =
+             k < components ? value.components[k] : lco_constant(0);
        ctx->debug_coords_valid = true;
+    }
 
    if (!lco_set_ssa(ctx, &intrinsic->def, value)) {
       return lco_isel_error(error, error_size, LCO_ERROR_INVALID_IR,
