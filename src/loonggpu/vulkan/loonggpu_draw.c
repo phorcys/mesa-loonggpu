@@ -370,6 +370,7 @@ loonggpu_draw_build_and_emit(struct loonggpu_device *device,
 			     struct loonggpu_vk_bo **resource_bo_out,
 			     struct loonggpu_vk_bo *root_reuse,
 			     struct loonggpu_vk_bo *resource_reuse,
+                             const bool *packed_border_table,
 			     char *error, size_t error_size)
 {
    struct LG200_DRAW_INFO info;
@@ -965,6 +966,8 @@ loonggpu_draw_build_and_emit(struct loonggpu_device *device,
    }
 
    loong_cmd_draw_state_init(&state);
+   /* Vulkan compares the finished block with the previous draw. */
+   state.log_full = true;
    for (unsigned r = 0; r < blend_abi.rt_count; r++) {
       if (!loong_cmd_set_blend_rt(&state, r, &blend_hw.rt[r])) {
          snprintf(error, error_size, "blend record for render target %u", r);
@@ -1046,8 +1049,17 @@ loonggpu_draw_build_and_emit(struct loonggpu_device *device,
       }
    }
 
-   memset(root_bo->map, 0, root_size);
-   memset(resource_bo->map, 0, resource_bo->size);
+   /* Only the ABI windows are read. The address space between the
+    * stage root and its push/descriptor window is reserved. */
+   if (gs_info) {
+      memset(root_bo->map, 0, root_size);
+   } else {
+      const size_t window = LOONGGPU_FS_QUERY_RESULT_OFFSET;
+      memset((uint8_t *)root_bo->map + window, 0,
+             LOONGGPU_GFX_STAGE_ROOT_SIZE - window);
+      memset((uint8_t *)root_bo->map + LOONGGPU_GFX_FRAGMENT_ROOT_OFFSET + window,
+             0, LOONGGPU_GFX_STAGE_ROOT_SIZE - window);
+   }
 
    uint32_t draw_params[LCO_ABI_DRAW_PARAMS_SIZE / sizeof(uint32_t)];
    loonggpu_get_draw_params(cmd, draw, draw_params);
@@ -1206,27 +1218,30 @@ loonggpu_draw_build_and_emit(struct loonggpu_device *device,
              draw->push[stage].data, draw->push[stage].size);
    }
 
-   bool uses_border_table = false;
-   if (!loonggpu_descriptor_state_pack_graphics(&draw->descriptors,
-         (uint8_t *)resource_bo->map + LOONGGPU_GRAPHICS_TABLE_OFFSET,
-         resource_bo->size - LOONGGPU_GRAPHICS_TABLE_OFFSET, &uses_border_table,
-         draw->view_index)) {
-      if (owns_bos) {
-         loonggpu_vk_bo_destroy(device->core, resource_bo);
-         loonggpu_vk_bo_destroy(device->core, root_bo);
+   bool uses_border_table = packed_border_table && *packed_border_table;
+   if (!packed_border_table) {
+      memset(resource_bo->map, 0, LOONGGPU_GRAPHICS_TABLE_OFFSET);
+      if (!loonggpu_descriptor_state_pack_graphics(&draw->descriptors,
+            (uint8_t *)resource_bo->map + LOONGGPU_GRAPHICS_TABLE_OFFSET,
+            resource_bo->size - LOONGGPU_GRAPHICS_TABLE_OFFSET, &uses_border_table,
+            draw->view_index)) {
+         if (owns_bos) {
+            loonggpu_vk_bo_destroy(device->core, resource_bo);
+            loonggpu_vk_bo_destroy(device->core, root_bo);
+         }
+         snprintf(error, error_size, "recorded descriptor state cannot be packed");
+         return VK_ERROR_UNKNOWN;
       }
-      snprintf(error, error_size, "recorded descriptor state cannot be packed");
-      return VK_ERROR_UNKNOWN;
-   }
-   uint32_t table_offsets[LOONGGPU_DESCRIPTOR_SETS];
-   loonggpu_descriptor_state_table_offsets(&draw->descriptors, table_offsets);
-   for (uint32_t s = 0; s < draw->descriptors.count; s++) {
-      if (!draw->descriptors.sets[s])
-         continue;
-      uint64_t address = resource_bo->gpu_va + LOONGGPU_GRAPHICS_TABLE_OFFSET +
-         table_offsets[s];
-      memcpy((uint8_t *)resource_bo->map + s * LCO_ABI_VK_DESCRIPTOR_POINTER_STRIDE,
-             &address, sizeof(address));
+      uint32_t table_offsets[LOONGGPU_DESCRIPTOR_SETS];
+      loonggpu_descriptor_state_table_offsets(&draw->descriptors, table_offsets);
+      for (uint32_t s = 0; s < draw->descriptors.count; s++) {
+         if (!draw->descriptors.sets[s])
+            continue;
+         uint64_t address = resource_bo->gpu_va + LOONGGPU_GRAPHICS_TABLE_OFFSET +
+            table_offsets[s];
+         memcpy((uint8_t *)resource_bo->map + s * LCO_ABI_VK_DESCRIPTOR_POINTER_STRIDE,
+                &address, sizeof(address));
+      }
    }
 
    const struct loong_shader_abi_stage vs_stage = {

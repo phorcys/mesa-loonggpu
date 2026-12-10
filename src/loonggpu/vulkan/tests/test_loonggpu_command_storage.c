@@ -148,7 +148,7 @@ static void growing_mixed_stream(void)
       memset(device_bytes[0],0xa5,4096);
       storage_submit(d);
       assert(batches==5 && built_count==25);
-      const unsigned counts[]={8,1,1,8,8}, queues[]={1,1,2,1,1};
+      const unsigned counts[]={1,1,1,1,1}, queues[]={1,1,2,1,1};
       for (unsigned i=0;i<5;i++) assert(storage_batch_counts[i]==counts[i] && batch_queues[i]==queues[i]);
       for (unsigned i=0;i<25;i++) {
          assert(built_manifests[i].count==i+3 && built_manifests[i].instance_count==1);

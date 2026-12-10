@@ -313,17 +313,17 @@ static void private_image_and_reuse(void)
    struct loonggpu_vk_bo *root = NULL, *resources = NULL, *out_root = NULL, *out_resources = NULL;
    uint32_t ib[1024]; size_t words; char error[192];
    assert(loonggpu_draw_build_and_emit(f.runtime.device, cmd, &cmd->draws[0], NULL,
-      ib, 1024, &words, &root, &resources, NULL, NULL, error, sizeof(error)) == VK_SUCCESS);
+      ib, 1024, &words, &root, &resources, NULL, NULL, NULL, error, sizeof(error)) == VK_SUCCESS);
    assert(!memcmp((uint8_t *)resources->map + LOONGGPU_GRAPHICS_TABLE_OFFSET, expected, sizeof(expected)));
    assert(!memcmp(shared, set->pool->table_map, sizeof(shared)));
    struct loonggpu_device_memory *memory = f.color.image->memory;
    f.color.image->memory = NULL;
    assert(loonggpu_draw_build_and_emit(f.runtime.device, cmd, &cmd->draws[0], NULL,
-      ib, 1024, &words, &out_root, &out_resources, root, resources, error, sizeof(error)) != VK_SUCCESS);
+      ib, 1024, &words, &out_root, &out_resources, root, resources, NULL, error, sizeof(error)) != VK_SUCCESS);
    assert(!out_root && !out_resources);
    f.color.image->memory = memory;
    assert(loonggpu_draw_build_and_emit(f.runtime.device, cmd, &cmd->draws[0], NULL,
-      ib, 1024, &words, &out_root, &out_resources, root, resources, error, sizeof(error)) == VK_SUCCESS);
+      ib, 1024, &words, &out_root, &out_resources, root, resources, NULL, error, sizeof(error)) == VK_SUCCESS);
    assert(out_root == root && out_resources == resources);
    loonggpu_vk_bo_destroy(&f.runtime.core, root); loonggpu_vk_bo_destroy(&f.runtime.core, resources);
    loonggpu_DestroyDescriptorPool(f.dev, pool_handle, NULL);

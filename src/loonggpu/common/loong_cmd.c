@@ -96,6 +96,11 @@ loong_cmd_copy_region(struct loong_cmd_draw_state *state, unsigned offset,
        length > sizeof(state->words) - offset)
       return false;
 
+   if (state->log_full) {
+      memcpy((uint8_t *)state->words + offset, packed, length);
+      return true;
+   }
+
    if ((offset % sizeof(uint32_t)) == 0 && (length % sizeof(uint32_t)) == 0) {
       uint32_t *dst = (uint32_t *)((uint8_t *)state->words + offset);
       const size_t dwords = length / sizeof(*dst);
@@ -487,6 +492,67 @@ loong_state_log_sorted(const struct loong_cmd_draw_state *state,
    return merged;
 }
 
+static size_t
+loong_cmd_emit_window(uint32_t *ib, const uint32_t *words,
+                      unsigned start, unsigned length)
+{
+   ib[0] = (length << LOONG_STATE_WINDOW_LENGTH_SHIFT) |
+           (start << LOONG_STATE_WINDOW_START_SHIFT) |
+           LOONG_STATE_WINDOW_OPCODE;
+   memcpy(ib + 1, words + start, length * sizeof(*ib));
+   return 1 + length;
+}
+
+/* The two source records are full draw envelopes. Their block copies live in
+ * cached host memory, so this never reads the write-combined graphics BO. */
+bool
+loong_cmd_append_draw(uint32_t *ib, size_t capacity, size_t *dwords,
+                      const uint32_t *previous, const uint32_t *current)
+{
+   const unsigned prefix = current[0] == UINT32_C(0x000000a1) ?
+      LOONG_BORDER_TABLE_PREAMBLE_DWORDS : 0;
+   if (previous[0] != current[0] ||
+       (prefix && memcmp(previous, current, prefix * sizeof(*current))))
+      return false;
+
+   const uint32_t *old = previous + prefix + LG200_FULL_STATE_HEADER_WORDS;
+   const uint32_t *words = current + prefix + LG200_FULL_STATE_HEADER_WORDS;
+   const size_t tail = LOONG_FULL_STATE_IB_DWORDS - LOONG_BATCH_STATE_DWORDS - prefix;
+   const size_t start = *dwords - tail;
+   uint32_t delta[LOONG_BATCH_STATE_DWORDS];
+   size_t used = 1;
+   delta[0] = LOONG_STATE_RECORD_OPCODE;
+
+   for (unsigned i = 0; i < LOONG_DRAW_STATE_DWORDS;) {
+      if (old[i] == words[i]) {
+         i++;
+         continue;
+      }
+      const unsigned first = i++;
+      /* Including a single unchanged word costs the same as another window
+       * header and keeps the stream shorter when there is another change. */
+      while (i < LOONG_DRAW_STATE_DWORDS &&
+             (old[i] != words[i] ||
+              (i + 1 < LOONG_DRAW_STATE_DWORDS && old[i + 1] != words[i + 1])))
+         i++;
+      if (used + 1 + (i - first) + 1 >= ARRAY_SIZE(delta))
+         return false;
+      used += loong_cmd_emit_window(delta + used, words, first, i - first);
+   }
+   if (used == 1)
+      used += loong_cmd_emit_window(delta + used, words,
+                                    LOONG_STATE_DRAW_INFO / sizeof(*words), 1);
+   delta[used++] = LOONG_STATE_RECORD_TERMINATOR;
+   if (*dwords + used > capacity)
+      return false;
+
+   memcpy(ib + start, delta, used * sizeof(*ib));
+   ib[start + used] = LOONG_STATE_RECORD_END_COMMAND;
+   memset(ib + start + used + 1, 0, (tail - 1) * sizeof(*ib));
+   *dwords += used;
+   return true;
+}
+
 bool
 loong_cmd_emit_state_record(struct loong_cmd_draw_state *state,
                             uint32_t *ib, size_t ib_capacity_dwords,
@@ -574,11 +640,7 @@ loong_cmd_emit_state_record(struct loong_cmd_draw_state *state,
    for (unsigned i = 0; i < count; ++i) {
       const unsigned start = runs[i].start;
       const unsigned length = runs[i].length;
-      ib[used++] = (length << LOONG_STATE_WINDOW_LENGTH_SHIFT) |
-                   (start << LOONG_STATE_WINDOW_START_SHIFT) |
-                   LOONG_STATE_WINDOW_OPCODE;
-      memcpy(&ib[used], &state->words[start], length * sizeof(*ib));
-      used += length;
+      used += loong_cmd_emit_window(ib + used, state->words, start, length);
    }
    ib[used++] = LOONG_STATE_RECORD_TERMINATOR;
    if (ib_dwords)

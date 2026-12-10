@@ -1697,6 +1697,7 @@ VkResult loonggpu_draw_build_and_emit(struct loonggpu_device *device,
                                   struct loonggpu_vk_bo **resource_bo_out,
                              struct loonggpu_vk_bo *root_reuse,
                              struct loonggpu_vk_bo *resource_reuse,
+                             const bool *packed_border_table,
                                   char *error, size_t error_size);
 
 VKAPI_ATTR void VKAPI_CALL

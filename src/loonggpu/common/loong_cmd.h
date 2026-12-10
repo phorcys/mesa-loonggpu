@@ -42,12 +42,9 @@ enum {
  * state block the previous record left behind; 0x03 terminates the record and
  * makes the accumulated writes that draw's state.
  *
- * The dwords a record carries are not computed by comparing two blocks: the
- * block IS the state, every write goes through loong_cmd_copy_region(), and
- * that compares the one dword it is about to store and appends it to a write
- * log when it differs.  So the record is the log, the log holds one entry per
- * changed run of fields, and there is no second copy of the state and no scan
- * to keep in step with it.
+ * Gallium logs changed words as it builds state through
+ * loong_cmd_copy_region(). Vulkan compares consecutive packed states in the
+ * same IB. Both emit one window per run of changed dwords.
  */
 enum {
    LOONG_STATE_WINDOW_OPCODE = 1,
@@ -237,6 +234,10 @@ bool loong_cmd_replay_state(const uint32_t *ib, size_t ib_dwords,
 bool loong_cmd_emit_full_state(const struct loong_cmd_draw_state *state,
                                uint32_t *ib, size_t ib_capacity_dwords,
                                size_t *ib_dwords);
+/* Append the change between two full draw envelopes, moving the existing
+ * command-end and padding after the new record. False leaves the IB intact. */
+bool loong_cmd_append_draw(uint32_t *ib, size_t capacity, size_t *dwords,
+                           const uint32_t *previous, const uint32_t *current);
 bool loong_cmd_emit_batch_state(const struct loong_cmd_draw_state *state,
                                 uint32_t *ib, size_t ib_capacity_dwords,
                                 size_t *ib_dwords);

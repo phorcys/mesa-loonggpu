@@ -17,10 +17,10 @@ VkResult indirect_build(struct loonggpu_device *device, struct loonggpu_cmd_buff
    uint32_t *ib, size_t capacity, size_t *dwords,
    struct loonggpu_vk_bo **root, struct loonggpu_vk_bo **resources,
    struct loonggpu_vk_bo *root_reuse, struct loonggpu_vk_bo *resource_reuse,
-   char *error, size_t error_size)
+   const bool *packed_border_table, char *error, size_t error_size)
 {
    VkResult result = loonggpu_draw_build_and_emit(device, cmd, draw, manifest, ib, capacity,
-      dwords, root, resources, root_reuse, resource_reuse, error, error_size);
+      dwords, root, resources, root_reuse, resource_reuse, packed_border_table, error, error_size);
    if (result != VK_SUCCESS) { fprintf(stderr, "actual draw builder: %s\n", error); return result; }
    unsigned i = built_count;
    assert(i < ARRAY_SIZE(built_draws) && *dwords);
@@ -28,6 +28,9 @@ VkResult indirect_build(struct loonggpu_device *device, struct loonggpu_cmd_buff
    memcpy(built_roots[i], (uint8_t *)(*root)->map + LCO_ABI_DRAW_PARAMS_OFFSET, sizeof(built_roots[i]));
 #ifdef LOONGGPU_TEST_DRAW_OBSERVER
    LOONGGPU_TEST_DRAW_OBSERVER(*resources);
+#endif
+#ifdef LOONGGPU_TEST_IB_OBSERVER
+   LOONGGPU_TEST_IB_OBSERVER(ib, *dwords);
 #endif
 #ifdef LOONGGPU_TEST_ROOT_OBSERVER
    LOONGGPU_TEST_ROOT_OBSERVER(*root, ib, *dwords);

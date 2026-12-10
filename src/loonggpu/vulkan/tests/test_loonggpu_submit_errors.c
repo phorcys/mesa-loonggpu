@@ -6,6 +6,9 @@ static void *reject_host_allocation(size_t n, size_t size);
 struct loonggpu_vk_bo;
 static void ignore_resources(struct loonggpu_vk_bo *bo);
 #define LOONGGPU_TEST_DRAW_OBSERVER ignore_resources
+#include <stdint.h>
+static void capture_arena_draw(const uint32_t *ib, size_t dwords);
+#define LOONGGPU_TEST_IB_OBSERVER capture_arena_draw
 #include "test_loonggpu_indirect_execution.c"
 static void ignore_resources(struct loonggpu_vk_bo *bo) { (void)bo; }
 
@@ -148,10 +151,25 @@ static struct { struct loonggpu_bo *bo; void *bytes; uint64_t size; uint32_t han
 static unsigned arena_count, arena_draws;
 static uint64_t arena_stride;
 
+static uint32_t arena_expected[LOONGGPU_GFX_BATCH_DRAWS][LOONG_DRAW_STATE_DWORDS];
+static unsigned arena_expected_count;
+
+static void capture_arena_draw(const uint32_t *ib, size_t dwords)
+{
+   if (!exec_ib_capture_hook)
+      return;
+   assert(arena_expected_count < ARRAY_SIZE(arena_expected));
+   size_t consumed = 0;
+   assert(loong_cmd_replay_state(ib, dwords, arena_expected[arena_expected_count++],
+                                 &consumed));
+   assert(ib[consumed] == LOONG_STATE_RECORD_END_COMMAND);
+}
+
 static void capture_arena(const struct drm_loonggpu_exec_ib *ibs, uint32_t count)
 {
    if (!count) return;
-   assert(count == arena_draws && arena_count < ARRAY_SIZE(pending_arenas));
+   assert(count == 1 && arena_count < ARRAY_SIZE(pending_arenas));
+   assert(arena_expected_count == arena_draws);
    pthread_mutex_lock(&arena_ws->lock);
    struct loonggpu_va *va = arena_ws->vas;
    while (va && va->addr != ibs[0].addr) va = va->next;
@@ -161,12 +179,29 @@ static void capture_arena(const struct drm_loonggpu_exec_ib *ibs, uint32_t count
       assert(pending_arenas[i].bo != bo);
       assert(!memcmp(pending_arenas[i].bo->map, pending_arenas[i].bytes, pending_arenas[i].size));
    }
-   uint64_t stride = bo->size / count;
+   uint64_t stride = bo->size / arena_draws;
    arena_stride = stride;
    assert(!(stride % arena_ws->info.gpu_page_size));
-   for (unsigned i = 0; i < count; i++) {
-      assert(ibs[i].addr == va->addr + stride * i && ibs[i].size_dw && ibs[i].size_dw <= 1024);
-      assert(!ibs[i].flags && !ibs[i].pad);
+   assert(ibs[0].size_dw && ibs[0].size_dw <= 1024 && !ibs[0].flags && !ibs[0].pad);
+   const uint32_t *stream = bo->map;
+   uint32_t replayed[LOONG_DRAW_STATE_DWORDS] = {0};
+   size_t used = LOONG_BATCH_STATE_DWORDS;
+   assert(stream[1] == LOONG_STATE_RECORD_FULL_MODE);
+   assert(loong_cmd_replay_state(stream, used, replayed, NULL));
+   assert(!memcmp(replayed, arena_expected[0], sizeof(replayed)));
+   for (unsigned i = 1; i < arena_draws; i++) {
+      const size_t start = used;
+      assert(stream[used++] == LOONG_STATE_RECORD_OPCODE);
+      while (used < ibs[0].size_dw && stream[used] != LOONG_STATE_RECORD_TERMINATOR)
+         used += 1 + (stream[used] >> LOONG_STATE_WINDOW_LENGTH_SHIFT);
+      assert(used < ibs[0].size_dw);
+      used++;
+      assert(loong_cmd_replay_state(stream + start, used - start, replayed, NULL));
+      assert(!memcmp(replayed, arena_expected[i], sizeof(replayed)));
+   }
+   assert(stream[used] == LOONG_STATE_RECORD_END_COMMAND);
+   arena_expected_count = 0;
+   for (unsigned i = 0; i < arena_draws; i++) {
       /* A draw pays only for the set tables it binds: the old fixed
        * four-set root is now an upper bound rather than the layout. */
       /* Upper bound: the four-set maximum the old fixed root reserved. */

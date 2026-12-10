@@ -21,6 +21,7 @@
 #include "loonggpu_gfx_root.h"
 
 #include "lco_abi.h"
+#include "lco_debug.h"
 
 #include "vk_alloc.h"
 #include "vk_debug_utils.h"
@@ -250,6 +251,7 @@ static bool
 loonggpu_submit_add_draw_resources(struct loonggpu_winsys *ws,
                                    struct loonggpu_cmd_buffer *cmd,
                                    const struct loonggpu_recorded_draw *draw,
+                                   bool capture_descriptors,
                                    struct loonggpu_submit_views *views)
 {
    if (draw->outline_export && !loonggpu_submit_add_bo(ws, views, draw->outline_export,
@@ -318,8 +320,8 @@ loonggpu_submit_add_draw_resources(struct loonggpu_winsys *ws,
          return false;
    }
 
-   return loonggpu_submit_add_descriptor_resources(ws, &draw->descriptors,
-                                                    views);
+   return !capture_descriptors ||
+      loonggpu_submit_add_descriptor_resources(ws, &draw->descriptors, views);
 }
 
 static struct loonggpu_device *
@@ -833,10 +835,10 @@ struct loonggpu_gfx_batch {
    /* False when the queue's pool owns the storage: a pooled batch is not
     * destroyed by the submit that borrowed it. */
    bool owns_storage;
-   /* Byte offset of each draw's slot; strides differ because each draw's
-    * resource root is sized from its own descriptor layouts. */
+   /* One page-aligned slot per draw, with space for its private root and
+    * for a resource table only if it owns the descriptor snapshot. */
    uint64_t draw_offset[LOONGGPU_GFX_BATCH_DRAWS];
-   uint64_t resource_bytes[LOONGGPU_GFX_BATCH_DRAWS];
+   uint32_t resource_owner[LOONGGPU_GFX_BATCH_DRAWS];
    struct loonggpu_vk_bo roots[LOONGGPU_GFX_BATCH_DRAWS];
    struct loonggpu_vk_bo resources[LOONGGPU_GFX_BATCH_DRAWS];
    struct loonggpu_vk_bo ibs[LOONGGPU_GFX_BATCH_DRAWS];
@@ -854,18 +856,39 @@ loonggpu_gfx_slice(const struct loonggpu_vk_bo *storage, uint64_t offset,
    };
 }
 
-/*
- * A draw only addresses the set tables it actually binds, and every table is
- * the span of its own layout (loonggpu_descriptor_state_table_bytes()), so the
- * private resource root carries no per-set maximum.  Each draw still gets its
- * own page-aligned slot because the IB has to start on a GPU page; the slot
- * size therefore varies with that draw's layouts.
- */
-static uint64_t
-loonggpu_gfx_draw_resource_bytes(const struct loonggpu_recorded_draw *draw)
+/* Ordinary bindings are immutable while a submit can access them. Bindings
+ * that allow updates during execution retain the per-draw packing path. */
+static bool
+loonggpu_gfx_same_descriptors(const struct loonggpu_recorded_draw *a,
+                              const struct loonggpu_recorded_draw *b)
 {
-   return LOONGGPU_GRAPHICS_TABLE_OFFSET +
-          loonggpu_descriptor_state_table_bytes(&draw->descriptors);
+   const struct loonggpu_descriptor_state *x = &a->descriptors;
+   const struct loonggpu_descriptor_state *y = &b->descriptors;
+   if (x->count != y->count || x->count > LOONGGPU_DESCRIPTOR_SETS ||
+       a->view_index != b->view_index)
+      return false;
+
+   for (uint32_t s = 0; s < x->count; s++) {
+      if (x->sets[s] != y->sets[s])
+         return false;
+      if (!x->sets[s])
+         continue;
+      if (x->pools[s] != y->pools[s] || x->generations[s] != y->generations[s] ||
+          x->serials[s] != y->serials[s] || x->slots[s] != y->slots[s] ||
+          !loonggpu_descriptor_state_valid(x, s) ||
+          (x->pools[s]->flags & VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT) ||
+          x->dynamic_counts[s] != y->dynamic_counts[s] ||
+          x->dynamic_counts[s] > LOONGGPU_DYNAMIC_DESCRIPTORS ||
+          memcmp(x->dynamic_offsets[s], y->dynamic_offsets[s],
+                 x->dynamic_counts[s] * sizeof(x->dynamic_offsets[s][0])))
+         return false;
+      for (uint32_t w = 0; w < x->sets[s]->layout->binding_count; w++) {
+         if (x->sets[s]->layout->bindings[w].flags &
+             VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT)
+            return false;
+      }
+   }
+   return true;
 }
 
 static VkResult
@@ -882,19 +905,27 @@ loonggpu_gfx_batch_prepare(struct loonggpu_vk_device *core,
    const uint64_t root_offset = 4096;
    uint64_t root_sizes[LOONGGPU_GFX_BATCH_DRAWS];
    uint64_t resource_offsets[LOONGGPU_GFX_BATCH_DRAWS];
+   uint64_t resource_sizes[LOONGGPU_GFX_BATCH_DRAWS];
    /* Every IB starts at a GPU page boundary, including later draws. Root and
     * resource pointers preserve their existing 256-byte hardware alignment. */
    uint64_t bytes = 0;
    for (uint32_t i = 0; i < count; i++) {
-      const uint64_t resource_bytes = loonggpu_gfx_draw_resource_bytes(&draws[i]);
+      uint32_t owner = 0;
+      for (; owner < i; owner++) {
+         if (batch->resource_owner[owner] == owner &&
+             loonggpu_gfx_same_descriptors(&draws[owner], &draws[i]))
+            break;
+      }
+      batch->resource_owner[i] = owner;
+      resource_sizes[i] = owner == i ? LOONGGPU_GRAPHICS_TABLE_OFFSET +
+         loonggpu_descriptor_state_table_bytes(&draws[i].descriptors) : 0;
       root_sizes[i] = draws[i].geometry ? LOONGGPU_GFX_ROOT_SIZE_WITH_GEOMETRY :
                                              LOONGGPU_GFX_ROOT_SIZE;
       resource_offsets[i] = root_offset + ALIGN_POT(root_sizes[i], 256);
-      const uint64_t stride = ALIGN_POT(resource_offsets[i] + resource_bytes, page);
+      const uint64_t stride = ALIGN_POT(resource_offsets[i] + resource_sizes[i], page);
       if (stride > SIZE_MAX - bytes)
          return VK_ERROR_OUT_OF_HOST_MEMORY;
       batch->draw_offset[i] = bytes;
-      batch->resource_bytes[i] = resource_bytes;
       bytes += stride;
    }
    /* Reuse the queue's batch allocation when it is big enough and no
@@ -926,8 +957,9 @@ loonggpu_gfx_batch_prepare(struct loonggpu_vk_device *core,
       batch->ibs[i] = loonggpu_gfx_slice(batch->storage, base, 4096);
       batch->roots[i] = loonggpu_gfx_slice(batch->storage, base + root_offset,
                                          root_sizes[i]);
-      batch->resources[i] = loonggpu_gfx_slice(batch->storage, base + resource_offsets[i],
-                                             batch->resource_bytes[i]);
+      const uint32_t owner = batch->resource_owner[i];
+      batch->resources[i] = loonggpu_gfx_slice(batch->storage,
+         batch->draw_offset[owner] + resource_offsets[owner], resource_sizes[owner]);
    }
    return VK_SUCCESS;
 }
@@ -988,6 +1020,14 @@ loonggpu_queue_draw_batch(struct loonggpu_queue *queue, struct vk_queue_submit *
       snprintf(error, sizeof(error), "graphics state capture failed");
    }
 
+   const char *dump_dir = getenv("LOONGGPU_DUMP_DIR");
+   const bool compact = draw_count > 1 && !query_pool && !measured &&
+      !vertex_draws && !fragment_draws && !dump_dir &&
+      !lco_env_flag("LOONG_FULL_STATE");
+   uint32_t envelopes[2][LOONG_FULL_STATE_IB_DWORDS];
+   uint32_t ib_count = 0;
+   uint32_t *active_ib = NULL;
+
    for (uint32_t draw = 0;
         !build_failed && draw < draw_count; draw++) {
       struct loonggpu_vk_bo *root_bo = NULL, *resource_bo = NULL;
@@ -997,11 +1037,14 @@ loonggpu_queue_draw_batch(struct loonggpu_queue *queue, struct vk_queue_submit *
 
       ib_bo = &batch.ibs[draw];
 
+      const uint32_t owner = batch.resource_owner[draw];
+      uint32_t *envelope = compact ? envelopes[draw % 2] : ib_bo->map;
       build_result = loonggpu_draw_build_and_emit(
              device, cmd, &draws[draw], &manifest_info,
-             ib_bo->map, 1024, &ib_dwords,
+             envelope, compact ? ARRAY_SIZE(envelopes[0]) : 1024, &ib_dwords,
              &root_bo, &resource_bo,
              &batch.roots[draw], &batch.resources[draw],
+             owner != draw ? &draw_info[owner].uses_border_table : NULL,
              error, sizeof(error));
       if (build_result != VK_SUCCESS) {
          build_failed = true;
@@ -1040,10 +1083,24 @@ loonggpu_queue_draw_batch(struct loonggpu_queue *queue, struct vk_queue_submit *
          break;
       }
 
-      ibs[draw].addr = ib_bo->va;
-      ibs[draw].size_dw = (uint32_t)ib_dwords;
+      bool appended = false;
+      if (compact && active_ib) {
+         size_t active_dwords = ibs[ib_count - 1].size_dw;
+         appended = loong_cmd_append_draw(active_ib, ib_bo->size / sizeof(uint32_t),
+                                          &active_dwords, envelopes[(draw - 1) % 2],
+                                          envelope);
+         ibs[ib_count - 1].size_dw = active_dwords;
+      }
+      if (!appended) {
+         active_ib = ib_bo->map;
+         if (compact)
+            memcpy(active_ib, envelope, ib_dwords * sizeof(*envelope));
+         ibs[ib_count++] = (struct drm_loonggpu_exec_ib) {
+            .addr = ib_bo->va, .size_dw = ib_dwords,
+         };
+      }
       if (!loonggpu_submit_add_draw_resources(
-             device->core->ws, cmd, &draws[draw], &submit_views)) {
+             device->core->ws, cmd, &draws[draw], owner == draw, &submit_views)) {
          build_failed = true;
          build_result = loonggpu_submit_views_error(&submit_views);
          snprintf(error, sizeof(error), "submission resource allocation or stale view");
@@ -1084,8 +1141,6 @@ loonggpu_queue_draw_batch(struct loonggpu_queue *queue, struct vk_queue_submit *
          return vk_errorf(device, build_result, "graphics submit: %s", error);
       return vk_device_set_lost(&device->vk, "graphics submit: %s", error);
    }
-
-   const char *dump_dir = getenv("LOONGGPU_DUMP_DIR");
 
    if (dump_dir) {
       /* Real-mode debugging: the IB bytes are the only record of what
@@ -1221,7 +1276,7 @@ loonggpu_queue_draw_batch(struct loonggpu_queue *queue, struct vk_queue_submit *
    if (!buffer_device_address || loonggpu_submit_add_address_buffers(device, &submit_views)) {
       result = loonggpu_vk_submit_tracked(device->core,
                                           loonggpu_queue_gfx_id(device, queue),
-                                          ibs, draw_count,
+                                          ibs, ib_count,
                                           inputs, input_count, &serial, 1,
                                           submit_views.data, submit_views.count);
    } else {
