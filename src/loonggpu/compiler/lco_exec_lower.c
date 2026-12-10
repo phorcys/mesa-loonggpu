@@ -389,9 +389,13 @@ lco_lower_if_join(struct lco_builder *builder, const struct lco_divergent_if_ent
    struct lco_program *program = builder->program;
    if (program->uses_wqm) {
       /* Only quads containing surviving lanes from this fork can consume
-       * its results. An enclosing sibling may still own other live quads. */
-      return lco_build_s_and_b32(builder, region->merge_mask, region->parent_mask, program->saved_exec) &&
-             lco_lower_arm_mask(builder, members, region->merge_mask);
+       * its results. Keep naming the enclosing region after restoring its
+       * execution mask, since a surrounding uniform branch can bypass this
+       * join. Exact consumers intersect that region with saved coverage. */
+      if (!lco_build_s_and_b32(builder, region->merge_mask, region->parent_mask, program->saved_exec) ||
+          !install_execution_lanes(builder, region->merge_mask))
+         return false;
+      *members = region->parent_source;
    } else {
       if (!lco_lower_region_mask(builder, region->restore_mask))
          return false;

@@ -707,37 +707,22 @@ lco_tex_load_sampler(struct lco_isel_context *ctx,
    struct lco_index sampler_base[2];
    struct lco_index sampler_offset;
    const struct lco_index sampler_value = handle;
-   /* A sampler handle is a byte offset into the descriptor table; the low six
-    * bits are the offset inside the slot, so the slot is what identifies the
-    * descriptor.  Cache by slot and keep the full value to detect a collision
-    * (more samplers than cache lines). */
-   const bool cacheable = sampler_value.kind == LCO_INDEX_CONSTANT ||
-                          (sampler_value.kind == LCO_INDEX_TEMP &&
-                           sampler_value.reg_class == LCO_REG_SGPR);
+   const bool constant = lco_is_plain_constant(sampler_value);
+   const bool cacheable = constant ||
+      (sampler_value.kind == LCO_INDEX_TEMP && lco_is_sgpr_value(sampler_value));
+   const unsigned block = ctx->builder.block->index;
+   /* A constant handle contains a byte offset, with 64-byte slots. Mix the
+    * set and slot bits so adjacent bindings use different cache entries. */
+   const unsigned value = sampler_value.value;
    const unsigned cache_slot =
-      ((unsigned)sampler_value.value ^
-       (unsigned)(sampler_value.kind == LCO_INDEX_TEMP ? 0x1f : 0u)) & 15u;
-   /* A hit returns the four dwords the fill left in the slot, so every hit has
-    * to be dominated by the fill.  The slot table (16 entries, one handle word
-    * each) carries no block stamp, and the struct that holds it is outside this
-    * change's write scope, so the fill is restricted to the entry block: an
-    * entry-block definition dominates every reachable block and every hit is
-    * therefore dominated by construction.  Filling from an arbitrary block is
-    * exactly the defect (review TEXGS-001): two sibling branches that each
-    * sample the same handle left the second branch reading the descriptor
-    * temporaries the first branch defined, which the dominance check reports as
-    * "t62 is read in block 2 instruction 22 (samp_l) with no dominating
-    * definition" and which lets a wave that took the else path sample with a
-    * sampler descriptor it never loaded.  The image cache avoids the same
-    * question by being reset per block (lco_select_nir.c:4250); recovering the
-    * per-block reuse here needs a block field in
-    * lco_instruction_selection.h's cache entry, not a wider slot table. */
-   const bool cache_fill_dominated =
-      ctx->builder.block != NULL && ctx->builder.block->index == 0;
+      (constant ? (value >> 6) ^ (value >> LCO_ABI_VK_DESCRIPTOR_SET_SHIFT) : value) & 15u;
+   const struct lco_index cached = ctx->sampler_descriptor_handle[cache_slot];
    if (cacheable &&
        (ctx->sampler_descriptor_loaded_mask & (1u << cache_slot)) &&
-       ctx->sampler_descriptor_value[cache_slot] ==
-          (uint32_t)sampler_value.value) {
+       cached.kind == sampler_value.kind && cached.value == value &&
+       cached.modifiers == sampler_value.modifiers &&
+       (!ctx->sampler_descriptor_block[cache_slot] ||
+        ctx->sampler_descriptor_block[cache_slot] == block)) {
       for (unsigned i = 0; i < 4; ++i)
          sampler[i] = ctx->sampler_descriptors[cache_slot][i];
       return LCO_SUCCESS;
@@ -806,10 +791,11 @@ lco_tex_load_sampler(struct lco_isel_context *ctx,
       return lco_isel_error(error, error_size, lco_builder_failure(ctx) ,
                             "failed to load the texture sampler descriptor");
    }
-   if (cacheable && cache_fill_dominated) {
+   if (cacheable) {
       for (unsigned i = 0; i < 4; ++i)
          ctx->sampler_descriptors[cache_slot][i] = sampler[i];
-      ctx->sampler_descriptor_value[cache_slot] = (uint32_t)sampler_value.value;
+      ctx->sampler_descriptor_handle[cache_slot] = sampler_value;
+      ctx->sampler_descriptor_block[cache_slot] = block;
       ctx->sampler_descriptor_loaded_mask |= (uint16_t)(1u << cache_slot);
    }
 

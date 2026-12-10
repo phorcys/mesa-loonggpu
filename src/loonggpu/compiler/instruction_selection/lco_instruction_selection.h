@@ -260,13 +260,11 @@ struct lco_isel_context {
    struct lco_index xfb_descriptors[4][4];
    uint8_t xfb_descriptor_loaded_mask;
 
-   /* Sampler descriptors are loop-invariant: an unrolled kernel body would
-    * otherwise re-load the same four dwords, with its check, once per tap
-    * (measured on glmark2 effect2d 5x5: one load_s_flat_w4 + check per samp_d).
-    * Cache them per constant sampler handle; a non-constant handle keeps the
-    * per-use load. */
+   /* Cache uniform sampler descriptors within their defining block. Entry
+    * block loads can also be reused in dominated blocks. */
    struct lco_index sampler_descriptors[16][4];
-   uint32_t sampler_descriptor_value[16];
+   struct lco_index sampler_descriptor_handle[16];
+   unsigned sampler_descriptor_block[16];
    uint16_t sampler_descriptor_loaded_mask;
    bool debug_coords_valid;
    /* Tri-state debug env latches (-1 unset): getenv() walks the whole

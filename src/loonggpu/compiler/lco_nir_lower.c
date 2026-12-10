@@ -570,37 +570,53 @@ lco_reduce_level(nir_builder *b, nir_tex_instr *tex, nir_def *coord, nir_def *si
    nir_def *base = nir_ffloor(b, origin);
    nir_def *upper = nir_iand(b, linear, nir_fneu(b, base, origin));
    nir_def *first = nir_fadd_imm(b, base, 0.5f);
-   nir_def *result = NULL;
-   for (unsigned i = 0; i < (1u << axes); i++) {
-      nir_def *center[4];
-      for (unsigned axis = 0; axis < axes; axis++) {
-         nir_def *v = nir_channel(b, first, axis);
-         if (i & (1u << axis))
-            v = nir_fadd(b, v, nir_b2f32(b, nir_channel(b, upper, axis)));
-         if (axes == 1 && tex->is_array) {
-            nir_def *edge = nir_ieq_imm(b, nir_ubfe_imm(b, control, 0, 3), 2);
-            nir_def *clamped = nir_fclamp(b, v, nir_imm_float(b, 0.5f),
-                                         nir_fadd_imm(b, extent, -0.5f));
-            v = nir_bcsel(b, edge, clamped, v);
-         }
-         center[axis] = nir_fdiv(b, v, nir_channel(b, scale, axis));
+   nir_def *center[4];
+   const unsigned components = tex->def.num_components;
+   const unsigned write_mask = BITFIELD_MASK(components);
+   nir_variable *result = nir_local_variable_create(
+      b->impl, glsl_vector_type(GLSL_TYPE_FLOAT, components), NULL);
+   nir_variable *index = nir_local_variable_create(b->impl, glsl_uint_type(), NULL);
+   nir_store_var(b, result, nir_imm_zero(b, components, 32), write_mask);
+   nir_store_var(b, index, nir_imm_int(b, 0), 1);
+
+   /* A sample can expand into this footprint both on the isotropic path
+    * and inside the anisotropic loop. Keep one texture instruction per
+    * footprint while preserving the reduction order. */
+   nir_loop *loop = nir_push_loop(b);
+   loop->control = nir_loop_control_dont_unroll;
+   nir_def *i = nir_load_var(b, index);
+   nir_break_if(b, nir_uge_imm(b, i, 1u << axes));
+   for (unsigned axis = 0; axis < axes; axis++) {
+      nir_def *high = nir_test_mask(b, i, 1u << axis);
+      nir_def *step = nir_iand(b, high, nir_channel(b, upper, axis));
+      nir_def *v = nir_fadd(b, nir_channel(b, first, axis), nir_b2f32(b, step));
+      if (axes == 1 && tex->is_array) {
+         nir_def *edge = nir_ieq_imm(b, nir_ubfe_imm(b, control, 0, 3), 2);
+         nir_def *clamped = nir_fclamp(b, v, nir_imm_float(b, 0.5f),
+                                      nir_fadd_imm(b, extent, -0.5f));
+         v = nir_bcsel(b, edge, clamped, v);
       }
-      if (tex->is_array)
-         center[axes] = nir_channel(b, coord, axes);
-      nir_def *zero_offset = tex->is_array && axes == 1 ? nir_imm_int(b, 0) : NULL;
-      nir_def *value = nir_build_tex(b, nir_texop_txl, .dim = tex->sampler_dim,
-         .coord = nir_vec(b, center, tex->coord_components), .is_array = tex->is_array,
-         .lod = nir_i2f32(b, level), .dest_type = tex->dest_type,
-         .texture_handle = nir_get_tex_src(tex, nir_tex_src_texture_handle),
-         .sampler_handle = nir_get_tex_src(tex, nir_tex_src_sampler_handle));
-      nir_tex_instr *tap = nir_def_as_tex(value);
-      tap->backend_flags |= LCO_TEX_BACKEND_POINT_TAP;
-      if (zero_offset)
-         nir_tex_instr_add_src(tap, nir_tex_src_offset, zero_offset);
-      result = result ? nir_bcsel(b, minimum, nir_fmin(b, result, value),
-                                 nir_fmax(b, result, value)) : value;
+      center[axis] = nir_fdiv(b, v, nir_channel(b, scale, axis));
    }
-   return result;
+   if (tex->is_array)
+      center[axes] = nir_channel(b, coord, axes);
+   nir_def *value = nir_build_tex(b, nir_texop_txl, .dim = tex->sampler_dim,
+      .coord = nir_vec(b, center, tex->coord_components), .is_array = tex->is_array,
+      .lod = nir_i2f32(b, level), .dest_type = tex->dest_type,
+      .texture_handle = nir_get_tex_src(tex, nir_tex_src_texture_handle),
+      .sampler_handle = nir_get_tex_src(tex, nir_tex_src_sampler_handle));
+   nir_tex_instr *tap = nir_def_as_tex(value);
+   tap->backend_flags |= LCO_TEX_BACKEND_POINT_TAP;
+   if (tex->is_array && axes == 1)
+      nir_tex_instr_add_src(tap, nir_tex_src_offset, nir_imm_int(b, 0));
+   nir_def *previous = nir_load_var(b, result);
+   nir_def *reduced = nir_bcsel(b, minimum, nir_fmin(b, previous, value),
+                               nir_fmax(b, previous, value));
+   nir_store_var(b, result, nir_bcsel(b, nir_ieq_imm(b, i, 0), value, reduced),
+                 write_mask);
+   nir_store_var(b, index, nir_iadd_imm(b, i, 1), 1);
+   nir_pop_loop(b, loop);
+   return nir_load_var(b, result);
 }
 
 bool
@@ -653,14 +669,28 @@ lco_vulkan_lower_reduction(nir_builder *b, nir_tex_instr *tex, void *data)
    nir_def *nearest = nir_fadd_imm(b, nir_fceil(b, nir_fadd_imm(b, lod, 0.5f)), -1.0f);
    nir_def *level = nir_f2i32(b, nir_bcsel(b, mip_linear, floor_lod, nearest));
    nir_def *minimum = nir_ieq_imm(b, mode, 1);
-   nir_def *low = lco_reduce_level(b, tex, coord, size, level, linear, control, minimum);
-   nir_if *if_mip = nir_push_if(b, nir_iand(b, mip_linear, nir_fneu(b, lod, floor_lod)));
-   nir_def *high = lco_reduce_level(b, tex, coord, size, nir_iadd_imm(b, level, 1),
-                                    linear, control, minimum);
-   nir_def *both = nir_bcsel(b, minimum, nir_fmin(b, low, high), nir_fmax(b, low, high));
-   nir_push_else(b, if_mip);
-   nir_pop_if(b, if_mip);
-   nir_def *reduced = nir_if_phi(b, both, low);
+   nir_def *second_mip = nir_iand(b, mip_linear, nir_fneu(b, lod, floor_lod));
+   const unsigned components = tex->def.num_components;
+   const unsigned write_mask = BITFIELD_MASK(components);
+   nir_variable *result = nir_local_variable_create(
+      b->impl, glsl_vector_type(GLSL_TYPE_FLOAT, components), NULL);
+   nir_variable *mip = nir_local_variable_create(b->impl, glsl_uint_type(), NULL);
+   nir_store_var(b, result, nir_imm_zero(b, components, 32), write_mask);
+   nir_store_var(b, mip, nir_imm_int(b, 0), 1);
+   nir_loop *loop = nir_push_loop(b);
+   loop->control = nir_loop_control_dont_unroll;
+   nir_def *i = nir_load_var(b, mip);
+   nir_break_if(b, nir_ult(b, nir_b2i32(b, second_mip), i));
+   nir_def *value = lco_reduce_level(b, tex, coord, size, nir_iadd(b, level, i),
+                                     linear, control, minimum);
+   nir_def *previous = nir_load_var(b, result);
+   nir_def *both = nir_bcsel(b, minimum, nir_fmin(b, previous, value),
+                             nir_fmax(b, previous, value));
+   nir_store_var(b, result, nir_bcsel(b, nir_ieq_imm(b, i, 0), value, both),
+                 write_mask);
+   nir_store_var(b, mip, nir_iadd_imm(b, i, 1), 1);
+   nir_pop_loop(b, loop);
+   nir_def *reduced = nir_load_var(b, result);
 
    nir_push_else(b, if_reduce);
    nir_tex_instr *native = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
