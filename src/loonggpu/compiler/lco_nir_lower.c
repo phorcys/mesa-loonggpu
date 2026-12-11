@@ -3759,6 +3759,48 @@ lco_keep_gs_narrow_store_loops(nir_shader *nir)
 }
 
 
+/* Long texture loops duplicate sample setup and can raise register pressure.
+ * Leave the generic unroller free to remove control flow for one or two
+ * iterations and to resolve indirect accesses when requested by the ABI. */
+static bool
+lco_opt_loop_unroll(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_FRAGMENT)
+      return nir_opt_loop_unroll(nir);
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         bool fetches_texture = false;
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex ||
+                nir_tex_instr_is_query(nir_instr_as_tex(instr)))
+               continue;
+            fetches_texture = true;
+            break;
+         }
+         if (!fetches_texture)
+            continue;
+         /* Mark every loop this block sits inside: visiting all blocks covers
+          * the nested-control-flow cases without walking the CF tree. */
+         for (nir_cf_node *node = block->cf_node.parent; node; node = node->parent) {
+            if (node->type != nir_cf_node_loop)
+               continue;
+            nir_loop *loop = nir_cf_node_as_loop(node);
+            if (loop->control != nir_loop_control_none)
+               continue;
+            nir_metadata_require(impl, nir_metadata_loop_analysis,
+                                 nir->options->force_indirect_unrolling,
+                                 (int)nir->options->force_indirect_unrolling_sampler);
+            const nir_loop_info *info = loop->info;
+            const unsigned trips = info->max_trip_count ?
+               info->max_trip_count : info->guessed_trip_count;
+            if (!info->force_unroll && trips > 2)
+               loop->control = nir_loop_control_dont_unroll;
+         }
+      }
+   }
+   return nir_opt_loop_unroll(nir);
+}
+
 void
 lco_scalarize_nir(nir_shader *nir)
 {
@@ -3805,7 +3847,7 @@ lco_scalarize_nir(nir_shader *nir)
    }
    /* Software GS invocations build a loop over the invocation id; fully
     * unroll it before instruction selection so every emit site is static. */
-   NIR_PASS(_, nir, nir_opt_loop_unroll);
+   NIR_PASS(_, nir, lco_opt_loop_unroll);
    lco_optimize_nir(nir);
    nir_shader_instructions_pass(nir, lco_lower_ball_ops,
                                 nir_metadata_control_flow, NULL);
