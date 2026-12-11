@@ -57,7 +57,8 @@ enum hazard_slot {
    DEVICE_MEMORY,
    STAGE_IO,
    FIRST_LDS_REGION,
-   FIRST_REGISTER = FIRST_LDS_REGION + 64
+   FIRST_LDS_BYTE = FIRST_LDS_REGION + 64,
+   FIRST_REGISTER = FIRST_LDS_BYTE + 16
 };
 
 struct register_access {
@@ -156,13 +157,23 @@ verify_memory(const struct lco_instr *instr, unsigned lds_shift, unsigned domain
                            "memory", b, i, error, error_size))
       return false;
    if (info->mem_space == LCO_MEM_SPACE_LDS || info->aliases_shared) {
-      uint64_t regions = info->aliases_shared ? UINT64_MAX : lco_lds_regions(instr, lds_shift);
-      while (regions) {
-         unsigned slot = FIRST_LDS_REGION + u_bit_scan64(&regions);
-         if (!verify_memory_slot(&pending[slot], info->mem_kind, domain, info->name,
-                                 "shared memory", b, i, error, error_size))
-            return false;
-      }
+      const uint64_t regions = info->aliases_shared ? UINT64_MAX : lco_lds_regions(instr, lds_shift);
+      const unsigned bytes = !info->aliases_shared && instr->lds_byte_mask
+                                ? instr->lds_byte_mask : UINT16_MAX;
+      uint8_t pending_regions = 0, pending_bytes = 0;
+      for (uint64_t r = regions; r;)
+         pending_regions |= pending[FIRST_LDS_REGION + u_bit_scan64(&r)];
+      for (unsigned m = bytes; m;)
+         pending_bytes |= pending[FIRST_LDS_BYTE + u_bit_scan(&m)];
+      uint8_t overlap = pending_regions & pending_bytes;
+      if (!verify_memory_slot(&overlap, info->mem_kind, domain, info->name,
+                              "shared memory", b, i, error, error_size))
+         return false;
+      const uint8_t issued = issued_access(domain, info->mem_kind);
+      for (uint64_t r = regions; r;)
+         pending[FIRST_LDS_REGION + u_bit_scan64(&r)] |= issued;
+      for (unsigned m = bytes; m;)
+         pending[FIRST_LDS_BYTE + u_bit_scan(&m)] |= issued;
    }
    return true;
 }

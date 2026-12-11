@@ -98,7 +98,8 @@ enum {
    GLOBAL_MEMORY = VGPR_BASE + LCO_ABI_VISIBLE_VGPR_COUNT,
    STAGE_IO,
    LDS_WORD = STAGE_IO / 64 + 1,
-   RESOURCE_WORDS = LDS_WORD + 1,
+   LDS_BYTES = LDS_WORD + 1,
+   RESOURCE_WORDS = LDS_BYTES + 1,
 };
 
 struct footprint {
@@ -157,10 +158,16 @@ instruction_access(const struct lco_instr *instr, const struct lco_opcode_info *
          touch_memory(&access, GLOBAL_MEMORY, info->mem_kind);
       if (info->mem_space == LCO_MEM_SPACE_LDS || info->aliases_shared) {
          uint64_t regions = info->aliases_shared ? UINT64_MAX : lco_lds_regions(instr, lds_shift);
-         if (info->mem_kind & LCO_MEM_READ)
+         const uint16_t bytes = !info->aliases_shared && instr->lds_byte_mask
+                                   ? instr->lds_byte_mask : UINT16_MAX;
+         if (info->mem_kind & LCO_MEM_READ) {
             access.reads[LDS_WORD] = regions;
-         if (info->mem_kind & LCO_MEM_WRITE)
+            access.reads[LDS_BYTES] = bytes;
+         }
+         if (info->mem_kind & LCO_MEM_WRITE) {
             access.writes[LDS_WORD] = regions;
+            access.writes[LDS_BYTES] = bytes;
+         }
       }
    }
    if (info->wait_class == LCO_WAIT_SIO_EMIT)
@@ -171,12 +178,21 @@ instruction_access(const struct lco_instr *instr, const struct lco_opcode_info *
 static bool
 conflicts(const struct footprint *pending, const struct footprint *next)
 {
-   for (unsigned i = 0; i < RESOURCE_WORDS; ++i) {
+   for (unsigned i = 0; i < LDS_WORD; ++i) {
       if ((pending->writes[i] & (next->reads[i] | next->writes[i])) ||
           (pending->reads[i] & next->writes[i]))
          return true;
    }
-   return false;
+
+   /* An LDS hazard needs overlapping regions and possible byte positions.
+    * Check read/write directions separately so a neighboring read cannot
+    * make the pending writes appear to cover those byte positions too. */
+   return ((pending->writes[LDS_WORD] & next->reads[LDS_WORD]) &&
+           (pending->writes[LDS_BYTES] & next->reads[LDS_BYTES])) ||
+          ((pending->writes[LDS_WORD] & next->writes[LDS_WORD]) &&
+           (pending->writes[LDS_BYTES] & next->writes[LDS_BYTES])) ||
+          ((pending->reads[LDS_WORD] & next->writes[LDS_WORD]) &&
+           (pending->reads[LDS_BYTES] & next->writes[LDS_BYTES]));
 }
 
 static void

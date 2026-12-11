@@ -7518,8 +7518,10 @@ test_bounded_shared_waits(void)
    const struct {
       unsigned offset, bytes;
       bool wait;
+      uint16_t byte_mask;
    } cases[] = {
       {32, 4, false}, {28, 4, true}, {16, 4, true}, {0, 0, true}, {UINT32_MAX, 4, true},
+      {16, 128, false, 0x00f0}, {16, 128, true, 0x000f},
    };
    for (unsigned c = 0; c < ARRAY_SIZE(cases); ++c) {
       struct lco_program program;
@@ -7530,12 +7532,15 @@ test_bounded_shared_waits(void)
       expect(store, "issue a bounded shared store");
       store->lds_offset = 16;
       store->lds_bytes = 16;
+      if (cases[c].byte_mask)
+         store->lds_byte_mask = 0x000f;
       b = lco_builder_init(&program, lco_program_create_block(&program));
       struct lco_instr *load = lco_build_load_sm_b32(&b, lco_fixed(LCO_REG_VGPR, 3),
                                                      lco_fixed(LCO_REG_VGPR, 2));
       expect(load && lco_build_check(&b) && lco_build_exit(&b), "load after crossing a CFG edge");
       load->lds_offset = cases[c].offset;
       load->lds_bytes = cases[c].bytes;
+      load->lds_byte_mask = cases[c].byte_mask;
       char error[192] = {0};
       expect(lco_verify_hazard_waits(&program, error, sizeof(error)) == !cases[c].wait,
              "a pending store must cover every possibly overlapping load");

@@ -1260,6 +1260,57 @@ ctx->program->uses_ubo = true;
    return LCO_SUCCESS;
 }
 
+static bool
+lco_push_row_has_scalar_use(const nir_def *def)
+{
+   nir_foreach_use(use, def) {
+      const nir_instr *instr = nir_src_use_instr(use);
+      if (instr->type != nir_instr_type_alu)
+         continue;
+      const nir_alu_instr *alu = nir_instr_as_alu(instr);
+      const nir_alu_type base_type =
+         nir_alu_type_get_base_type(nir_op_infos[alu->op].output_type);
+      if (!alu->def.divergent && !nir_op_is_vec_or_mov(alu->op) &&
+          (base_type == nir_type_int || base_type == nir_type_uint ||
+           base_type == nir_type_bool))
+         return true;
+   }
+   return false;
+}
+
+static enum lco_status
+lco_select_uniform_compute_push_row(struct lco_isel_context *ctx,
+                                    nir_intrinsic_instr *intrinsic,
+                                    struct lco_index offset, uint32_t staging_offset,
+                                    char *error, size_t error_size)
+{
+   const struct lco_index root_lo = lco_fixed(LCO_REG_SGPR, LCO_ABI_CS_KERNARG_SGPR_LO);
+   const struct lco_index root_hi = lco_fixed(LCO_REG_SGPR, LCO_ABI_CS_KERNARG_SGPR_LO + 1);
+   const struct lco_index lo = lco_temp(ctx->program, LCO_REG_SGPR);
+   const struct lco_index hi = lco_temp(ctx->program, LCO_REG_SGPR);
+   const struct lco_index pair_lo = lco_temp(ctx->program, LCO_REG_SGPR);
+   const struct lco_index pair_hi = lco_temp(ctx->program, LCO_REG_SGPR);
+   struct lco_isel_value value = {.num_components = 4, .bit_size = 32};
+   for (unsigned i = 0; i < 4; ++i)
+      value.components[i] = lco_temp(ctx->program, LCO_REG_SGPR);
+
+   if (!lco_build_s_add_u32(&ctx->builder, lo, root_lo, offset) ||
+       !lco_build_s_cmp_lt_u32(&ctx->builder, lco_scc(), lo, root_lo) ||
+       !lco_build_s_addc_u32(&ctx->builder, hi, root_hi, lco_constant(0), lco_scc()) ||
+       !lco_build_p_parallelcopy_s2(&ctx->builder, pair_lo, pair_hi, lo, hi) ||
+       !lco_build_load_s_flat_w4(&ctx->builder, value.components[0], value.components[1],
+                                value.components[2], value.components[3], pair_lo,
+                                pair_hi, lco_constant(staging_offset)))
+      return lco_isel_error(error, error_size, lco_builder_failure(ctx),
+                            "failed to build a uniform compute push-constant row");
+
+   if (!lco_set_ssa(ctx, &intrinsic->def, value))
+      return lco_isel_error(error, error_size, LCO_ERROR_INVALID_IR,
+                            "invalid uniform compute push-constant SSA definition");
+   ctx->program->uses_ubo = true;
+   return LCO_SUCCESS;
+}
+
 enum lco_status
 lco_select_load_push_constant(struct lco_isel_context *ctx,
                               nir_intrinsic_instr *intrinsic, char *error,
@@ -1306,12 +1357,8 @@ lco_select_load_push_constant(struct lco_isel_context *ctx,
       compute_staged ? LCO_ABI_CS_KERNARG_SGPR_LO : LCO_ABI_CONST_ROOT_LO;
    if (compute_staged) {
       if (dynamic_offset) {
-         /* Compute has no four-dword buffer descriptor: its push constants
-          * live at a driver-chosen offset inside the kernarg buffer, reached
-          * through the bare pointer in s[6:7].  Form the absolute address
-          * (kernarg pointer + staging offset + base offset + dynamic offset)
-          * and use the same flat scalar loads the SSBO paths use, with a
-          * scalar zero base pair. */
+         /* Compute push constants use the kernarg pointer in s[6:7]. Keep
+          * an aligned uniform row scalar when later ALU can use it there. */
          struct lco_isel_value dynamic_value;
          if (!lco_get_ssa(ctx, intrinsic->src[0].ssa, &dynamic_value) ||
              dynamic_value.num_components != 1 ||
@@ -1320,13 +1367,20 @@ lco_select_load_push_constant(struct lco_isel_context *ctx,
                error, error_size, LCO_ERROR_UNSUPPORTED,
                "dynamic push-constant offset must be scalar 32-bit SSA");
          }
+         const uint32_t staging_offset = push_base + base_offset;
+         if (!wide && components == 4 && !(staging_offset & 15) &&
+             staging_offset <= 0xfffff && nir_intrinsic_align(intrinsic) >= 16 &&
+             nir_intrinsic_range(intrinsic) && declared_end <= LCO_ABI_PUSH_CONSTANT_MAX &&
+             lco_is_sgpr_value(dynamic_value.components[0]) &&
+             lco_push_row_has_scalar_use(&intrinsic->def)) {
+            return lco_select_uniform_compute_push_row(
+               ctx, intrinsic, dynamic_value.components[0], staging_offset, error, error_size);
+         }
          struct lco_index offset_index;
          enum lco_status offset_status = lco_materialize_vgpr(
             ctx, dynamic_value.components[0], &offset_index, error, error_size);
          if (offset_status != LCO_SUCCESS)
             return offset_status;
-         const uint32_t staging_offset =
-            ctx->options->abi.cs_push_constant_offset + base_offset;
          if (staging_offset) {
             struct lco_index adjusted = lco_temp(ctx->program, LCO_REG_VGPR);
             if (!lco_build_v_add_imm_u32(&ctx->builder, adjusted, offset_index,
@@ -1366,6 +1420,9 @@ lco_select_load_push_constant(struct lco_isel_context *ctx,
          };
          const unsigned dynamic_dwords = wide ? 2 : components;
          struct lco_index dynamic_regs[4];
+         if (dynamic_dwords > ARRAY_SIZE(dynamic_regs))
+            return lco_isel_error(error, error_size, LCO_ERROR_UNSUPPORTED,
+                                  "dynamic push-constant load exceeds a vector row");
          for (unsigned i = 0; i < dynamic_dwords; ++i)
             dynamic_regs[i] = lco_temp(ctx->program, LCO_REG_VGPR);
          if (!lco_build_global_load_group(ctx, dynamic_regs, dynamic_dwords,
@@ -2307,6 +2364,15 @@ lco_mark_shared_access(const struct lco_isel_context *ctx,
        * wait model. */
       access->lds_offset = 0;
       access->lds_bytes = ctx->nir->info.shared_size;
+      /* An aligned dynamic vector may touch any row, but each piece of it
+       * has fixed byte positions within the row in every invocation. */
+      if (!atomic && nir_intrinsic_align_mul(intrinsic) >= 16 &&
+          nir_intrinsic_base(intrinsic) % 16 == 0) {
+         const unsigned first = nir_intrinsic_align_offset(intrinsic) +
+                                component * element_bytes;
+         for (unsigned i = 0; i < width * element_bytes; ++i)
+            access->lds_byte_mask |= BITFIELD_BIT((first + i) % 16);
+      }
    }
 }
 

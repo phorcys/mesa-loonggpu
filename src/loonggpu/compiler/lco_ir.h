@@ -164,6 +164,9 @@ struct lco_instr {
    /* Workgroup-relative byte interval touched across all invocations.
     * Zero size denotes an unknown address. */
    uint32_t lds_offset, lds_bytes;
+   /* Possible byte positions modulo 16 across all invocations. Zero leaves
+    * all positions possible. */
+   uint16_t lds_byte_mask;
    /* One-based position in the logical block for optional allocation replay.
     * Zero identifies an instruction inserted during predicate placement. */
    uint32_t mask_origin;

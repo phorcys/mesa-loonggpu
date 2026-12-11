@@ -977,7 +977,11 @@ lco_lower_scratch_intrinsics(nir_shader *nir)
 
    bool progress = false;
    nir_foreach_block_safe(block, impl) {
+      nir_src previous_offset = {0};
+      nir_def *previous_address = NULL;
+      unsigned distance = 0;
       nir_foreach_instr_safe(instr, block) {
+         ++distance;
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
@@ -986,12 +990,24 @@ lco_lower_scratch_intrinsics(nir_shader *nir)
             continue;
 
          const bool is_load = intrin->intrinsic == nir_intrinsic_load_scratch;
-         nir_def *offset = is_load ? intrin->src[0].ssa : intrin->src[1].ssa;
+         const nir_src offset = intrin->src[is_load ? 0 : 1];
          nir_def *stored = is_load ? NULL : intrin->src[0].ssa;
 
          b.cursor = nir_before_instr(instr);
-         nir_def *byte = nir_iadd(&b, offset, index_scaled);
-         nir_def *address = nir_iadd(&b, base, nir_u2u64(&b, byte));
+         /* Reuse a nearby address within one block. Keep the tuple's live
+          * range short, especially when this is a register-spill retry. */
+         const bool reuse = previous_address && distance <= 8 &&
+            (offset.ssa == previous_offset.ssa ||
+             (nir_src_is_const(offset) && nir_src_is_const(previous_offset) &&
+              nir_src_as_uint(offset) == nir_src_as_uint(previous_offset)));
+         nir_def *address = previous_address;
+         if (!reuse) {
+            nir_def *byte = nir_iadd(&b, offset.ssa, index_scaled);
+            address = nir_iadd(&b, base, nir_u2u64(&b, byte));
+            previous_address = address;
+            previous_offset = offset;
+            distance = 0;
+         }
 
          const unsigned align_mul = nir_intrinsic_align_mul(intrin);
          const unsigned align_offset = nir_intrinsic_align_offset(intrin);

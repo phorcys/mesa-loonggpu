@@ -368,35 +368,28 @@ lco_build_robust_buffer_access_valid(
    }
 
    const uint32_t tail = imm_offset + access_size - 1;
-   const bool constant_address = address.kind == LCO_INDEX_CONSTANT;
-   struct lco_index last = address;
-   struct lco_index carry_value = lco_constant(0);
-   if (constant_address) {
+   struct lco_index first = address;
+   struct lco_index limit = descriptor[2];
+   if (address.kind == LCO_INDEX_CONSTANT) {
       if (address.value > UINT32_MAX - tail) {
          *valid_out = lco_constant(0);
          return LCO_SUCCESS;
       }
       enum lco_status status = lco_materialize_vgpr(
-         ctx, lco_constant(address.value + tail), &last, error, error_size);
+         ctx, lco_constant(address.value + tail), &first, error, error_size);
       if (status != LCO_SUCCESS)
          return status;
    } else if (tail) {
-      struct lco_index tail_value;
-      enum lco_status status = lco_materialize_vgpr(
-         ctx, lco_constant(tail), &tail_value, error, error_size);
-      if (status != LCO_SUCCESS)
-         return status;
-
-      last = lco_temp(ctx->program, LCO_REG_VGPR);
-      const struct lco_index carry =
-         lco_temp(ctx->program, LCO_REG_LANE_MASK);
-      carry_value = lco_temp(ctx->program, LCO_REG_VGPR);
-      if (!lco_build_v_add_u32(&ctx->builder, last, carry, address,
-                               tail_value) ||
-          !lco_build_v_select_b32(&ctx->builder, carry_value,
-                                  lco_constant(1), lco_constant(0), carry)) {
+      /* address + tail < size is equivalent to address < max(size, tail) - tail
+       * in unsigned arithmetic with no end-address wrap. The limit is uniform
+       * and becomes zero when the descriptor is too short. */
+      const struct lco_index size = lco_temp(ctx->program, LCO_REG_SGPR);
+      limit = lco_temp(ctx->program, LCO_REG_SGPR);
+      if (!lco_build_s_max_imm_u32(&ctx->builder, size, descriptor[2],
+                                   lco_constant(tail)) ||
+          !lco_build_s_sub_imm_u32(&ctx->builder, limit, size, lco_constant(tail))) {
          return lco_isel_error(error, error_size, lco_builder_failure(ctx),
-                               "failed to build robust buffer end address");
+                               "failed to compute the robust buffer address limit");
       }
    }
 
@@ -404,7 +397,7 @@ lco_build_robust_buffer_access_valid(
       lco_temp(ctx->program, LCO_REG_LANE_MASK);
    const struct lco_index within_value =
       lco_temp(ctx->program, LCO_REG_VGPR);
-   if (!lco_build_v_cmp_lt_u32(&ctx->builder, within, last, descriptor[2]) ||
+   if (!lco_build_v_cmp_lt_u32(&ctx->builder, within, first, limit) ||
        !lco_build_v_select_b32(&ctx->builder, within_value,
                                lco_constant(1), lco_constant(0), within)) {
       return lco_isel_error(error, error_size, lco_builder_failure(ctx),
@@ -412,17 +405,6 @@ lco_build_robust_buffer_access_valid(
    }
 
    *valid_out = within_value;
-   if (tail && !constant_address) {
-      const struct lco_index no_carry =
-         lco_temp(ctx->program, LCO_REG_VGPR);
-      *valid_out = lco_temp(ctx->program, LCO_REG_VGPR);
-      if (!lco_build_v_not_b32(&ctx->builder, no_carry, carry_value) ||
-          !lco_build_v_and_b32(&ctx->builder, *valid_out, within_value,
-                               no_carry)) {
-         return lco_isel_error(error, error_size, lco_builder_failure(ctx),
-                               "failed to reject a wrapped buffer byte range");
-      }
-   }
    return LCO_SUCCESS;
 }
 
@@ -480,16 +462,9 @@ lco_build_robust_buffer_load(struct lco_isel_context *ctx,
       if (status != LCO_SUCCESS)
          return status;
    } else if (imm_offset) {
-      struct lco_index offset;
-      status = lco_materialize_vgpr(ctx, lco_constant(imm_offset), &offset,
-                                    error, error_size);
-      if (status != LCO_SUCCESS)
-         return status;
       effective_address = lco_temp(ctx->program, LCO_REG_VGPR);
-      const struct lco_index unused_carry =
-         lco_temp(ctx->program, LCO_REG_LANE_MASK);
-      if (!lco_build_v_add_u32(&ctx->builder, effective_address,
-                               unused_carry, address, offset)) {
+      if (!lco_build_v_add_imm_u32(&ctx->builder, effective_address, address,
+                                   lco_constant(imm_offset))) {
          return lco_isel_error(error, error_size, lco_builder_failure(ctx),
                                "failed to fold a robust buffer load offset");
       }
