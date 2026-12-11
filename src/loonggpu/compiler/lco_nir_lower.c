@@ -1230,6 +1230,24 @@ lco_normalize_txd_gradients(nir_builder *b, nir_instr *instr, void *data)
        ddx->num_components < 1 || ddx->num_components > 3)
       return false;
 
+   /* When the nonzero entries of the Jacobian are confined to one
+    * derivative vector, the column norm cannot exceed that vector's
+    * norm. The same holds with at most one entry in each column. */
+   bool x_nonzero = false, y_nonzero = false, shared_axis = false;
+   for (unsigned i = 0; i < ddx->num_components; ++i) {
+      const nir_scalar x = nir_scalar_resolved(ddx, i);
+      const nir_scalar y = nir_scalar_resolved(ddy, i);
+      const bool has_x = !nir_scalar_is_const(x) || nir_scalar_as_float(x) != 0.0;
+      const bool has_y = !nir_scalar_is_const(y) || nir_scalar_as_float(y) != 0.0;
+      x_nonzero |= has_x;
+      y_nonzero |= has_y;
+      shared_axis |= has_x && has_y;
+   }
+   if (!x_nonzero || !y_nonzero || !shared_axis) {
+      tex->backend_flags |= LCO_TEX_BACKEND_GRADIENT_NORMALIZED;
+      return true;
+   }
+
    b->cursor = nir_before_instr(instr);
    nir_def *texel_scale;
    if (tex->sampler_dim == GLSL_SAMPLER_DIM_RECT) {
@@ -1256,21 +1274,24 @@ lco_normalize_txd_gradients(nir_builder *b, nir_instr *instr, void *data)
    nir_def *desired_sq =
       nir_fmax_raw_pco(b, nir_fdot(b, scaled_ddx, scaled_ddx),
                        nir_fdot(b, scaled_ddy, scaled_ddy));
-   nir_def *hardware_sq = desired_sq;
+   nir_def *column_max_sq = NULL;
    for (unsigned i = 0; i < ddx->num_components; ++i) {
       nir_def *dx = nir_channel(b, scaled_ddx, i);
       nir_def *dy = nir_channel(b, scaled_ddy, i);
       nir_def *column_sq =
          nir_fadd(b, nir_fmul(b, dx, dx), nir_fmul(b, dy, dy));
-      hardware_sq = nir_fmax_raw_pco(b, hardware_sq, column_sq);
+      column_max_sq = column_max_sq
+         ? nir_fmax_raw_pco(b, column_max_sq, column_sq) : column_sq;
    }
 
-   nir_def *needs_scale = nir_flt(b, desired_sq, hardware_sq);
-   nir_def *safe_hardware_sq =
-      nir_bcsel(b, needs_scale, hardware_sq, nir_imm_float(b, 1.0f));
+   /* The hardware metric is max(desired_sq, column_max_sq). Its value
+    * differs from the desired metric only when the column norm is greater.
+    * In that case the denominator is positive and equals the hardware
+    * metric. The ordered comparison also keeps NaNs on the native path. */
+   nir_def *needs_scale = nir_flt(b, desired_sq, column_max_sq);
    nir_def *scale = nir_bcsel(
       b, needs_scale,
-      nir_fsqrt(b, nir_fdiv(b, desired_sq, safe_hardware_sq)),
+      nir_fsqrt(b, nir_fdiv(b, desired_sq, column_max_sq)),
       nir_imm_float(b, 1.0f));
    nir_src_rewrite(&tex->src[ddx_index].src, nir_fmul(b, ddx, scale));
    nir_src_rewrite(&tex->src[ddy_index].src, nir_fmul(b, ddy, scale));

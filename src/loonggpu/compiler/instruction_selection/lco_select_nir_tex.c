@@ -503,6 +503,18 @@ lco_tex_emit_access(struct lco_isel_context *ctx, nir_tex_instr *tex,
               &ctx->builder, result_regs[0], result_regs[1], result_regs[2],
               result_regs[3], packed_coord[0], packed_coord[1],
               packed_coord[2], packed_coord[3], image[0], sampler[0]);
+   else if (lco_tex_has_2d_gradient_tuple(tex, ti))
+      built = ti->offset_index >= 0
+         ? lco_build_samp_d_o_w7(
+              &ctx->builder, result_regs[0], result_regs[1], result_regs[2],
+              result_regs[3], packed_coord[0], packed_coord[1],
+              packed_coord[2], packed_coord[3], packed_coord[4],
+              packed_coord[5], packed_coord[6], image[0], sampler[0])
+         : lco_build_samp_d_w6(
+              &ctx->builder, result_regs[0], result_regs[1], result_regs[2],
+              result_regs[3], packed_coord[0], packed_coord[1],
+              packed_coord[2], packed_coord[3], packed_coord[4],
+              packed_coord[5], image[0], sampler[0]);
    else if (ti->explicit_gradient)
       built = ti->offset_index >= 0
          ? (ti->expected_coords == 3 && !tex->is_array

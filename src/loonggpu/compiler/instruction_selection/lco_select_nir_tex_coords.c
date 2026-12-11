@@ -1001,7 +1001,9 @@ lco_tex_build_coordinates(struct lco_isel_context *ctx, nir_tex_instr *tex,
          (ti->offset_index >= 0 && ti->shadow_array_sample &&
           tex->sampler_dim == GLSL_SAMPLER_DIM_1D);
       unsigned copy_width = 0;
-      if (use_copy10)
+      if (lco_tex_has_2d_gradient_tuple(tex, ti))
+         copy_width = ti->offset_index >= 0 ? 7 : 6;
+      else if (use_copy10)
          copy_width = 10;
       else if (use_copy8)
          copy_width = 8;

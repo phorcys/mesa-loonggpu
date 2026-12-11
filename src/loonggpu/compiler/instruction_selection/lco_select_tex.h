@@ -26,6 +26,15 @@ struct lco_tex_info {
         shadow_bias_offset_sample, shadow_array_sample;
 };
 
+static inline bool
+lco_tex_has_2d_gradient_tuple(const nir_tex_instr *tex,
+                              const struct lco_tex_info *ti)
+{
+   return ti->explicit_gradient && !tex->is_array &&
+      (tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
+       tex->sampler_dim == GLSL_SAMPLER_DIM_RECT);
+}
+
 /* Descriptor/query side: validation, packed offsets, level/size queries and
  * the image/sampler descriptor loads. */
 enum lco_status

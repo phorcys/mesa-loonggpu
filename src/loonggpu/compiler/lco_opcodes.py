@@ -735,11 +735,14 @@ op("p_parallelcopy5", defs=(VGPR,) * 5,
    srcs=(VOP_SOURCE_OR_CONSTANT,) * 5,
    pseudo=True, can_eliminate=True, def_group_size=5,
    def_group_alignment=4, is_value_copy=True, is_parallel_copy=True)
-# Six-slot materialization for the 1D array shadow gradient+offset tuple
-# {offset, compare, ddx, ddy, x, layer}.
+# Six slots for a 2D gradient or a 1D array shadow gradient with offset.
 op("p_parallelcopy6", defs=(VGPR,) * 6,
    srcs=(VOP_SOURCE_OR_CONSTANT,) * 6,
    pseudo=True, can_eliminate=True, def_group_size=6,
+   is_value_copy=True, is_parallel_copy=True)
+op("p_parallelcopy7", defs=(VGPR,) * 7,
+   srcs=(VOP_SOURCE_OR_CONSTANT,) * 7,
+   pseudo=True, can_eliminate=True, def_group_size=7,
    is_value_copy=True, is_parallel_copy=True)
 op("p_parallelcopy8", defs=(VGPR,) * 8,
    srcs=(VOP_SOURCE_OR_CONSTANT,) * 8,
@@ -1464,17 +1467,25 @@ machine_op("samp_c", defs=(VGPR,) * 4,
            src_group_size=3)
 # LG200 explicit-gradient sampling consumes a target-dependent consecutive
 # address tuple: ddx, then ddy, then normalized coordinates.  The hardware
-# reads 3/6/9 VGPRs for 1D/2D/3D; LCO pads the common IR tuple to nine.
+# reads 3/6/9 VGPRs for 1D/2D/3D. Keep the unpadded 2D tuple distinct.
 machine_op("samp_d", defs=(VGPR,) * 4,
            srcs=(VGPR,) * 9 + (SGPR, SGPR), format="samp_d",
            def_group_size=4, def_group_alignment=4,
            src_group_size=9)
+op("samp_d_w6", machine="samp_d", defs=(VGPR,) * 4,
+   srcs=(VGPR,) * 6 + (SGPR, SGPR), format="samp_d",
+   def_group_size=4, def_group_alignment=4,
+   src_group_size=6)
 # The 2D gradient-offset form prepends the packed offset to the effective
 # seven-value tuple: {offset, ddx.xy, ddy.xy, coord.xy}.
 machine_op("samp_d_o", defs=(VGPR,) * 4,
            srcs=(VGPR,) * 9 + (SGPR, SGPR), format="samp_d",
            def_group_size=4, def_group_alignment=4,
            src_group_size=9)
+op("samp_d_o_w7", machine="samp_d_o", defs=(VGPR,) * 4,
+   srcs=(VGPR,) * 7 + (SGPR, SGPR), format="samp_d",
+   def_group_size=4, def_group_alignment=4,
+   src_group_size=7)
 # textureGradOffset(sampler3D, coord, ddx, ddy, ivec3(1,-2,1)) emits
 #   v0 = 0x00013e01 (packed offset)  v1-v3 = ddx  v4-v6 = ddy  v7-v9 = coord
 #   samp_d_o p0, v0-v3, v0-v9, s16-s23, s4-s7, dmask:1111
