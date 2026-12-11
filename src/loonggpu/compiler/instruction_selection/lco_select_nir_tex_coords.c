@@ -575,25 +575,7 @@ lco_ms_remap_sample_index(struct lco_isel_context *ctx, struct lco_index sample,
    if (status != LCO_SUCCESS)
       return status;
 
-   /* out = slot of whichever in-range value the lane holds. */
-   struct lco_index mapped = index;
-   for (unsigned value = 0; value < 4; value++) {
-      const unsigned slot = lco_vulkan_sample_slot(value);
-      if (slot == value)
-         continue;
-      const struct lco_index mask = lco_temp(ctx->program, LCO_REG_LANE_MASK);
-      const struct lco_index selected = lco_temp(ctx->program, LCO_REG_VGPR);
-      if (!lco_build_v_cmp_eq_i32(&ctx->builder, mask, index,
-                                  lco_constant(value)) ||
-          !lco_build_v_select_b32(&ctx->builder, selected, lco_constant(slot),
-                                  mapped, mask)) {
-         return lco_isel_error(error, error_size, lco_builder_failure(ctx),
-                               "failed to remap a multisample index");
-      }
-      mapped = selected;
-   }
-   *result = mapped;
-   return LCO_SUCCESS;
+   return lco_remap_vulkan_sample(ctx, index, false, result, error, error_size);
 }
 
 /* Pack the coordinate tuple for one texture operation.  It reads the

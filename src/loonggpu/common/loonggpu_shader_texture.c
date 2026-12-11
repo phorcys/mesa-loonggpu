@@ -322,10 +322,15 @@ lower_gather(nir_builder *b, nir_tex_instr *tex, void *data)
    return true;
 }
 
+struct storage_image_location {
+   nir_def *column, *row, *pitch, *tiled, *slice_offset, *sample_slot;
+   nir_def *in_bounds;
+};
+
 static void
-storage_image_address(nir_builder *b, nir_intrinsic_instr *image, nir_def *handle,
-                      nir_block *metadata, enum gl_access_qualifier access, unsigned block_size,
-                      nir_def *extent, nir_def **offset_out, nir_def **in_bounds_out)
+storage_image_location(nir_builder *b, nir_intrinsic_instr *image, nir_def *handle,
+                       nir_block *metadata, enum gl_access_qualifier access,
+                       nir_def *extent, struct storage_image_location *location)
 {
    const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(image);
    const bool one_dimensional = dim == GLSL_SAMPLER_DIM_1D;
@@ -354,40 +359,53 @@ storage_image_address(nir_builder *b, nir_intrinsic_instr *image, nir_def *handl
    nir_def *x = nir_channel(b, image->src[1].ssa, 0);
    nir_def *y = one_dimensional ? nir_imm_int(b, 0) :
                                  nir_channel(b, image->src[1].ssa, 1);
-   nir_def *pitch = nir_iand_imm(b, layout, BITFIELD_MASK(LOONGGPU_STORAGE_IMAGE_PITCH_BITS));
-   nir_def *in_bounds = nir_iand(b, nir_ult(b, x, width), nir_ult(b, y, height));
-   nir_def *offset = nir_iadd(b, nir_imul(b, y, pitch), nir_imul_imm(b, x, block_size));
-   /* Match the 4x4 Morton layout used by buffer/image copies and sampling. */
-   nir_def *tile_pitch = nir_iand_imm(b, pitch, ~(4 * block_size - 1));
-   nir_def *tile_row = nir_imul(b, nir_ushr_imm(b, y, 2), nir_ishl_imm(b, tile_pitch, 2));
-   nir_def *tile_column = nir_imul_imm(b, nir_ushr_imm(b, x, 2), 16 * block_size);
+   location->pitch = nir_iand_imm(b, layout, BITFIELD_MASK(LOONGGPU_STORAGE_IMAGE_PITCH_BITS));
+   location->in_bounds = nir_iand(b, nir_ult(b, x, width), nir_ult(b, y, height));
+   /* In a 4x4 Morton tile, the row is rounded down to a multiple of
+    * four and the column is the tile's texel index plus its Morton index.
+    * Choose those coordinates before scaling to bytes. */
    nir_def *intra = nir_ior(b, nir_ishl_imm(b, nir_iand_imm(b, y, 2), 2),
                           nir_ishl_imm(b, nir_iand_imm(b, x, 2), 1));
    intra = nir_ior(b, intra, nir_ior(b, nir_ishl_imm(b, nir_iand_imm(b, y, 1), 1),
                                    nir_iand_imm(b, x, 1)));
-   nir_def *tiled_offset = nir_iadd(b, nir_iadd(b, tile_row, tile_column),
-                                   nir_imul_imm(b, intra, block_size));
-   nir_def *tiled = nir_ine_imm(b, nir_iand_imm(b, extent, LOONGGPU_STORAGE_IMAGE_TILED_BIT), 0);
-   offset = nir_bcsel(b, tiled, tiled_offset, offset);
+   location->tiled = dim == GLSL_SAMPLER_DIM_MS ? nir_imm_true(b) :
+      nir_test_mask(b, extent, LOONGGPU_STORAGE_IMAGE_TILED_BIT);
+   nir_def *tile_column = nir_ior(b, nir_ishl_imm(b, nir_iand_imm(b, x, ~3u), 2), intra);
+   location->column = nir_bcsel(b, location->tiled, tile_column, x);
+   location->row = nir_bcsel(b, location->tiled, nir_iand_imm(b, y, ~3u), y);
    if (dim == GLSL_SAMPLER_DIM_MS) {
       /* Four hardware slots are contiguous within each tiled texel. */
       nir_def *sample = image->src[2].ssa;
-      nir_def *slot = nir_imm_int(b, lco_vulkan_sample_slot(0));
-      for (unsigned i = 1; i < 4; i++)
-         slot = nir_bcsel(b, nir_ieq_imm(b, sample, i),
-                          nir_imm_int(b, lco_vulkan_sample_slot(i)), slot);
-      offset = nir_iadd(b, nir_imul_imm(b, tiled_offset, 4), nir_imul_imm(b, slot, block_size));
-      in_bounds = nir_iand(b, in_bounds, nir_ult_imm(b, sample, 4));
+      unsigned slots = 0;
+      for (unsigned i = 0; i < 4; i++)
+         slots |= lco_vulkan_sample_slot(i) << (2 * i);
+      location->sample_slot = nir_ubfe(b, nir_imm_int(b, slots),
+                                     nir_ishl_imm(b, sample, 1), nir_imm_int(b, 2));
+      location->in_bounds = nir_iand(b, location->in_bounds, nir_ult_imm(b, sample, 4));
    }
    if (has_slice) {
       nir_def *layer = nir_channel(b, image->src[1].ssa, one_dimensional ? 1 : 2);
       nir_def *stride = load_storage_image_metadata(
          b, metadata, handle, LOONGGPU_STORAGE_IMAGE_SLICE_OFFSET, access);
-      in_bounds = nir_iand(b, in_bounds, nir_ult(b, layer, layers));
-      offset = nir_iadd(b, offset, nir_imul(b, layer, stride));
+      location->in_bounds = nir_iand(b, location->in_bounds, nir_ult(b, layer, layers));
+      location->slice_offset = nir_imul(b, layer, stride);
    }
-   *offset_out = offset;
-   *in_bounds_out = in_bounds;
+}
+
+static nir_def *
+storage_image_byte_offset(nir_builder *b, const struct storage_image_location *location,
+                          unsigned block_size)
+{
+   nir_def *pitch = nir_bcsel(b, location->tiled,
+      nir_iand_imm(b, location->pitch, ~(4 * block_size - 1)), location->pitch);
+   nir_def *offset = nir_iadd(b, nir_imul(b, location->row, pitch),
+                             nir_imul_imm(b, location->column, block_size));
+   if (location->sample_slot)
+      offset = nir_iadd(b, nir_ishl_imm(b, offset, 2),
+                       nir_imul_imm(b, location->sample_slot, block_size));
+   if (location->slice_offset)
+      offset = nir_iadd(b, offset, location->slice_offset);
+   return offset;
 }
 
 /* GPIPE's buffer atomics take both a scalar descriptor and a scalar
@@ -466,7 +484,8 @@ convert_storage_texel(nir_builder *b, bool load, nir_def *value, nir_def *index,
 
 static nir_def *
 lower_storage_image_access(nir_builder *b, nir_intrinsic_instr *image,
-                           nir_def *handle, nir_block *metadata, enum gl_access_qualifier access,
+                           nir_def *handle, const struct storage_image_location *location,
+                           enum gl_access_qualifier access,
                            nir_def *extent, nir_def *index, const enum pipe_format *formats,
                            unsigned first, unsigned end)
 {
@@ -480,8 +499,10 @@ lower_storage_image_access(nir_builder *b, nir_intrinsic_instr *image,
    nir_def *offset = NULL, *in_bounds = NULL;
 
    if (dim != GLSL_SAMPLER_DIM_BUF) {
-      storage_image_address(b, image, handle, metadata, access, block_size, extent,
-                            &offset, &in_bounds);
+      if (size)
+         return NULL; /* The metadata-only query was handled above. */
+      offset = storage_image_byte_offset(b, location, block_size);
+      in_bounds = location->in_bounds;
    } else {
       nir_def *count = nir_iand_imm(b, extent, BITFIELD_MASK(LOONGGPU_TEXEL_BUFFER_OFFSET_SHIFT));
       if (size)
@@ -663,6 +684,10 @@ lower_storage_image(nir_builder *b, nir_intrinsic_instr *image, void *data)
    }
    nir_def *extent = load_storage_image_metadata(
       b, metadata, handle, LOONGGPU_STORAGE_IMAGE_EXTENT_OFFSET, access);
+   struct storage_image_location location = {0};
+   if (nir_intrinsic_image_dim(image) != GLSL_SAMPLER_DIM_BUF)
+      storage_image_location(b, image, handle, unformatted ? NULL : metadata,
+                             access, extent, &location);
    nir_def *result = NULL;
    if (unformatted) {
       const enum glsl_base_type result_type = glsl_get_sampler_result_type(deref->type);
@@ -681,7 +706,7 @@ lower_storage_image(nir_builder *b, nir_intrinsic_instr *image, void *data)
                 util_format_get_blocksize(formats[end]) == bytes)
             end++;
          nir_push_if(b, nir_ult_imm(b, nir_iadd_imm(b, index, -(int)first), end - first));
-         nir_def *value = lower_storage_image_access(b, image, handle, NULL, access,
+         nir_def *value = lower_storage_image_access(b, image, handle, &location, access,
                                                      extent, index, formats, first, end);
          nir_pop_if(b, NULL);
          if (load)
@@ -689,7 +714,7 @@ lower_storage_image(nir_builder *b, nir_intrinsic_instr *image, void *data)
          first = end;
       }
    } else {
-      result = lower_storage_image_access(b, image, handle, metadata, access,
+      result = lower_storage_image_access(b, image, handle, &location, access,
                                           extent, NULL, &format, 0, 1);
    }
    if (group_view) {

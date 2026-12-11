@@ -5,6 +5,36 @@
 
 #include "lco_instruction_selection.h"
 
+enum lco_status
+lco_remap_vulkan_sample(struct lco_isel_context *ctx, struct lco_index index,
+                        bool from_slot, struct lco_index *result,
+                        char *error, size_t error_size)
+{
+   unsigned table = 0;
+   for (unsigned sample = 0; sample < 4; ++sample) {
+      const unsigned slot = lco_vulkan_sample_slot(sample);
+      table |= from_slot ? sample << (2 * slot) : slot << (2 * sample);
+   }
+   struct lco_index packed;
+   const enum lco_status status =
+      lco_prepare_vop_source(ctx, lco_constant(table), &packed, error, error_size);
+   if (status != LCO_SUCCESS)
+      return status;
+
+   const struct lco_index shift = lco_temp(ctx->program, LCO_REG_VGPR);
+   const struct lco_index mapped = lco_temp(ctx->program, LCO_REG_VGPR);
+   const struct lco_index valid = lco_temp(ctx->program, LCO_REG_LANE_MASK);
+   *result = lco_temp(ctx->program, LCO_REG_VGPR);
+   /* Keep the original value outside the four defined slots. */
+   if (!lco_build_v_sll_b32(&ctx->builder, shift, index, lco_constant(1)) ||
+       !lco_build_v_bfe_u32(&ctx->builder, mapped, packed, shift, lco_constant(2)) ||
+       !lco_build_v_cmp_lt_u32(&ctx->builder, valid, index, lco_constant(4)) ||
+       !lco_build_v_select_b32(&ctx->builder, *result, mapped, index, valid))
+      return lco_isel_error(error, error_size, lco_builder_failure(ctx),
+                            "failed to remap the Vulkan sample index");
+   return LCO_SUCCESS;
+}
+
 
 enum lco_status
 lco_isel_error(char *error, size_t error_size, enum lco_status status,

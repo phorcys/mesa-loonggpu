@@ -988,6 +988,11 @@ lco_select_load_push_constant(struct lco_isel_context *ctx,
 
 
 enum lco_status
+lco_remap_vulkan_sample(struct lco_isel_context *ctx, struct lco_index index,
+                        bool from_slot, struct lco_index *result,
+                        char *error, size_t error_size);
+
+enum lco_status
 lco_select_load_sample_id(struct lco_isel_context *ctx,
                           nir_intrinsic_instr *intrinsic, char *error,
                           size_t error_size);

@@ -1880,35 +1880,6 @@ lco_select_load_frag_coord(struct lco_isel_context *ctx,
 }
 
 
-static enum lco_status
-lco_ms_sample_id_from_slot(struct lco_isel_context *ctx, struct lco_index slot,
-                           struct lco_index *result, char *error,
-                           size_t error_size)
-{
-   struct lco_index mapped = lco_temp(ctx->program, LCO_REG_VGPR);
-   if (!lco_build_v_mov_b32(&ctx->builder, mapped, slot)) {
-      return lco_isel_error(error, error_size, lco_builder_failure(ctx),
-                            "failed to copy the sample slot id");
-   }
-   for (unsigned sample = 0; sample < 4; sample++) {
-      const unsigned value = lco_vulkan_sample_slot(sample);
-      if (sample == value)
-         continue;
-      const struct lco_index mask = lco_temp(ctx->program, LCO_REG_LANE_MASK);
-      const struct lco_index selected = lco_temp(ctx->program, LCO_REG_VGPR);
-      if (!lco_build_v_cmp_eq_i32(&ctx->builder, mask, slot,
-                                  lco_constant(value)) ||
-          !lco_build_v_select_b32(&ctx->builder, selected,
-                                  lco_constant(sample), mapped, mask)) {
-         return lco_isel_error(error, error_size, lco_builder_failure(ctx),
-                               "failed to remap the sample id");
-      }
-      mapped = selected;
-   }
-   *result = mapped;
-   return LCO_SUCCESS;
-}
-
 enum lco_status
 lco_select_load_sample_id(struct lco_isel_context *ctx,
                           nir_intrinsic_instr *intrinsic, char *error,
@@ -1934,7 +1905,7 @@ lco_select_load_sample_id(struct lco_isel_context *ctx,
    struct lco_index id = slot;
    if (ctx->options && ctx->options->pipeline.multisample) {
       enum lco_status id_status =
-         lco_ms_sample_id_from_slot(ctx, slot, &id, error, error_size);
+         lco_remap_vulkan_sample(ctx, slot, true, &id, error, error_size);
       if (id_status != LCO_SUCCESS)
          return id_status;
    }
