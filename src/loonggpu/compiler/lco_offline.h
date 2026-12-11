@@ -12,14 +12,16 @@ enum lco_offline_option {
    LCO_OFFLINE_DESCRIPTOR_SLOTS = 1u << 0,
    LCO_OFFLINE_ROBUST_SSBO = 1u << 1,
    LCO_OFFLINE_LAYER_REPLAY = 1u << 2,
+   LCO_OFFLINE_NATIVE_IMPLICIT = 1u << 3,
 };
-#define LCO_OFFLINE_OPTIONS (LCO_OFFLINE_DESCRIPTOR_SLOTS | LCO_OFFLINE_ROBUST_SSBO | LCO_OFFLINE_LAYER_REPLAY)
+#define LCO_OFFLINE_OPTIONS (LCO_OFFLINE_DESCRIPTOR_SLOTS | LCO_OFFLINE_ROBUST_SSBO | LCO_OFFLINE_LAYER_REPLAY | LCO_OFFLINE_NATIVE_IMPLICIT)
 
 static inline struct lco_compile_options
 lco_offline_options(unsigned flags, bool legacy)
 {
    return (struct lco_compile_options){
       .validate_ir = true,
+      .native_implicit_gradients = flags & LCO_OFFLINE_NATIVE_IMPLICIT,
       .frontend.vulkan_descriptor_handles_are_indirect = true,
       .frontend.ssbo_descriptor_indices_are_slots = flags & LCO_OFFLINE_DESCRIPTOR_SLOTS,
       .frontend.ubo_descriptor_indices_are_slots = flags & LCO_OFFLINE_DESCRIPTOR_SLOTS,

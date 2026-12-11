@@ -2091,8 +2091,12 @@ lco_compile_program_inner(struct lco_program *program,
    }
    LCO_STAGE_TIME("pack");
 
-   if (options && options->dump_ir) {
+   if (options && options->dump_ir)
       lco_print_program(program, stderr);
+   if (options && (options->dump_ir || options->dump_asm)) {
+      if (options->dump_asm)
+         fprintf(stderr, "; %s (%zu instructions)\n",
+                 mesa_shader_stage_name(program->stage), out->instruction_count);
       size_t pc = 0;
       for (size_t b = 0; b < program->block_count; ++b) {
          const struct lco_block *block = program->blocks[b];
@@ -2102,11 +2106,14 @@ lco_compile_program_inner(struct lco_program *program,
                .inst_hi = out->code[pc * LCO_INSTRUCTION_DWORDS + 1],
             };
             enum lco_opcode op = block->instructions[i]->opcode;
-            fprintf(stderr, "   asm[%zu] ", pc);
+            if (!options->dump_asm || options->dump_ir)
+               fprintf(stderr, "   asm[%zu] ", pc);
             lco_disasm_packed(op, &word, stderr);
             fputc('\n', stderr);
          }
       }
+   }
+   if (options && options->dump_ir) {
       for (size_t i = 0; i < out->instruction_count; ++i)
          fprintf(stderr, "   code[%zu] = %08x %08x\n", i,
                  out->code[i * LCO_INSTRUCTION_DWORDS],

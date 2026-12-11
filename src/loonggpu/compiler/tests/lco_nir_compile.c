@@ -191,7 +191,7 @@ main(int argc, char **argv)
       enum lco_status status = LCO_SUCCESS;
       if (!listing)
          status = lco_preprocess_and_compile_nir(nir, &options, &binary);
-      else if (!lco_preprocess_nir(nir)) {
+      else if (!lco_preprocess_nir_gradients(nir, !options.native_implicit_gradients)) {
          status = LCO_ERROR_INVALID_IR;
          snprintf(binary.error, sizeof(binary.error), "NIR legalization did not converge");
       }

@@ -4271,7 +4271,8 @@ lco_compile_nir_request(nir_shader *nir, struct lco_work_budget *work,
    }
    lco_stats_nir_input(stats, nir, options);
    const enum lco_status status =
-      preprocess && nir && !lco_preprocess_nir(nir)
+      preprocess && nir &&
+      !lco_preprocess_nir_gradients(nir, !options || !options->native_implicit_gradients)
          ? lco_nir_fail(out, LCO_COMPILE_STAGE_PREPARE_NIR, LCO_ERROR_INVALID_IR, "NIR legalization did not converge")
          : lco_compile_shader_nir_inner(nir, work, out);
    lco_stats_end(stats, &allocations, stage, out);

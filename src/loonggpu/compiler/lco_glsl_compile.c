@@ -123,12 +123,31 @@ replay_compute_shape(const struct lco_program *program, void *data)
    replay->passed = true;
 }
 
+/* LCO_TRACE_NIR reports instruction counts at the GLSL-to-LCO boundaries. */
+static void
+trace_nir(const char *step, nir_shader *nir)
+{
+   if (!getenv("LCO_TRACE_NIR"))
+      return;
+   unsigned count = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block)
+            ++count;
+      }
+   }
+   fprintf(stderr, "trace %-22s %u instructions\n", step, count);
+}
+
 int
 main(int argc, char **argv)
 {
    static const char usage[] =
       "usage: lco_glsl_compile [--stats-json|--stats-json-memory|--coverage-json|"
-      "--replay-compute-shape|--replay-compute-wave] [--version N] <shader>...\n";
+      "--replay-compute-shape|--replay-compute-wave] [--asm]"
+      " [--native-implicit] [--version N] <shader>...\n\n"
+      "  --asm               print the final encoded LG200 instructions to stderr\n"
+      "  --native-implicit   retain native implicit samples for offline comparison\n";
    if (argc < 2) {
       fputs(usage, stderr);
       return 2;
@@ -149,6 +168,12 @@ main(int argc, char **argv)
    const bool replay = wave || !strcmp(argv[first_file], "--replay-compute-shape");
    if ((replay || stats_json) && ++first_file == argc)
       return 2;
+   const bool dump_asm = !strcmp(argv[first_file], "--asm");
+   if (dump_asm && ++first_file == argc)
+      return 2;
+   const bool native_implicit = !strcmp(argv[first_file], "--native-implicit");
+   if (native_implicit && ++first_file == argc)
+      return 2;
    if (strcmp(argv[first_file], "--version") == 0) {
       /* Without a file the option itself used to be compiled as one. */
       if (argc - first_file < 3) {
@@ -163,10 +188,22 @@ main(int argc, char **argv)
    struct gl_shader_program *program =
       standalone_compile_shader(&options, argc - first_file,
                                 &argv[first_file], &local_ctx);
-   if (!program || program->data->LinkStatus != LINKING_SUCCESS) {
+   bool linked = program && program->data->LinkStatus == LINKING_SUCCESS;
+   for (unsigned i = 0; linked && i < program->NumShaders; ++i)
+      linked = program->Shaders[i]->CompileStatus != COMPILE_FAILURE;
+   if (!linked) {
       if (program)
          standalone_compiler_cleanup(program, &local_ctx);
       fprintf(stderr, "GLSL compile/link failed\n");
+      return 3;
+   }
+
+   /* Also check for linker error diagnostics if link status was overwritten. */
+   const char *log = program->data->InfoLog;
+   if (log && (strncmp(log, "error: ", 7) == 0 || strstr(log, "\nerror: "))) {
+      fprintf(stderr, "GLSL compile recorded errors:\n%s\n",
+              log);
+      standalone_compiler_cleanup(program, &local_ctx);
       return 3;
    }
 
@@ -177,8 +214,11 @@ main(int argc, char **argv)
       flags |= LCO_OFFLINE_ROBUST_SSBO;
    if (lco_env_flag("LCO_GS_LAYER_FILTER"))
       flags |= LCO_OFFLINE_LAYER_REPLAY;
+   if (native_implicit)
+      flags |= LCO_OFFLINE_NATIVE_IMPLICIT;
    struct lco_compile_options lco_options = lco_offline_options(flags, false);
-   lco_options.dump_ir = lco_debug_enabled(LCO_DEBUG_IR);
+   lco_options.dump_ir = !dump_asm && lco_debug_enabled(LCO_DEBUG_IR);
+   lco_options.dump_asm = dump_asm;
    int failures = 0;
    unsigned stages_seen = 0;
    for (unsigned stage = 0; stage < MESA_SHADER_STAGES; ++stage) {
@@ -188,6 +228,7 @@ main(int argc, char **argv)
       ++stages_seen;
 
       nir_shader *nir = shader->Program->nir;
+      trace_nir("from-frontend", nir);
       nir->options = lco_get_nir_options(stage);
       /* A program linked with glTransformFeedbackVaryings reaches the driver
        * with this flag set (loong_create_shader_state() reads the stream-out
@@ -203,9 +244,11 @@ main(int argc, char **argv)
       NIR_PASS(_, nir, gl_nir_lower_samplers, program);
       NIR_PASS(_, nir, nir_shader_tex_pass, lco_glsl_lower_texture,
                nir_metadata_control_flow, NULL);
+      trace_nir("after-tex-lower", nir);
       NIR_PASS(_, nir, nir_lower_io, nir_var_uniform,
                glsl_count_attribute_slots, (nir_lower_io_options)0);
       NIR_PASS(_, nir, nir_lower_uniforms_to_ubo, false, false);
+      trace_nir("after-uniforms-to-ubo", nir);
       /* The GLSL front end keeps buffer and uniform blocks as variables with
        * implicit layouts, while the Vulkan front end hands the compiler
        * explicit load_ssbo/load_ubo intrinsics.  Without this step the
@@ -246,6 +289,7 @@ main(int argc, char **argv)
       NIR_PASS(_, nir, nir_lower_var_copies);
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
       NIR_PASS(_, nir, gl_nir_lower_buffers, program);
+      trace_nir("after-lower-buffers", nir);
       if (lco_debug_enabled(LCO_DEBUG_TOOL_NIR))
          nir_print_shader(nir, stderr);
       /* LCO_DUMP_NIR_BIN: write the compile input in the format

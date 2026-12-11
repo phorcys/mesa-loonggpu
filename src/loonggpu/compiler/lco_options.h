@@ -397,6 +397,9 @@ struct lco_compile_options {
    struct lco_frontend_key frontend;
 
    bool dump_ir;
+   bool dump_asm;
+   /* Offline comparison with Gallium's single-level implicit sampling path. */
+   bool native_implicit_gradients;
    bool validate_ir;
    const struct lco_test_options *test_options;
    /* Emit each 32-bit constant-buffer row as four scalar load_s_buff_w1
