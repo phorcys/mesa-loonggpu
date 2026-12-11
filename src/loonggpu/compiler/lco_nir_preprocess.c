@@ -50,7 +50,6 @@ const nir_shader_compiler_options lco_nir_options = {
    .lower_bitfield_insert = true,
    .lower_scmp = true,
    .lower_isign = true,
-   .lower_fsign = true,
    .lower_extract_byte = true,
    .lower_extract_word = true,
    .lower_insert_byte = true,
@@ -132,7 +131,8 @@ const nir_shader_compiler_options lco_nir_options = {
       nir_lower_bitfield_extract64,
    /* The reciprocal and root instructions only supply approximate results. */
    .lower_doubles_options = nir_lower_ddiv | nir_lower_dmod |
-                            nir_lower_drcp | nir_lower_dsqrt | nir_lower_drsq,
+                            nir_lower_drcp | nir_lower_dsqrt | nir_lower_drsq |
+                            nir_lower_dsign,
    .lower_to_scalar = true,
    .lower_uniforms_to_ubo = true,
    .max_unroll_iterations = 32,

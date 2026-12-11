@@ -208,6 +208,8 @@ struct lco_isel_context {
    struct lco_index shuffle_byte_addr;
    const nir_def *shuffle_addr_lane;
    const struct lco_block *shuffle_addr_block;
+   struct lco_index subgroup_byte_addr;
+   const struct lco_block *subgroup_byte_addr_block;
    /* The flat tuple's scalar offset field is the architectural zero source, so
     * every global access needs a zero SGPR pair.  A pair per access is two real
     * moves after SSA elimination, and subgroupbroadcast_bvec3 (8613
@@ -821,9 +823,6 @@ lco_select_bool_to_32(struct lco_isel_context *ctx, nir_alu_instr *alu,
                       char *error, size_t error_size);
 
 
-/* b2f64: a 1-bit predicate as a double (0.0 / 1.0), derived as
- * f2f64(b2f32(predicate)) so the 0.0/1.0 choice and the f32->f64 widen each
- * keep their single reviewed implementation. */
 enum lco_status
 lco_select_bool_to_16(struct lco_isel_context *ctx, nir_alu_instr *alu,
                       char *error, size_t error_size);

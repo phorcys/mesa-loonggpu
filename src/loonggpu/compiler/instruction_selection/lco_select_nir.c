@@ -2136,6 +2136,30 @@ lco_select_load_subgroup_invocation(struct lco_isel_context *ctx,
 }
 
 
+/* Relative shuffles lowered by NIR use invocation_id XOR a constant. */
+static nir_def *
+lco_shuffle_xor_base(nir_def *index, uint32_t *delta)
+{
+   if (!nir_def_is_alu(index))
+      return NULL;
+   nir_alu_instr *alu = nir_def_as_alu(index);
+   if (alu->op != nir_op_ixor || index->num_components != 1)
+      return NULL;
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_src base = alu->src[i].src;
+      nir_src mask = alu->src[1 - i].src;
+      nir_instr *producer = nir_def_instr(base.ssa);
+      if (producer->type == nir_instr_type_intrinsic &&
+          nir_instr_as_intrinsic(producer)->intrinsic ==
+             nir_intrinsic_load_subgroup_invocation &&
+          nir_src_is_const(mask) && mask.ssa->num_components == 1) {
+         *delta = nir_src_as_uint(mask);
+         return base.ssa;
+      }
+   }
+   return NULL;
+}
+
 static enum lco_status
 lco_select_shuffle_lane(struct lco_isel_context *ctx,
                         nir_intrinsic_instr *intrinsic,
@@ -2163,22 +2187,39 @@ lco_select_shuffle_lane(struct lco_isel_context *ctx,
    struct lco_index byte_address = {0};
    if (needs_permute) {
       const struct lco_index lane_index = invocation.components[0];
-      const nir_def *direct_lane = intrinsic->intrinsic == nir_intrinsic_shuffle_xor
-                                      ? NULL : intrinsic->src[1].ssa;
+      nir_def *direct_lane = intrinsic->intrinsic == nir_intrinsic_shuffle_xor
+                               ? NULL : intrinsic->src[1].ssa;
       if (direct_lane && ctx->shuffle_addr_lane == direct_lane &&
           ctx->shuffle_addr_block == ctx->builder.block) {
          byte_address = ctx->shuffle_byte_addr;
       } else {
-         struct lco_index lane;
-         enum lco_status status = lco_materialize_vgpr(
-            ctx, lane_index, &lane, error, error_size);
-         if (status != LCO_SUCCESS)
-            return status;
-         byte_address = lco_temp(ctx->program, LCO_REG_VGPR);
-         if (!lco_build_v_sll_b32(&ctx->builder, byte_address, lane,
-                                  lco_constant(2))) {
-            return lco_isel_error(error, error_size, lco_builder_failure(ctx),
-                                  "failed to build permutation byte address");
+         uint32_t delta;
+         nir_def *base = direct_lane
+            ? lco_shuffle_xor_base(direct_lane, &delta) : NULL;
+         struct lco_isel_value base_value;
+         if (base && lco_get_ssa(ctx, base, &base_value)) {
+            /* Scaling the XOR by four is equivalent to XORing byte offsets.
+             * Share the scaled lane id among gathers in the same block. */
+            if (ctx->subgroup_byte_addr_block != ctx->builder.block) {
+               ctx->subgroup_byte_addr = lco_temp(ctx->program, LCO_REG_VGPR);
+               if (!lco_build_v_sll_b32(&ctx->builder, ctx->subgroup_byte_addr,
+                                       base_value.components[0], lco_constant(2)))
+                  goto address_error;
+               ctx->subgroup_byte_addr_block = ctx->builder.block;
+            }
+            byte_address = lco_temp(ctx->program, LCO_REG_VGPR);
+            if (!lco_build_v_xor_imm_b32(&ctx->builder, byte_address,
+                                         ctx->subgroup_byte_addr, lco_constant(delta << 2)))
+               goto address_error;
+         } else {
+            struct lco_index lane;
+            enum lco_status status = lco_materialize_vgpr(
+               ctx, lane_index, &lane, error, error_size);
+            if (status != LCO_SUCCESS)
+               return status;
+            byte_address = lco_temp(ctx->program, LCO_REG_VGPR);
+            if (!lco_build_v_sll_b32(&ctx->builder, byte_address, lane, lco_constant(2)))
+               goto address_error;
          }
          ctx->shuffle_byte_addr = byte_address;
          ctx->shuffle_addr_lane = direct_lane;
@@ -2213,6 +2254,10 @@ lco_select_shuffle_lane(struct lco_isel_context *ctx,
       return lco_isel_error(error, error_size, LCO_ERROR_INVALID_IR,
                             "invalid shuffle SSA definition");
    return LCO_SUCCESS;
+
+address_error:
+   return lco_isel_error(error, error_size, lco_builder_failure(ctx),
+                         "failed to build permutation byte address");
 }
 
 static enum lco_status
@@ -2792,6 +2837,7 @@ lco_select_instruction(struct lco_isel_context *ctx, nir_instr *instr,
       case nir_op_ftrunc:
       case nir_op_fsin_normalized_2_pi:
       case nir_op_fcos_normalized_2_pi:
+      case nir_op_fsign:
       case nir_op_fneg:
       case nir_op_fabs:
       case nir_op_iabs:
@@ -2838,11 +2884,6 @@ lco_select_instruction(struct lco_isel_context *ctx, nir_instr *instr,
       case nir_op_b2f16:
          return lco_select_bool_to_16(ctx, alu, error, error_size);
       case nir_op_b2f64:
-         /* b2f64(x) == f2f64(b2f32(x)) with 0/1.0f as the f32 intermediates,
-          * which is exactly what the SPIR-V/GLSL path needs for a bool used as
-          * a double.  Lowering it here rather than depending on a NIR pass
-          * keeps the 0/1.0f selection on the reviewed b2f32 path and the
-          * widening on the reviewed v_fcvt_f64_f32 - no new encoding. */
          return lco_select_bool_to_f64(ctx, alu, error, error_size);
       case nir_op_b2i1:
       case nir_op_b2b1:

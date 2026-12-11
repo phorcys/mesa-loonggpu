@@ -3039,6 +3039,19 @@ lco_select_unary_alu(struct lco_isel_context *ctx, nir_alu_instr *alu,
                           ? lco_build_v_sin_f32(&ctx->builder, dest, src)
                           : lco_build_v_cos_f32(&ctx->builder, dest, src);
          break;
+      case nir_op_fsign: {
+         const struct lco_index nonzero = lco_temp(ctx->program, LCO_REG_LANE_MASK);
+         const struct lco_index signed_one = lco_temp(ctx->program, LCO_REG_VGPR);
+         const struct lco_index zero = lco_constant(0);
+         const struct lco_index one = lco_constant(0x3f800000);
+         /* Ordered inequality excludes both zeros and NaNs, as did the
+          * two ordered comparisons in the generic lowering. */
+         if (lco_build_v_cmp_lg_f32(&ctx->builder, nonzero, src, zero) &&
+             lco_build_v_copysign_f32(&ctx->builder, signed_one, one, src))
+            instruction = lco_build_v_select_b32(&ctx->builder, dest,
+                                                 signed_one, zero, nonzero);
+         break;
+      }
       case nir_op_i2f32:
          instruction = lco_build_v_fcvt_f32_i32(&ctx->builder, dest, src);
          break;
@@ -3806,15 +3819,6 @@ lco_select_bool_to_1(struct lco_isel_context *ctx, nir_alu_instr *alu,
 }
 
 
-/*
- * b2f64: a 1-bit predicate as a double (0.0 / 1.0).
- *
- * There is no 64-bit boolean-select converter, and none is needed: the value
- * equals f2f64 of the same predicate's 32-bit float form.  Select the 0/1.0f
- * pair on the b2f32 path, then widen with v_fcvt_f64_f32.  Deriving it this way
- * keeps one implementation of the 0.0/1.0 choice and one of the f32->f64
- * conversion.
- */
 /* b2f16 is b2f32's sibling: the fp16 bit patterns are 0x3c00 for 1.0h and 0
  * for 0.0h, so no float conversion is involved - the pattern is selected
  * directly, exactly as lco_select_bool_to_32 selects 0x3f800000. */
@@ -3839,17 +3843,18 @@ lco_select_bool_to_16(struct lco_isel_context *ctx, nir_alu_instr *alu,
    };
    for (unsigned i = 0; i < components; ++i) {
       const struct lco_index predicate = condition.components[i];
-      struct lco_index one, zero;
-      enum lco_status status = lco_materialize_vgpr(
-         ctx, lco_constant(UINT32_C(0x3c00)), &one, error, error_size);
-      if (status != LCO_SUCCESS)
-         return status;
-      status = lco_materialize_vgpr(ctx, lco_constant(0), &zero, error,
-                                    error_size);
+      const bool scalar = predicate.reg_class == LCO_REG_SGPR ||
+                          predicate.reg_class == LCO_REG_SCC;
+      const struct lco_index half_one = lco_constant(UINT32_C(0x3c00));
+      const struct lco_index zero = lco_constant(0);
+      struct lco_index one;
+      enum lco_status status = scalar
+         ? lco_prepare_sop_source(ctx, half_one, &one, error, error_size)
+         : lco_prepare_vop_source(ctx, half_one, &one, error, error_size);
       if (status != LCO_SUCCESS)
          return status;
       struct lco_index predicate_mask = predicate;
-      if (predicate.reg_class == LCO_REG_VGPR) {
+      if (!scalar && predicate.reg_class == LCO_REG_VGPR) {
          /* A data-domain boolean must be normalized to a lane mask before it
           * can select between VGPR values. */
          status = lco_bool_to_lane_mask(ctx, predicate, &predicate_mask,
@@ -3857,11 +3862,15 @@ lco_select_bool_to_16(struct lco_isel_context *ctx, nir_alu_instr *alu,
          if (status != LCO_SUCCESS)
             return status;
       }
-      result.components[i] = lco_temp(ctx->program, LCO_REG_VGPR);
-      if (!lco_build_v_select_b32(&ctx->builder, result.components[i], one,
-                                  zero, predicate_mask))
+      const struct lco_index dest = lco_temp(ctx->program, scalar ? LCO_REG_SGPR :
+                                                                  LCO_REG_VGPR);
+      struct lco_instr *select = scalar
+         ? lco_build_s_select_b32(&ctx->builder, dest, one, zero, predicate)
+         : lco_build_v_select_b32(&ctx->builder, dest, one, zero, predicate_mask);
+      if (!select)
          return lco_isel_error(error, error_size, lco_builder_failure(ctx),
                                "failed to build boolean conversion selection");
+      result.components[i] = dest;
    }
 
    if (!lco_set_ssa(ctx, &alu->def, result))
@@ -3894,49 +3903,35 @@ lco_select_bool_to_f64(struct lco_isel_context *ctx, nir_alu_instr *alu,
       return lco_isel_error(error, error_size, LCO_ERROR_UNSUPPORTED,
                             "b2f64 predicate is not a scalar or lane mask");
 
-   struct lco_index zero, one;
-   enum lco_status status = lco_materialize_vgpr(
-      ctx, lco_constant(0), &zero, error, error_size);
+   const struct lco_index zero = lco_constant(0);
+   const struct lco_index one = lco_constant(UINT32_C(0x3ff00000));
+   const bool scalar = predicate.reg_class == LCO_REG_SGPR ||
+                       predicate.reg_class == LCO_REG_SCC;
+   const struct lco_index high = lco_temp(ctx->program, scalar ? LCO_REG_SGPR :
+                                                               LCO_REG_VGPR);
+   struct lco_index materialized;
+   enum lco_status status = scalar
+      ? lco_prepare_sop_source(ctx, one, &materialized, error, error_size)
+      : lco_prepare_vop_source(ctx, one, &materialized, error, error_size);
    if (status != LCO_SUCCESS)
       return status;
-   status = lco_materialize_vgpr(ctx, lco_constant(UINT32_C(0x3f800000)),
-                                 &one, error, error_size);
-   if (status != LCO_SUCCESS)
-      return status;
-
-   struct lco_index predicate_mask = predicate;
-   if (predicate.reg_class == LCO_REG_VGPR ||
-       predicate.reg_class == LCO_REG_SGPR ||
-       predicate.reg_class == LCO_REG_SCC) {
-      status = lco_bool_to_lane_mask(ctx, predicate, &predicate_mask, error,
-                                     error_size);
+   struct lco_index mask = predicate;
+   if (predicate.reg_class == LCO_REG_VGPR) {
+      status = lco_bool_to_lane_mask(ctx, predicate, &mask, error, error_size);
       if (status != LCO_SUCCESS)
          return status;
    }
-
-   const struct lco_index as_f32 = lco_temp(ctx->program, LCO_REG_VGPR);
-   if (!lco_build_v_select_b32(&ctx->builder, as_f32, one, zero,
-                               predicate_mask))
+   struct lco_instr *select = scalar
+      ? lco_build_s_select_b32(&ctx->builder, high, materialized, zero, mask)
+      : lco_build_v_select_b32(&ctx->builder, high, materialized, zero, mask);
+   if (!select)
       return lco_isel_error(error, error_size, lco_builder_failure(ctx),
-                            "failed to build the b2f64 float selection");
-
-   struct lco_index wide_src;
-   status = lco_prepare_vop_source(ctx, as_f32, &wide_src, error, error_size);
-   if (status != LCO_SUCCESS)
-      return status;
-
-   const struct lco_index dest[2] = {
-      lco_temp(ctx->program, LCO_REG_VGPR),
-      lco_temp(ctx->program, LCO_REG_VGPR),
-   };
-   if (!lco_build_v_fcvt_f64_f32(&ctx->builder, dest[0], dest[1], wide_src))
-      return lco_isel_error(error, error_size, lco_builder_failure(ctx),
-                            "failed to widen the b2f64 selection");
+                            "failed to select the high word of b2f64");
 
    const struct lco_isel_value result = {
       .num_components = 1,
       .bit_size = 64,
-      .components = { dest[0], dest[1] },
+      .components = { zero, high },
    };
    if (!lco_set_ssa(ctx, &alu->def, result))
       return lco_isel_error(error, error_size, LCO_ERROR_INVALID_IR,
