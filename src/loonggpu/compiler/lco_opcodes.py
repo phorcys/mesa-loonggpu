@@ -777,6 +777,8 @@ op("p_parallelcopy_s2", defs=(SGPR,) * 2,
    def_group_alignment=2)
 op("p_quad_perm", defs=(VGPR,), srcs=(VGPR, CONSTANT), pseudo=True,
    can_eliminate=True)
+op("p_quad_sub", defs=(VGPR,), srcs=(VGPR, VGPR, CONSTANT), pseudo=True,
+   can_eliminate=True)
 
 # Only instructions with an encoding contract belong here.
 machine_op("check", format="check")

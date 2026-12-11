@@ -891,4 +891,28 @@ test_fragment_derivative_contract(void)
    check_derivatives(true, true, false);
    check_derivatives(true, false, true);
    check_derivatives(true, true, true);
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &lco_nir_options, "constant derivative components");
+   nir_def *finite = nir_imm_float(&b, 1.0f);
+   nir_def *infinity = nir_imm_int(&b, 0x7f800000);
+   nir_def *dx = nir_ddx(&b, nir_vec2(&b, finite, infinity));
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_store_ssbo(&b, dx, zero, zero, .write_mask = 3, .align_mul = 4);
+   struct lco_program program = {0};
+   char error[192] = {0};
+   expect(lco_select_program(b.shader, NULL, &program, error, sizeof(error)) ==
+          LCO_SUCCESS, error);
+   unsigned permutations = 0, quad_subtractions = 0;
+   for (size_t block = 0; block < program.block_count; ++block) {
+      for (size_t i = 0; i < program.blocks[block]->instruction_count; ++i) {
+         const enum lco_opcode op = program.blocks[block]->instructions[i]->opcode;
+         permutations += op == LCO_OPCODE_P_QUAD_PERM;
+         quad_subtractions += op == LCO_OPCODE_P_QUAD_SUB;
+      }
+   }
+   expect(permutations == 1 && quad_subtractions == 1,
+          "only the non-finite derivative needs a broadcast and quad subtraction");
+   lco_program_finish(&program);
+   ralloc_free(b.shader);
 }

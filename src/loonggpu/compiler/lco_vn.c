@@ -175,7 +175,12 @@ static bool
 vn_candidate(const struct lco_instr *instr, const struct lco_vn_state *state)
 {
    const struct lco_opcode_info *info = &lco_opcode_infos[instr->opcode];
-   if (!info->can_eliminate || info->is_pseudo || lco_instr_has_external_effect(instr) ||
+   /* A quad permutation is selected by its source, swizzle and gate.
+    * Coarse X and Y derivatives both use a broadcast of lane zero. */
+   if (!info->can_eliminate ||
+       (info->is_pseudo && instr->opcode != LCO_OPCODE_P_QUAD_PERM &&
+        instr->opcode != LCO_OPCODE_P_QUAD_SUB) ||
+       lco_instr_has_external_effect(instr) ||
        lco_instr_write_count(instr) != 1 || instr->num_srcs == 0 || instr->check_domain ||
        instr->opcode == LCO_OPCODE_V_FIRSTV2S_B32)
       return false;
@@ -447,6 +452,8 @@ vn_visit_block(struct lco_vn_state *state, const struct lco_program *program,
             ++state->stat_chain_steps;
             if (entry->key == key && entry->scc_version == scc_version &&
                 entry->gate_version == version &&
+                ((instr->opcode != LCO_OPCODE_P_QUAD_PERM &&
+                  instr->opcode != LCO_OPCODE_P_QUAD_SUB) || entry->block == block) &&
                 same_expression(program->blocks[entry->block]->instructions[entry->instr], instr)) {
                ++entry->count;
                const bool near =

@@ -4545,15 +4545,18 @@ lco_select_derivative(struct lco_isel_context *ctx,
       .contiguity = source.num_components == 1 ? LCO_ISEL_CONTIGUITY_LINEAR : LCO_ISEL_CONTIGUITY_SCATTERED,
    };
    for (unsigned i = 0; i < source.num_components; ++i) {
-      /* p_quad_perm's source operand is VGPR-only, so a uniform
-       * (SGPR) or constant component must be materialized first.  Implicit
-       * samples converted to txd can differentiate a coordinate whose
-       * component is a literal (e.g. vec2 %v.z, 0), which the inline VOP
-       * selector path would otherwise hand to the quad broadcast as a
-       * register-class mismatch. */
+      const struct lco_index component = source.components[i];
+      /* Broadcasts of the same finite FP32 literal subtract to +0.
+       * Keep infinities and NaNs on the ordinary subtraction path. */
+      if (!swizzle && component.kind == LCO_INDEX_CONSTANT &&
+          (component.value & 0x7f800000u) != 0x7f800000u) {
+         value.components[i] = lco_constant(0);
+         continue;
+      }
+      /* Quad permutations only accept VGPR sources. */
       struct lco_index src;
       enum lco_status status = lco_materialize_vgpr(
-         ctx, source.components[i], &src, error, error_size);
+         ctx, component, &src, error, error_size);
       if (status != LCO_SUCCESS)
          return status;
 
@@ -4568,15 +4571,23 @@ lco_select_derivative(struct lco_isel_context *ctx,
 
       const struct lco_index lower =
          lco_temp(ctx->program, LCO_REG_VGPR);
-      const struct lco_index upper =
-         lco_temp(ctx->program, LCO_REG_VGPR);
       value.components[i] = lco_temp(ctx->program, LCO_REG_VGPR);
       if (!lco_build_p_quad_perm(&ctx->builder, lower, src,
-                                 lco_constant(lower_lanes)) ||
-          !lco_build_p_quad_perm(&ctx->builder, upper, src,
-                                 lco_constant(upper_lanes)) ||
-          !lco_build_v_sub_f32(&ctx->builder, value.components[i], upper,
-                               lower)) {
+                                 lco_constant(lower_lanes)))
+         return lco_isel_error(error, error_size, lco_builder_failure(ctx),
+                               "failed to broadcast the lower derivative lane");
+
+      bool built;
+      if (ctx->program->stage == MESA_SHADER_FRAGMENT) {
+         built = lco_build_p_quad_sub(&ctx->builder, value.components[i],
+                                      src, lower, lco_constant(upper_lanes));
+      } else {
+         const struct lco_index upper = lco_temp(ctx->program, LCO_REG_VGPR);
+         built = lco_build_p_quad_perm(&ctx->builder, upper, src,
+                                       lco_constant(upper_lanes)) &&
+                 lco_build_v_sub_f32(&ctx->builder, value.components[i], upper, lower);
+      }
+      if (!built) {
          return lco_isel_error(error, error_size, lco_builder_failure(ctx) ,
                                "failed to build quad derivative");
       }

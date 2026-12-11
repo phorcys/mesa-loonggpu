@@ -161,15 +161,17 @@ lco_lower_machine_pseudos(struct lco_program *program, char *error, size_t error
          struct lco_instr *instr = block->instructions[i];
          const struct lco_opcode_info *info = &lco_opcode_infos[instr->opcode];
 
-         if (instr->opcode == LCO_OPCODE_P_QUAD_PERM) {
+         if (instr->opcode == LCO_OPCODE_P_QUAD_PERM ||
+             instr->opcode == LCO_OPCODE_P_QUAD_SUB) {
+            const bool subtract = instr->opcode == LCO_OPCODE_P_QUAD_SUB;
             const struct lco_index def = instr->defs[0];
             const struct lco_index src = instr->srcs[0];
-            const struct lco_index pattern = instr->srcs[1];
+            const struct lco_index pattern = instr->srcs[subtract ? 2 : 1];
             if (def.kind != LCO_INDEX_FIXED || def.reg_class != LCO_REG_VGPR ||
                 src.kind != LCO_INDEX_FIXED || src.reg_class != LCO_REG_VGPR ||
                 pattern.kind != LCO_INDEX_CONSTANT || pattern.value > UINT8_MAX) {
                if (error && error_size)
-                  snprintf(error, error_size, "invalid physical operands for p_quad_perm");
+                  snprintf(error, error_size, "invalid physical operands for a quad operation");
                return false;
             }
             struct lco_instr *prefix = lco_instr_create(LCO_OPCODE_PREFIX_TP4);
@@ -177,14 +179,15 @@ lco_lower_machine_pseudos(struct lco_program *program, char *error, size_t error
                free(prefix);
                program->failure = LCO_FAILURE_OUT_OF_MEMORY;
                if (error && error_size)
-                  snprintf(error, error_size, "out of memory lowering p_quad_perm");
+                  snprintf(error, error_size, "out of memory lowering a quad operation");
                return false;
             }
             lco_instr_set_src(prefix, 0, lco_constant(0x1fe00 | pattern.value));
-            /* The move writes the result. Keeping the original instruction
-             * preserves its logical domain and physical predicate selector. */
-            instr->opcode = LCO_OPCODE_V_MOV_B32;
-            instr->num_srcs = 1;
+            /* On LG200 the TP4-prefixed FP32 subtraction reads src0 from the
+             * selected quad lane and src1 from the current lane. Both the
+             * subtraction and move inherit the quad operation's predicate. */
+            instr->opcode = subtract ? LCO_OPCODE_V_SUB_F32 : LCO_OPCODE_V_MOV_B32;
+            instr->num_srcs = subtract ? 2 : 1;
             ++i;
             continue;
          }

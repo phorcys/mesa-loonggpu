@@ -165,9 +165,10 @@ lco_instr_accepts_gate(const struct lco_instr *instr)
    if ((unsigned)info->machine_opcode < LG200_OPCODE_COUNT &&
        lg200_opcode_infos[info->machine_opcode].has_pj2)
       return true;
-   /* The TP4 prefix rotates the source quad. Its following v_mov writes
+   /* The TP4 prefix rotates the source quad. Its following instruction writes
     * only lanes selected by the gate on this pseudo. */
-   if (instr->opcode == LCO_OPCODE_P_QUAD_PERM || instr->opcode == LCO_OPCODE_P_PHI_GATE)
+   if (instr->opcode == LCO_OPCODE_P_QUAD_PERM || instr->opcode == LCO_OPCODE_P_QUAD_SUB ||
+       instr->opcode == LCO_OPCODE_P_PHI_GATE)
       return true;
    /* An address add writes two VGPRs and is per-lane like any other vector
     * instruction, so it carries the selector it runs under.  It has to: the

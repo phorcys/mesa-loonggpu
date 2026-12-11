@@ -635,7 +635,8 @@ lco_verify_lane_coverage(const struct lco_program *program, char *error, size_t 
                   enter_predecessor(&search, &use, b, pred, k);
                }
                require_bit(&use, edge_gate.kind == LCO_INDEX_UNDEF ? lco_predicate(0) : edge_gate, true);
-            } else if (instr->opcode == LCO_OPCODE_P_QUAD_PERM)
+            } else if (instr->opcode == LCO_OPCODE_P_QUAD_PERM ||
+                       (instr->opcode == LCO_OPCODE_P_QUAD_SUB && k == 0))
                require_word(&use, gate, true, true);
             else if (same_lanes && instr->opcode != LCO_OPCODE_V_S2V_B32)
                require_bit(&use, gate, true);

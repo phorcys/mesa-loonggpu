@@ -80,10 +80,13 @@ lco_layout_program(struct lco_program *program, char *error, size_t error_size)
          }
          if (instr->opcode == LCO_OPCODE_PREFIX_TP4) {
             const size_t pc = block->layout_start + i;
-            if (pc + 1 == count || opcode_at_pc(program, pc + 1) != LCO_OPCODE_V_MOV_B32) {
+            const enum lco_opcode next = pc + 1 < count
+               ? opcode_at_pc(program, pc + 1) : LCO_OPCODE_COUNT;
+            if (next != LCO_OPCODE_V_MOV_B32 &&
+                (program->stage != MESA_SHADER_FRAGMENT || next != LCO_OPCODE_V_SUB_F32)) {
                program->failure = LCO_FAILURE_INVALID_IR;
                return lco_pack_error(error, error_size,
-                                     "TP4 at PC %zu requires an adjacent v_mov_b32", pc);
+                                     "TP4 at PC %zu requires an adjacent quad consumer", pc);
             }
          }
          const struct lco_branch_spec *branch =

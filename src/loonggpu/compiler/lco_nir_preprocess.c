@@ -3703,6 +3703,82 @@ lco_fold_compare_negation(nir_builder *b, nir_alu_instr *neg, void *data)
 }
 
 static void
+lco_schedule_sample_accumulations(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_FRAGMENT || nir->info.fs.uses_discard)
+      return;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_metadata_require(impl, nir_metadata_instr_index);
+      bool progress = false;
+      nir_foreach_block(block, impl) {
+         nir_instr *last_sample = NULL;
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               if (!nir_tex_instr_is_query(nir_instr_as_tex(instr)))
+                  last_sample = instr;
+               continue;
+            }
+            if (!last_sample || instr->type != nir_instr_type_alu)
+               continue;
+
+            const nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->def.bit_size != 32 || alu->def.num_components != 1 ||
+                (alu->op != nir_op_ffma && alu->op != nir_op_ffma_weak &&
+                 alu->op != nir_op_fmul))
+               continue;
+
+            nir_instr *anchor = NULL;
+            bool reads_sample = false;
+            for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
+               nir_instr *src = nir_def_instr(alu->src[i].src.ssa);
+               if (src->block != block)
+                  continue;
+               if (i < 2 && src->type == nir_instr_type_tex)
+                  reads_sample |= nir_tex_instr_has_implicit_derivative(nir_instr_as_tex(src)) ||
+                                  nir_instr_as_tex(src)->op == nir_texop_txd;
+               if (!anchor || anchor->index < src->index ||
+                   (anchor->index == src->index && nir_instr_is_before(anchor, src)))
+                  anchor = src;
+            }
+
+            /* Retire the sample before subsequent samples fill the live
+             * register window. Keep the accumulation's original SSA order. */
+            if (reads_sample && anchor && anchor->index < last_sample->index &&
+                nir_instr_move(nir_after_instr(anchor), instr)) {
+               instr->index = anchor->index;
+               progress = true;
+            }
+         }
+      }
+      nir_progress(progress, impl, nir_metadata_control_flow);
+   }
+}
+
+static bool
+lco_scalarize_fragment_derivative(nir_builder *b, nir_intrinsic_instr *intr,
+                                  void *data)
+{
+   unsigned lower, upper;
+   if (intr->def.num_components < 2 ||
+       !lco_derivative_swizzles(intr->intrinsic, &lower, &upper))
+      return false;
+
+   /* Expose identical input components to NIR CSE. Keep the original
+    * derivative site and FP controls on every component. */
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *dx[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < intr->def.num_components; i++) {
+      dx[i] = nir_build_deriv(b, nir_channel(b, intr->src[0].ssa, i),
+                             intr->intrinsic);
+      nir_intrinsic_set_fp_math_ctrl(nir_def_as_intrinsic(dx[i]),
+                                     nir_intrinsic_fp_math_ctrl(intr));
+   }
+   nir_def_replace(&intr->def, nir_vec(b, dx, intr->def.num_components));
+   return true;
+}
+
+static void
 lco_legalize_selector_widths(nir_shader *nir)
 {
    /* Specialization and cooperative-matrix lowering can also introduce
@@ -3965,6 +4041,15 @@ lco_compile_shader_nir_inner(nir_shader *nir,
        options->frontend.vulkan_descriptor_handles_are_indirect)
       nir_shader_instructions_pass(nir, lco_lower_shadow_gradient_to_zero_offset,
                                    nir_metadata_control_flow, NULL);
+   /* Keep derivative scalarization out of the loop-unroll cost model. */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT &&
+       nir_shader_intrinsics_pass(nir, lco_scalarize_fragment_derivative,
+                                  nir_metadata_control_flow, NULL)) {
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_cse);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
+   lco_schedule_sample_accumulations(nir);
    if (lco_debug_enabled(LCO_DEBUG_NIR)) {
       fprintf(stderr, "lco: NIR stage=%u\n", (unsigned)nir->info.stage);
       nir_print_shader(nir, stderr);

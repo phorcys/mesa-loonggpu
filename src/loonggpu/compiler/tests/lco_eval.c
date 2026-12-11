@@ -938,9 +938,11 @@ eval_sio(struct lco_eval *state, const struct lco_instr *instr)
 
 /* Quad patterns used by the LG200 fragment derivative programs. */
 static bool
-eval_quad_perm(struct lco_eval *state, const struct lco_instr *move,
-               unsigned pattern, mesa_shader_stage stage)
+eval_quad_op(struct lco_eval *state, const struct lco_instr *instr,
+             unsigned pattern, mesa_shader_stage stage)
 {
+   const bool subtract = instr->opcode == LCO_OPCODE_P_QUAD_SUB ||
+                         instr->opcode == LCO_OPCODE_V_SUB_F32;
    switch (pattern) {
    case 0x00: case 0x55: case 0xaa: /* coarse broadcasts */
       break;
@@ -953,12 +955,17 @@ eval_quad_perm(struct lco_eval *state, const struct lco_instr *move,
       return false;
    }
    for (unsigned base = 0; base < state->lanes; base += 4) {
-      /* An in-place move must read the whole quad before writing any lane. */
+      /* An in-place quad operation reads before any lane writes. */
       uint32_t src[4];
       for (unsigned i = 0; i < 4; ++i)
-         src[i] = eval_read(state, move->srcs[0], base + i);
-      for (unsigned i = 0; i < 4; ++i)
-         eval_write(state, move->defs[0], base + i, src[(pattern >> (2 * i)) & 3]);
+         src[i] = eval_read(state, instr->srcs[0], base + i);
+      for (unsigned i = 0; i < 4; ++i) {
+         uint32_t result = src[(pattern >> (2 * i)) & 3];
+         if (subtract)
+            result = bits_of_float(float_of_bits(result) -
+               float_of_bits(eval_read(state, instr->srcs[1], base + i)));
+         eval_write(state, instr->defs[0], base + i, result);
+      }
    }
    return true;
 }
@@ -1008,7 +1015,9 @@ lco_eval_run(const struct lco_program *program, struct lco_eval *state)
                        instr->is_gate_phi ? incoming_gate : incoming_coverage);
             break;
          case LCO_OPCODE_P_QUAD_PERM:
-            if (!eval_quad_perm(state, instr, instr->srcs[1].value, program->stage)) {
+         case LCO_OPCODE_P_QUAD_SUB:
+            if (!eval_quad_op(state, instr, instr->srcs[instr->num_srcs - 1].value,
+                              program->stage)) {
                state->unsupported = true;
                state->unsupported_opcode = instr->opcode;
             }
@@ -1016,11 +1025,12 @@ lco_eval_run(const struct lco_program *program, struct lco_eval *state)
          case LCO_OPCODE_PREFIX_TP4: {
             const uint32_t imm = instr->srcs[0].value;
             if ((imm & ~0xffu) == 0x1fe00 && i + 1 < current->instruction_count) {
-               const struct lco_instr *move = current->instructions[i + 1];
-               if (move->opcode == LCO_OPCODE_V_MOV_B32 && !move->srcs[0].modifiers) {
-                  state->lane_enable = move->gate.kind == LCO_INDEX_UNDEF
-                                          ? state->mask[0] : eval_read(state, move->gate, 0);
-                  if (eval_quad_perm(state, move, imm & 0xff, program->stage)) {
+               const struct lco_instr *consumer = current->instructions[i + 1];
+               if ((consumer->opcode == LCO_OPCODE_V_MOV_B32 ||
+                    consumer->opcode == LCO_OPCODE_V_SUB_F32) && !consumer->srcs[0].modifiers) {
+                  state->lane_enable = consumer->gate.kind == LCO_INDEX_UNDEF
+                     ? state->mask[0] : eval_read(state, consumer->gate, 0);
+                  if (eval_quad_op(state, consumer, imm & 0xff, program->stage)) {
                      ++i;
                      break;
                   }
