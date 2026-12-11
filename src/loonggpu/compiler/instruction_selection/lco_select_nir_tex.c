@@ -1751,6 +1751,18 @@ lco_tex_array_sampler(struct lco_isel_context *ctx, struct lco_index texture,
    return LCO_SUCCESS;
 }
 
+static bool
+lco_tex_same_descriptor(const struct lco_index *a, const struct lco_index *b,
+                        unsigned count)
+{
+   for (unsigned i = 0; i < count; ++i) {
+      if (a[i].kind != b[i].kind || a[i].reg_class != b[i].reg_class ||
+          a[i].value != b[i].value || a[i].modifiers != b[i].modifiers)
+         return false;
+   }
+   return true;
+}
+
 enum lco_status
 lco_select_texture(struct lco_isel_context *ctx, nir_tex_instr *tex,
                    char *error, size_t error_size)
@@ -1899,7 +1911,29 @@ lco_select_texture(struct lco_isel_context *ctx, nir_tex_instr *tex,
       const bool array_sampler = indirect_descriptors && tex->is_array &&
          (tex->sampler_dim == GLSL_SAMPLER_DIM_1D || tex->sampler_dim == GLSL_SAMPLER_DIM_2D);
       const bool linear_slice = tex->backend_flags & LCO_TEX_BACKEND_LINEAR_SLICE;
-      if (array_sampler) {
+      const bool point_tap = tex->backend_flags & LCO_TEX_BACKEND_POINT_TAP;
+      const bool bias_applied = tex->backend_flags & LCO_TEX_BACKEND_BIAS_APPLIED;
+      const uint32_t sampler_flags =
+         tex->backend_flags & (LCO_TEX_BACKEND_LINEAR_SLICE |
+                               LCO_TEX_BACKEND_POINT_TAP |
+                               LCO_TEX_BACKEND_BIAS_APPLIED);
+      /* The loaded words identify the descriptor instances, including
+       * prefetched descriptors. The view handle also identifies its metadata. */
+      const bool cache_array = array_sampler && lco_is_plain_constant(texture_value);
+      struct lco_index raw_sampler[4];
+      if (cache_array) {
+         if (ctx->array_sampler_block == ctx->builder.block &&
+             ctx->array_sampler_view == texture_value.value &&
+             ctx->array_sampler_flags == sampler_flags &&
+             ctx->array_sampler_same_slot == same_slot &&
+             lco_tex_same_descriptor(ctx->array_sampler_image, image, ARRAY_SIZE(image)) &&
+             lco_tex_same_descriptor(ctx->array_sampler_input, sampler, ARRAY_SIZE(sampler))) {
+            memcpy(sampler, ctx->array_sampler_result, sizeof(sampler));
+            goto sampler_ready;
+         }
+         memcpy(raw_sampler, sampler, sizeof(sampler));
+      }
+      if (array_sampler && !linear_slice && !point_tap) {
          enum lco_status sampler_status =
             lco_tex_array_sampler(ctx, texture_value, sampler, error, error_size);
          if (sampler_status != LCO_SUCCESS)
@@ -1924,7 +1958,6 @@ lco_select_texture(struct lco_isel_context *ctx, nir_tex_instr *tex,
                                   "failed to resolve the sampler border format");
          sampler[3] = word;
       }
-      const bool point_tap = tex->backend_flags & LCO_TEX_BACKEND_POINT_TAP;
       if (linear_slice || point_tap) {
          /* The shader chose an integer mip and mixes slices and levels.
           * Keep the address modes and border color from the sampler. */
@@ -1938,7 +1971,6 @@ lco_select_texture(struct lco_isel_context *ctx, nir_tex_instr *tex,
          sampler[1] = bounds;
          sampler[2] = filters;
       }
-      bool bias_applied = tex->backend_flags & LCO_TEX_BACKEND_BIAS_APPLIED;
       if (bias_applied) {
          struct lco_index filters = lco_temp(ctx->program, LCO_REG_SGPR);
          if (!lco_build_s_and_imm_b32(&ctx->builder, filters, sampler[2],
@@ -1958,8 +1990,18 @@ lco_select_texture(struct lco_isel_context *ctx, nir_tex_instr *tex,
                                   "failed to group the sampled view's sampler descriptor");
          memcpy(sampler, group, sizeof(group));
       }
+      if (cache_array) {
+         ctx->array_sampler_block = ctx->builder.block;
+         ctx->array_sampler_view = texture_value.value;
+         ctx->array_sampler_flags = sampler_flags;
+         ctx->array_sampler_same_slot = same_slot;
+         memcpy(ctx->array_sampler_image, image, sizeof(image));
+         memcpy(ctx->array_sampler_input, raw_sampler, sizeof(raw_sampler));
+         memcpy(ctx->array_sampler_result, sampler, sizeof(sampler));
+      }
    }
 
+sampler_ready:
    /* Every integer texel fetch needs the clamp: the address unit wraps a
     * negative coordinate as a 28-bit unsigned byte offset regardless of the
     * sampler dimension or array-ness, so 1D, 2D, RECT and 3D (array or not) all

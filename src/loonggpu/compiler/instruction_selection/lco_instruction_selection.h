@@ -268,6 +268,14 @@ struct lco_isel_context {
    struct lco_index sampler_descriptor_handle[16];
    unsigned sampler_descriptor_block[16];
    uint16_t sampler_descriptor_loaded_mask;
+   /* Final sampler tuple for repeated accesses to one array view. */
+   const struct lco_block *array_sampler_block;
+   struct lco_index array_sampler_image[8];
+   struct lco_index array_sampler_input[4];
+   struct lco_index array_sampler_result[4];
+   uint32_t array_sampler_view;
+   uint32_t array_sampler_flags;
+   bool array_sampler_same_slot;
    bool debug_coords_valid;
    /* Tri-state debug env latches (-1 unset): getenv() walks the whole
     * environment and these were sampled per instruction in the ISel. */
