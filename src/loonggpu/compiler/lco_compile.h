@@ -152,6 +152,8 @@ enum {
    LCO_TEX_BACKEND_IMMUTABLE_ISOTROPIC = 1u << 9,
    LCO_TEX_BACKEND_FACE_GRADIENT = 1u << 10,
    LCO_TEX_BACKEND_PREFETCHED_DESCRIPTORS = 1u << 11,
+   /* A floating-point Vulkan LOD query whose sampler can enable multiple taps. */
+   LCO_TEX_BACKEND_ANISOTROPIC_LOD_QUERY = 1u << 12,
 };
 
 /* Vulkan color cube views use a 2D-array descriptor over their faces. */

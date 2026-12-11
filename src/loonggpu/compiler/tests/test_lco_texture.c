@@ -24,6 +24,7 @@
 #include "compiler/nir/nir_builder.h"
 #include "util/ralloc.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include "lco_test_util.h"
@@ -714,6 +715,78 @@ test_volume_filter_format_branch(void)
    expect(slice_samples == 4, "preserve the four slice samples");
    nir_validate_shader(b.shader, "after volume filter lowering");
    ralloc_free(b.shader);
+}
+
+void
+test_anisotropic_query_lod(void)
+{
+   static const struct {
+      unsigned max_taps;
+      bool anisotropic;
+      float lod;
+   } cases[] = {
+      {1, false, 3.0f},
+      {1, true, 3.0f},
+      {2, true, 2.5f},
+      {4, true, 1.5f},
+      {8, true, 0.5f},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, lco_get_nir_options(MESA_SHADER_FRAGMENT),
+         "anisotropic LOD query");
+      nir_def *handle = nir_imm_int(&b, 0x40);
+      nir_tex_instr *query = nir_def_as_tex(nir_build_tex(
+         &b, nir_texop_lod, .dim = GLSL_SAMPLER_DIM_2D,
+         .coord = nir_imm_vec2(&b, 0.5f, 0.5f),
+         .texture_handle = handle, .sampler_handle = handle,
+         .dest_type = nir_type_float32));
+      if (cases[i].anisotropic)
+         query->backend_flags |= LCO_TEX_BACKEND_ANISOTROPIC_LOD_QUERY;
+
+      /* Both screen axes advance eight texels along U. The row norm is
+       * eight, whereas the major axis is eight times sqrt(2). */
+      nir_def *d = nir_imm_vec2(&b, 8.0f / 256.0f, 0.0f);
+      nir_def *size = nir_imm_ivec2(&b, 256, 64);
+      nir_def *isotropic = nir_imm_float(&b, 3.0f);
+      nir_def *lod = lco_vulkan_query_lod_footprint(&b, query, size, d, d, isotropic);
+      nir_instr_remove(&query->instr);
+      nir_store_output(&b, lod, nir_imm_int(&b, 0), .write_mask = 1,
+                       .src_type = nir_type_float32, .io_semantics.location = FRAG_RESULT_DATA0);
+      nir_intrinsic_instr *store = nir_instr_as_intrinsic(nir_block_last_instr(nir_impl_last_block(b.impl)));
+
+      unsigned metadata_reads = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *read = nir_instr_as_tex(instr);
+            expect(read->op == nir_texop_sampler_descriptor_amd &&
+                   (read->backend_flags & LCO_TEX_BACKEND_SAMPLER_METADATA) &&
+                   nir_get_tex_src(read, nir_tex_src_sampler_handle) == handle,
+                   "read anisotropy from the queried sampler's metadata");
+            b.cursor = nir_before_instr(instr);
+            nir_def_replace(&read->def, nir_imm_ivec4(
+               &b, 0, cases[i].max_taps << LCO_ABI_VK_SAMPLER_ANISO_SHIFT, 0, 0));
+            metadata_reads++;
+         }
+      }
+      expect(metadata_reads == cases[i].anisotropic, "read metadata only when multiple taps are possible");
+
+      bool progress;
+      do {
+         progress = false;
+         NIR_PASS(progress, b.shader, nir_opt_constant_folding);
+         NIR_PASS(progress, b.shader, nir_opt_dead_cf);
+         NIR_PASS(progress, b.shader, nir_opt_remove_phis);
+      } while (progress);
+      expect(nir_src_is_const(store->src[0]) &&
+             fabsf(nir_src_as_float(store->src[0]) - cases[i].lod) < 1e-5f,
+             "query LOD uses the residual width after applying the tap limit");
+      nir_validate_shader(b.shader, "after anisotropic query LOD");
+      ralloc_free(b.shader);
+   }
 }
 
 void

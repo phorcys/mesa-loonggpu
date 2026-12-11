@@ -875,6 +875,7 @@ main(int argc, char **argv)
    RUN_TEST(test_texture_size_results());
    RUN_TEST(test_texture_access_contract());
    RUN_TEST(test_volume_filter_format_branch());
+   RUN_TEST(test_anisotropic_query_lod());
    RUN_TEST(test_cube_filter_branches());
    RUN_TEST(test_shadow_gradient_offset_tuple());
    RUN_TEST(test_sampler_lod_table_bounds());

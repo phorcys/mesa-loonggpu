@@ -770,55 +770,6 @@ lco_vulkan_lower_sample_lod(nir_builder *b, nir_tex_instr *tex, void *data)
    return true;
 }
 
-bool
-lco_vulkan_lower_texture_query_lod(nir_builder *b, nir_instr *instr, void *data)
-{
-   if (instr->type != nir_instr_type_tex)
-      return false;
-   nir_tex_instr *tex = nir_instr_as_tex(instr);
-   if (tex->op != nir_texop_lod ||
-       (tex->sampler_dim != GLSL_SAMPLER_DIM_1D &&
-        tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
-        tex->sampler_dim != GLSL_SAMPLER_DIM_3D))
-      return false;
-
-   const int coord_index = nir_tex_instr_src_index(tex, nir_tex_src_coord);
-   const int sampler_index = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
-   const int texture_index = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
-   if (coord_index < 0 || sampler_index < 0 || texture_index < 0)
-      return false;
-   nir_def *coord = tex->src[coord_index].src.ssa;
-   const unsigned dimensions = tex->sampler_dim == GLSL_SAMPLER_DIM_1D ? 1 :
-                               tex->sampler_dim == GLSL_SAMPLER_DIM_2D ? 2 : 3;
-   if (coord->num_components < dimensions)
-      return false;
-
-   b->cursor = nir_before_instr(instr);
-   coord = nir_trim_vector(b, coord, dimensions);
-   nir_def *size = nir_get_texture_size(b, tex);
-   nir_def *lambda = lco_gradient_lod(b, size, nir_ddx(b, coord), nir_ddy(b, coord));
-
-   nir_def *sampler = lco_vulkan_sampler_descriptor(b, tex->src[sampler_index].src.ssa);
-   nir_def *zero = nir_imm_int(b, 0);
-   nir_def *bounds = nir_channel(b, sampler, 1);
-   nir_def *filters = nir_channel(b, sampler, 2);
-   nir_def *bias = nir_ibfe(b, filters, zero, nir_imm_int(b, 14));
-   nir_def *unclamped = nir_fadd(b, lambda, nir_fmul_imm(b, nir_i2f32(b, bias), 1.0f / 256.0f));
-   nir_def *min_lod = nir_ubfe(b, bounds, zero, nir_imm_int(b, 12));
-   nir_def *max_lod = nir_ubfe(b, bounds, nir_imm_int(b, 12), nir_imm_int(b, 12));
-   nir_def *levels = nir_build_texture_query(b, tex, nir_texop_query_levels, 1,
-                                               nir_type_int32, false, false);
-   nir_def *last = nir_imax(b, nir_iadd_imm(b, levels, -1), zero);
-   nir_def *lod = nir_fmax(b, unclamped, nir_fmul_imm(b, nir_u2f32(b, min_lod), 1.0f / 256.0f));
-   lod = nir_fmin(b, lod, nir_fmul_imm(b, nir_u2f32(b, max_lod), 1.0f / 256.0f));
-   lod = nir_fmin(b, lod, nir_i2f32(b, last));
-   nir_def *nearest = nir_fadd_imm(b, nir_fceil(b, nir_fadd_imm(b, lod, 0.5f)), -1.0f);
-   nir_def *mip_filter = nir_ubfe(b, filters, nir_imm_int(b, 26), nir_imm_int(b, 2));
-   nir_def *level = nir_bcsel(b, nir_ieq_imm(b, mip_filter, 2), lod, nearest);
-   nir_def_replace(&tex->def, nir_vec2(b, level, unclamped));
-   return true;
-}
-
 nir_def *
 lco_vulkan_sampler_descriptor(nir_builder *b, nir_def *handle)
 {
@@ -879,6 +830,102 @@ lco_anisotropic_footprint(nir_builder *b, nir_def *dx, nir_def *dy, nir_def *sca
    *minor = nir_fdiv(b, area, nir_fmax(b, *major, nir_imm_float(b, FLT_MIN)));
 }
 
+static nir_def *
+lco_vulkan_sampler_max_taps(nir_builder *b, nir_def *handle)
+{
+   nir_def *metadata = lco_vulkan_sampler_descriptor(b, handle);
+   nir_def_as_tex(metadata)->backend_flags = LCO_TEX_BACKEND_SAMPLER_METADATA;
+   return nir_ubfe_imm(b, nir_channel(b, metadata, 1),
+                      LCO_ABI_VK_SAMPLER_ANISO_SHIFT, LCO_ABI_VK_SAMPLER_ANISO_BITS);
+}
+
+static nir_def *
+lco_anisotropic_lod(nir_builder *b, nir_def *dx, nir_def *dy, nir_def *scale,
+                    nir_def *max_taps, nir_def **axis, nir_def **count)
+{
+   nir_def *major, *minor;
+   lco_anisotropic_footprint(b, dx, dy, scale, axis, &major, &minor);
+   *count = nir_fclamp(b, nir_fceil(b, nir_fdiv(b, major, nir_fmax(b, minor, nir_imm_float(b, 1)))),
+                      nir_imm_float(b, 1), nir_u2f32(b, max_taps));
+   return nir_flog2(b, nir_fmax(b, minor, nir_fdiv(b, major, *count)));
+}
+
+nir_def *
+lco_vulkan_query_lod_footprint(nir_builder *b, const nir_tex_instr *tex,
+                              nir_def *size, nir_def *dx, nir_def *dy,
+                              nir_def *isotropic)
+{
+   if (!(tex->backend_flags & LCO_TEX_BACKEND_ANISOTROPIC_LOD_QUERY))
+      return isotropic;
+
+   const int sampler = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
+   assert(sampler >= 0);
+   /* Match sampling's footprint and rounded tap count. Derivatives are
+    * taken before the sampler-dependent control flow. */
+   nir_def *max_taps = lco_vulkan_sampler_max_taps(b, tex->src[sampler].src.ssa);
+   nir_if *enabled = nir_push_if(b, nir_ugt_imm(b, max_taps, 1));
+   enabled->control = nir_selection_control_dont_flatten;
+   nir_def *axis, *count;
+   nir_def *scale = nir_i2f32(b, nir_trim_vector(b, size, dx->num_components));
+   nir_def *anisotropic = lco_anisotropic_lod(b, dx, dy, scale, max_taps, &axis, &count);
+   nir_push_else(b, enabled);
+   nir_pop_if(b, enabled);
+   return nir_if_phi(b, anisotropic, isotropic);
+}
+
+bool
+lco_vulkan_lower_texture_query_lod(nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (tex->op != nir_texop_lod ||
+       (tex->sampler_dim != GLSL_SAMPLER_DIM_1D &&
+        tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
+        tex->sampler_dim != GLSL_SAMPLER_DIM_3D))
+      return false;
+
+   const int coord_index = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   const int sampler_index = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
+   const int texture_index = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+   if (coord_index < 0 || sampler_index < 0 || texture_index < 0)
+      return false;
+   nir_def *coord = tex->src[coord_index].src.ssa;
+   const unsigned dimensions = tex->sampler_dim == GLSL_SAMPLER_DIM_1D ? 1 :
+                               tex->sampler_dim == GLSL_SAMPLER_DIM_2D ? 2 : 3;
+   if (coord->num_components < dimensions)
+      return false;
+
+   b->cursor = nir_before_instr(instr);
+   coord = nir_trim_vector(b, coord, dimensions);
+   nir_def *size = nir_build_texture_query(b, tex, nir_texop_txs,
+      dimensions + tex->is_array, nir_type_int32, false, true);
+   nir_def *dx = nir_ddx(b, coord);
+   nir_def *dy = nir_ddy(b, coord);
+   nir_def *handle = tex->src[sampler_index].src.ssa;
+   nir_def *lambda = lco_gradient_lod(b, size, dx, dy);
+   lambda = lco_vulkan_query_lod_footprint(b, tex, size, dx, dy, lambda);
+
+   nir_def *sampler = lco_vulkan_sampler_descriptor(b, handle);
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *bounds = nir_channel(b, sampler, 1);
+   nir_def *filters = nir_channel(b, sampler, 2);
+   nir_def *unclamped = nir_fadd(b, lambda, lco_vulkan_sample_bias(b, filters, NULL));
+   nir_def *min_lod = nir_ubfe(b, bounds, zero, nir_imm_int(b, 12));
+   nir_def *max_lod = nir_ubfe(b, bounds, nir_imm_int(b, 12), nir_imm_int(b, 12));
+   nir_def *levels = nir_build_texture_query(b, tex, nir_texop_query_levels, 1,
+                                               nir_type_int32, false, false);
+   nir_def *last = nir_imax(b, nir_iadd_imm(b, levels, -1), zero);
+   nir_def *lod = nir_fmax(b, unclamped, nir_fmul_imm(b, nir_u2f32(b, min_lod), 1.0f / 256.0f));
+   lod = nir_fmin(b, lod, nir_fmul_imm(b, nir_u2f32(b, max_lod), 1.0f / 256.0f));
+   lod = nir_fmin(b, lod, nir_i2f32(b, last));
+   nir_def *nearest = nir_fadd_imm(b, nir_fceil(b, nir_fadd_imm(b, lod, 0.5f)), -1.0f);
+   nir_def *mip_filter = nir_ubfe(b, filters, nir_imm_int(b, 26), nir_imm_int(b, 2));
+   nir_def *level = nir_bcsel(b, nir_ieq_imm(b, mip_filter, 2), lod, nearest);
+   nir_def_replace(&tex->def, nir_vec2(b, level, unclamped));
+   return true;
+}
+
 /* Integrate along the major axis of the projected pixel footprint.
  * Each tap covers the residual width at its own mip level. The array
  * layer is discrete and must be identical for every tap. */
@@ -916,10 +963,7 @@ lco_lower_anisotropic_sample(nir_builder *b, nir_tex_instr *tex, void *data)
    }
 
    nir_def *handle = nir_get_tex_src(tex, nir_tex_src_sampler_handle);
-   nir_def *metadata = lco_vulkan_sampler_descriptor(b, handle);
-   nir_def_as_tex(metadata)->backend_flags = LCO_TEX_BACKEND_SAMPLER_METADATA;
-   nir_def *max_taps = nir_ubfe_imm(b, nir_channel(b, metadata, 1),
-                                    LCO_ABI_VK_SAMPLER_ANISO_SHIFT, LCO_ABI_VK_SAMPLER_ANISO_BITS);
+   nir_def *max_taps = lco_vulkan_sampler_max_taps(b, handle);
    nir_if *enabled = nir_push_if(b, nir_ugt_imm(b, max_taps, 1));
    nir_def *face = NULL;
    if (cube)
@@ -947,12 +991,8 @@ lco_lower_anisotropic_sample(nir_builder *b, nir_tex_instr *tex, void *data)
       nir_tex_instr_add_src(query, nir_tex_src_backend2, image);
    }
    nir_def *scale = nir_i2f32(b, nir_trim_vector(b, size, spatial->num_components));
-   nir_def *axis, *major, *minor;
-   lco_anisotropic_footprint(b, dx, dy, scale, &axis, &major, &minor);
-   nir_def *limit = nir_u2f32(b, max_taps);
-   nir_def *count = nir_fclamp(b, nir_fceil(b, nir_fdiv(b, major, nir_fmax(b, minor, nir_imm_float(b, 1)))),
-                               nir_imm_float(b, 1), limit);
-   nir_def *lod = nir_flog2(b, nir_fmax(b, minor, nir_fdiv(b, major, count)));
+   nir_def *axis, *count;
+   nir_def *lod = lco_anisotropic_lod(b, dx, dy, scale, max_taps, &axis, &count);
    nir_def *sampler = lco_vulkan_sampler_descriptor(b, handle);
    nir_tex_src_type bias_src = (tex->backend_flags & LCO_TEX_BACKEND_FACE_GRADIENT)
       ? nir_tex_src_backend1 : nir_tex_src_bias;

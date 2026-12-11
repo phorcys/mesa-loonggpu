@@ -202,6 +202,10 @@ lower_texture(nir_builder *b, nir_tex_instr *tex, void *data)
          descriptor_binding(ctx->layout, var->data.descriptor_set, var->data.binding);
       if (binding->immutable_isotropic)
          tex->backend_flags |= LCO_TEX_BACKEND_IMMUTABLE_ISOTROPIC;
+      else if (tex->op == nir_texop_lod && ctx->layout->sampler_anisotropy &&
+               texture_deref &&
+               glsl_get_sampler_result_type(texture_deref->type) == GLSL_TYPE_FLOAT)
+         tex->backend_flags |= LCO_TEX_BACKEND_ANISOTROPIC_LOD_QUERY;
       nir_tex_instr_remove_src(tex, sampler);
       nir_tex_instr_add_src(tex, nir_tex_src_sampler_handle, sampler_handle);
    }

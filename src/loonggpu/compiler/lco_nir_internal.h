@@ -32,6 +32,11 @@ bool
 lco_vulkan_lower_texture_query_lod(nir_builder *b, nir_instr *instr, void *data);
 
 nir_def *
+lco_vulkan_query_lod_footprint(nir_builder *b, const nir_tex_instr *tex,
+                              nir_def *size, nir_def *dx, nir_def *dy,
+                              nir_def *isotropic);
+
+nir_def *
 lco_cube_project_footprint(nir_builder *b, nir_def *direction, nir_def **face,
                            nir_def **dx, nir_def **dy);
 

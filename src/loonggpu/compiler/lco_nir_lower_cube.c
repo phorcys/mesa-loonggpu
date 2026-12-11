@@ -710,6 +710,8 @@ lco_vulkan_cube_sample(nir_builder *b, nir_tex_instr *tex,
       gx = lco_cube_project_gradient(b, c->face, c->sc_sel, c->tc_sel, c->ma_sel, gx);
       gy = lco_cube_project_gradient(b, c->face, c->sc_sel, c->tc_sel, c->ma_sel, gy);
       lod = lco_cube_lod(b, gx, gy, size);
+      if (query_lod && sampler >= 0)
+         lod = lco_vulkan_query_lod_footprint(b, tex, size0, gx, gy, lod);
    }
    /* Sampler bias applies to both explicit and implicit LOD. */
    nir_def *shader_bias = nir_get_tex_src(tex, nir_tex_src_bias);
