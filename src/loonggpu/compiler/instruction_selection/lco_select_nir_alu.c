@@ -1948,9 +1948,14 @@ lco_scalar_is_nan_free(nir_scalar scalar, unsigned depth)
    case nir_op_frcp:
       return lco_scalar_is_nan_free(nir_scalar_chase_alu_src(scalar, 0), depth - 1);
    case nir_op_fmin:
-   case nir_op_fmax:
-      return lco_scalar_is_nan_free(nir_scalar_chase_alu_src(scalar, 0), depth - 1) ||
-             lco_scalar_is_nan_free(nir_scalar_chase_alu_src(scalar, 1), depth - 1);
+   case nir_op_fmax: {
+      const bool left = lco_scalar_is_nan_free(
+         nir_scalar_chase_alu_src(scalar, 0), depth - 1);
+      const bool right = lco_scalar_is_nan_free(
+         nir_scalar_chase_alu_src(scalar, 1), depth - 1);
+      return nir_alu_instr_is_nan_preserve(nir_def_as_alu(scalar.def))
+                ? left || right : left && right;
+   }
    case nir_op_bcsel:
       return lco_scalar_is_nan_free(nir_scalar_chase_alu_src(scalar, 1), depth - 1) &&
              lco_scalar_is_nan_free(nir_scalar_chase_alu_src(scalar, 2), depth - 1);
@@ -1969,6 +1974,94 @@ lco_f32_has_no_denorm(nir_scalar scalar)
       return magnitude == 0 || magnitude >= 0x00800000;
    }
    return lco_flushes_f32_result(scalar);
+}
+
+static bool
+lco_is_minmax_saturation(nir_scalar a, nir_scalar b)
+{
+   if (!nir_scalar_is_const(a) || nir_scalar_as_float(a) != 1.0 ||
+       !nir_scalar_is_alu(b) || nir_scalar_alu_op(b) != nir_op_fmax)
+      return false;
+
+   for (unsigned i = 0; i < 2; ++i) {
+      const nir_scalar bound = nir_scalar_chase_alu_src(b, i);
+      if (nir_scalar_is_const(bound) && nir_scalar_as_uint(bound) == 0)
+         return true;
+   }
+   return false;
+}
+
+static enum lco_status
+lco_try_select_minmax3(struct lco_isel_context *ctx, nir_alu_instr *alu,
+                       bool *matched, char *error, size_t error_size)
+{
+   *matched = false;
+   if (alu->def.bit_size != 32 || alu->def.num_components != 1 ||
+       nir_is_denorm_preserve(ctx->nir->info.float_controls_execution_mode, 32))
+      return LCO_SUCCESS;
+
+   for (unsigned side = 0; side < 2; ++side) {
+      nir_alu_instr *inner = nir_def_as_alu_or_null(alu->src[side].src.ssa);
+      if (!inner || inner->op != alu->op || inner->def.bit_size != 32 ||
+          inner->def.num_components != 1 || inner->instr.block != alu->instr.block ||
+          !list_is_singular(&inner->def.uses))
+         continue;
+
+      const nir_scalar nested = nir_get_scalar(&inner->def, 0);
+      const nir_scalar outer = nir_get_scalar(&alu->def, 0);
+      const nir_scalar inputs[] = {
+         nir_scalar_chase_alu_src(nested, 0),
+         nir_scalar_chase_alu_src(nested, 1),
+         nir_scalar_chase_alu_src(outer, side ^ 1),
+      };
+      /* Keep min(max(x, 0), 1) intact so it can use a single clamped add. */
+      if (alu->op == nir_op_fmin &&
+          (lco_is_minmax_saturation(inputs[0], inputs[1]) ||
+           lco_is_minmax_saturation(inputs[1], inputs[0])))
+         continue;
+
+      const bool preserve_nan = nir_alu_instr_is_nan_preserve(inner) ||
+                                nir_alu_instr_is_nan_preserve(alu);
+      const bool preserve_zero = nir_alu_instr_is_signed_zero_preserve(inner) ||
+                                 nir_alu_instr_is_signed_zero_preserve(alu);
+      struct lco_index src[ARRAY_SIZE(inputs)];
+      bool valid = true;
+      for (unsigned i = 0; i < ARRAY_SIZE(inputs); ++i) {
+         struct lco_isel_value value;
+         if ((preserve_nan && !lco_scalar_is_nan_free(inputs[i], 6)) ||
+             (preserve_zero && !lco_f32_has_no_denorm(inputs[i])) ||
+             !lco_get_ssa(ctx, inputs[i].def, &value)) {
+            valid = false;
+            break;
+         }
+         src[i] = value.components[inputs[i].comp];
+      }
+      if (!valid)
+         continue;
+      for (unsigned i = 0; i < ARRAY_SIZE(src); ++i) {
+         enum lco_status status =
+            lco_prepare_vop_source(ctx, src[i], &src[i], error, error_size);
+         if (status != LCO_SUCCESS)
+            return status;
+      }
+
+      const struct lco_index dest = lco_temp(ctx->program, LCO_REG_VGPR);
+      struct lco_instr *instr = alu->op == nir_op_fmin
+         ? lco_build_v_min3_f32(&ctx->builder, dest, src[0], src[1], src[2])
+         : lco_build_v_max3_f32(&ctx->builder, dest, src[0], src[1], src[2]);
+      if (!instr)
+         return lco_isel_error(error, error_size, lco_builder_failure(ctx),
+                               "failed to build three-source min/max");
+      const struct lco_isel_value result = {
+         .num_components = 1, .bit_size = 32, .components = { dest },
+      };
+      if (!lco_set_ssa(ctx, &alu->def, result))
+         return lco_isel_error(error, error_size, LCO_ERROR_INVALID_IR,
+                               "invalid three-source min/max result");
+      *matched = true;
+      break;
+   }
+   return LCO_SUCCESS;
 }
 
 /* Peel a scalar operation with one exact, constant operand. Stay on the
@@ -2098,6 +2191,13 @@ enum lco_status
 lco_select_binary_alu(struct lco_isel_context *ctx, nir_alu_instr *alu,
                       char *error, size_t error_size)
 {
+   if (alu->op == nir_op_fmin || alu->op == nir_op_fmax) {
+      bool matched;
+      enum lco_status status =
+         lco_try_select_minmax3(ctx, alu, &matched, error, error_size);
+      if (status != LCO_SUCCESS || matched)
+         return status;
+   }
    if (alu->op == nir_op_fmul) {
       bool matched;
       enum lco_status status = select_modified_add(ctx, alu, &matched, error, error_size);

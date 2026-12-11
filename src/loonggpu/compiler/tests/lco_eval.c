@@ -773,6 +773,12 @@ eval_alu(const struct lco_program *program, struct lco_eval *state, const struct
       case LCO_OPCODE_V_MAX_F32:
          result = eval_minmax(a, b, false);
          break;
+      case LCO_OPCODE_V_MIN3_F32:
+      case LCO_OPCODE_V_MAX3_F32: {
+         const bool is_min = instr->opcode == LCO_OPCODE_V_MIN3_F32;
+         result = eval_minmax(eval_minmax(a, b, is_min), c, is_min);
+         break;
+      }
       case LCO_OPCODE_V_MED3_F32:
          result = eval_median3(a, b, c);
          break;

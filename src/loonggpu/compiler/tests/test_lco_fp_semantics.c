@@ -717,6 +717,53 @@ case_minmax_flushed(struct lco_contract_run *run, bool is_min,
    ralloc_free(b.shader);
 }
 
+static void
+case_nested_minmax(struct lco_contract_run *run, bool is_min, bool preserve_nan)
+{
+   char failure[256] = {0};
+   char name[64];
+   snprintf(name, sizeof(name), "nested_%s_preserve_nan_%u",
+            is_min ? "min" : "max", preserve_nan);
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &lco_nir_options, "%s", name);
+   b.fp_math_ctrl = preserve_nan ? nir_fp_preserve_nan : 0;
+   nir_def *x = shader_input(&b);
+   nir_def *y = second_input(&b);
+   nir_def *z = nir_imm_float(&b, 2.0f);
+   nir_def *result = is_min ? nir_fmin(&b, nir_fmin(&b, x, y), z)
+                            : nir_fmax(&b, z, nir_fmax(&b, x, y));
+   store_result(&b, result);
+
+   struct lco_program program = {0};
+   bool ok = select_for_evaluation(b.shader, &program, failure, sizeof(failure));
+   if (ok) {
+      const enum lco_opcode opcode = is_min ? LCO_OPCODE_V_MIN3_F32 : LCO_OPCODE_V_MAX3_F32;
+      unsigned count = 0;
+      for (size_t block = 0; block < program.block_count; ++block)
+         for (size_t i = 0; i < program.blocks[block]->instruction_count; ++i)
+            count += program.blocks[block]->instructions[i]->opcode == opcode;
+      ok = count == !preserve_nan;
+      if (!ok)
+         snprintf(failure, sizeof(failure), "unexpected three-source min/max count: %u", count);
+   }
+   for (unsigned i = 0; ok && i < (preserve_nan ? 3 : 2); ++i) {
+      const float a[] = { -1.0f, 5.0f, NAN };
+      const float c[] = { 4.0f, 7.0f, 1.0f };
+      const float expected = is_min ? fminf(fminf(a[i], c[i]), 2.0f)
+                                    : fmaxf(fmaxf(a[i], c[i]), 2.0f);
+      uint32_t actual;
+      ok = evaluate(&program, bits_of_float(a[i]), bits_of_float(c[i]),
+                    &actual, failure, sizeof(failure));
+      if (ok && actual != bits_of_float(expected)) {
+         snprintf(failure, sizeof(failure), "got 0x%08x, expected %g", actual, expected);
+         ok = false;
+      }
+   }
+   lco_contract_check(run, name, ok, failure);
+   lco_program_finish(&program);
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -769,6 +816,10 @@ main(void)
    case_fmax(&run, "fmax_without_nan_preservation", false, false);
    case_ordered_minmax(&run, true);
    case_ordered_minmax(&run, false);
+   case_nested_minmax(&run, true, false);
+   case_nested_minmax(&run, false, false);
+   case_nested_minmax(&run, true, true);
+   case_nested_minmax(&run, false, true);
    case_minmax_flushed(&run, true, true, false, false);
    case_minmax_flushed(&run, false, true, false, false);
    case_minmax_flushed(&run, true, true, true, false);
