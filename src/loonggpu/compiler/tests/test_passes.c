@@ -2200,6 +2200,34 @@ test_hoist_at_loop_entry(void)
 }
 
 static void
+test_hoist_sampler_address_pair(void)
+{
+   struct lco_program program;
+   lco_program_init(&program, MESA_SHADER_FRAGMENT);
+   struct lco_block *preheader = lco_program_create_block(&program);
+   struct lco_block *header = lco_program_create_block(&program);
+   struct lco_builder b = lco_builder_init(&program, header);
+   const struct lco_index lo = lco_temp(&program, LCO_REG_SGPR);
+   const struct lco_index hi = lco_temp(&program, LCO_REG_SGPR);
+   struct lco_instr *copy = lco_build_p_parallelcopy_s2(
+      &b, lo, hi, lco_fixed(LCO_REG_SGPR, 6), lco_fixed(LCO_REG_SGPR, 7));
+   struct lco_index words[4];
+   for (unsigned i = 0; i < ARRAY_SIZE(words); ++i)
+      words[i] = lco_temp(&program, LCO_REG_SGPR);
+   struct lco_instr *load = lco_build_load_s_flat_w4(
+      &b, words[0], words[1], words[2], words[3], lo, hi, lco_constant(0x30));
+   expect(copy && load, "construct a sampler descriptor read in the loop header");
+   load->is_invariant_load = true;
+   expect(lco_build_b(&b, lco_constant(header->index)), "close the loop");
+   expect(lco_hoist_loop_loads(&program), "hoist descriptor address and load");
+   expect(preheader->instruction_count == 2 &&
+             preheader->instructions[0] == copy && preheader->instructions[1] == load &&
+             header->instruction_count == 1,
+          "move the invariant address pair ahead of its load in the preheader");
+   lco_program_finish(&program);
+}
+
+static void
 test_post_ra_two_address_alias(void)
 {
    struct lco_program program;
@@ -7885,6 +7913,7 @@ main(int argc, char **argv)
    RUN_TEST(test_oom_cleanup_sink());
    RUN_TEST(test_oom_sink_shared_wait());
    RUN_TEST(test_hoist_at_loop_entry());
+   RUN_TEST(test_hoist_sampler_address_pair());
    RUN_TEST(test_ir_fuzz());
    RUN_TEST(test_cfg_edge_kinds_and_layout());
    RUN_TEST(test_cfg_layout_loop_back_edge());

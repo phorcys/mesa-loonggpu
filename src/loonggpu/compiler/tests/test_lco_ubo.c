@@ -76,6 +76,40 @@ test_ubo_dynamic_address_contract(void)
    }
 }
 
+void
+test_ubo_uniform_dynamic_row(void)
+{
+   for (unsigned c = 0; c < 3; ++c) {
+      const unsigned align_offset = c == 1 ? 4 : 0;
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &lco_nir_options, "uniform dynamic UBO row");
+      nir_def *group = nir_channel(&b, nir_load_workgroup_id(&b), 0);
+      nir_def *offset = nir_iadd_imm(&b, nir_ishl_imm(&b, group, 4), align_offset);
+      nir_def *value = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), offset,
+                                    .align_mul = 16, .align_offset = align_offset,
+                                    .range_base = align_offset, .range = 64);
+      nir_store_shared(&b, value, nir_imm_int(&b, 0), .write_mask = 0xf,
+                       .align_mul = 16);
+      const struct lco_compile_options options = {.scalar_ubo_rows = c == 2};
+      struct lco_program program = {0};
+      char error[192] = {0};
+      expect(lco_select_program(b.shader, &options, &program, error, sizeof(error)) ==
+                LCO_SUCCESS, error);
+      unsigned rows = 0, words = 0;
+      for (size_t j = 0; j < program.block_count; ++j) {
+         const struct lco_block *block = program.blocks[j];
+         for (size_t i = 0; i < block->instruction_count; ++i) {
+            rows += block->instructions[i]->opcode == LCO_OPCODE_LOAD_S_BUFF_W4;
+            words += block->instructions[i]->opcode == LCO_OPCODE_LOAD_S_BUFF_W1;
+         }
+      }
+      expect(rows == (c == 0 ? 1 : 0) && words == (c == 0 ? 0 : 4),
+             "use a wide scalar read only for a complete aligned dynamic row");
+      lco_program_finish(&program);
+      ralloc_free(b.shader);
+   }
+}
+
 /* A volatile word may change between observations. Immutable words retain
  * their address-derived value, including the last word of a short binding. */
 void

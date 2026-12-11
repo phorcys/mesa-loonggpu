@@ -1344,6 +1344,13 @@ lco_try_select_mac(struct lco_isel_context *ctx, nir_alu_instr *alu,
    if (alu->def.num_components != 1 || alu->def.bit_size != 32)
       return LCO_SUCCESS;
 
+   const nir_scalar accumulator = nir_get_scalar(alu->src[2].src.ssa,
+                                                  alu->src[2].swizzle[0]);
+   if (nir_scalar_is_alu(accumulator) &&
+       (nir_scalar_alu_op(accumulator) == nir_op_fneg ||
+        nir_scalar_alu_op(accumulator) == nir_op_fabs))
+      return LCO_SUCCESS;
+
    struct lco_isel_value addend;
    if (!list_is_singular(&alu->src[2].src.ssa->uses) ||
        !lco_get_alu_src(ctx, &alu->src[2], 1, &addend) ||
@@ -1922,6 +1929,20 @@ lco_scalar_is_nan_free(nir_scalar scalar, unsigned depth)
    case nir_op_u2f32:
    case nir_op_b2f32:
       return true;
+   case nir_op_fmul: {
+      /* Integer-to-float conversion is finite. Multiplying it by a finite
+       * constant cannot produce a NaN, including when it overflows. */
+      for (unsigned i = 0; i < 2; ++i) {
+         const nir_scalar a = nir_scalar_chase_alu_src(scalar, i);
+         const nir_scalar b = nir_scalar_chase_alu_src(scalar, i ^ 1);
+         if (nir_scalar_is_const(a) && isfinite(nir_scalar_as_float(a)) &&
+             nir_scalar_is_alu(b) &&
+             (nir_scalar_alu_op(b) == nir_op_i2f32 ||
+              nir_scalar_alu_op(b) == nir_op_u2f32))
+            return true;
+      }
+      return false;
+   }
    case nir_op_fabs:
    case nir_op_fneg:
    case nir_op_frcp:
@@ -3603,11 +3624,18 @@ lco_select_pack_uvec_to_uint(struct lco_isel_context *ctx, nir_alu_instr *alu,
          continue;
       }
 
-      /* The shift amount is not a VOP inline constant, so materialise it
-       * in a VGPR rather than passing the raw literal. */
+      if (!wide) {
+         struct lco_index packed = lco_temp(ctx->program, LCO_REG_VGPR);
+         if (!lco_build_v_pack_u16_u32(&ctx->builder, packed, word, masked))
+            return lco_isel_error(error, error_size, lco_builder_failure(ctx),
+                                  "failed to pack two masked halfwords");
+         word = packed;
+         break;
+      }
+
       struct lco_index amount;
-      status = lco_materialize_vgpr(ctx, lco_constant(lane_bits * i), &amount,
-                                    error, error_size);
+      status = lco_prepare_vop_source(ctx, lco_constant(lane_bits * i), &amount,
+                                      error, error_size);
       if (status != LCO_SUCCESS)
          return status;
 

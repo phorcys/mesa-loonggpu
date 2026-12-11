@@ -80,38 +80,51 @@ test_compute_shared_exchange(void)
 void
 test_compute_shared_partial_store(void)
 {
-   nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &lco_nir_options, "LCO shared partial store");
-   b.shader->info.workgroup_size[0] = 1;
-   b.shader->info.shared_size = 64;
-   nir_def *value = nir_imm_ivec4(&b, 11, 22, 33, 44);
-   nir_store_shared(&b, value, nir_imm_int(&b, 0), .base = 8,
-                    .align_mul = 4, .write_mask = 0x5);
-   lco_preprocess_nir(b.shader);
+   const struct {
+      unsigned mask, alignment, align_offset;
+      unsigned offsets[2], bytes[2];
+   } cases[] = {
+      {0x5, 4, 0, {8, 16}, {4, 4}},
+      {0xb, 8, 0, {8, 20}, {8, 4}},
+      {0x3, 8, 4, {12, 16}, {4, 4}},
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(cases); ++c) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &lco_nir_options, "LCO shared partial store");
+      b.shader->info.workgroup_size[0] = 1;
+      b.shader->info.shared_size = 64;
+      nir_def *value = nir_imm_ivec4(&b, 11, 22, 33, 44);
+      nir_store_shared(&b, value, nir_imm_int(&b, cases[c].align_offset), .base = 8,
+                       .align_mul = cases[c].alignment,
+                       .align_offset = cases[c].align_offset,
+                       .write_mask = cases[c].mask);
+      lco_preprocess_nir(b.shader);
 
-   struct lco_program program = {0};
-   char error[192] = {0};
-   expect(lco_select_program(b.shader, NULL, &program, error, sizeof(error)) ==
-             LCO_SUCCESS,
-          error);
-   unsigned count = 0;
-   unsigned offsets[2] = {0};
-   unsigned bytes[2] = {0};
-   for (size_t i = 0; i < program.blocks[0]->instruction_count; ++i) {
-      struct lco_instr *instr = program.blocks[0]->instructions[i];
-      if (lco_opcode_infos[instr->opcode].mem_space != LCO_MEM_SPACE_LDS)
-         continue;
-      expect(count < ARRAY_SIZE(offsets),
-             "partial shared store emits only selected components");
-      offsets[count] = instr->lds_offset;
-      bytes[count] = instr->lds_bytes;
-      ++count;
+      struct lco_program program = {0};
+      char error[192] = {0};
+      expect(lco_select_program(b.shader, NULL, &program, error, sizeof(error)) ==
+                LCO_SUCCESS,
+             error);
+      unsigned count = 0;
+      unsigned offsets[2] = {0};
+      unsigned bytes[2] = {0};
+      for (size_t i = 0; i < program.blocks[0]->instruction_count; ++i) {
+         struct lco_instr *instr = program.blocks[0]->instructions[i];
+         if (lco_opcode_infos[instr->opcode].mem_space != LCO_MEM_SPACE_LDS)
+            continue;
+         expect(count < ARRAY_SIZE(offsets),
+                "partial shared store emits only selected components");
+         offsets[count] = instr->lds_offset;
+         bytes[count] = instr->lds_bytes;
+         ++count;
+      }
+      expect(count == 2 && offsets[0] == cases[c].offsets[0] &&
+                offsets[1] == cases[c].offsets[1] && bytes[0] == cases[c].bytes[0] &&
+                bytes[1] == cases[c].bytes[1],
+             "shared access metadata follows the NIR alignment and write mask");
+      lco_program_finish(&program);
+      ralloc_free(b.shader);
    }
-   expect(count == 2 && offsets[0] == 8 && offsets[1] == 16 &&
-             bytes[0] == 4 && bytes[1] == 4,
-          "shared access metadata follows the NIR write mask");
-   lco_program_finish(&program);
-   ralloc_free(b.shader);
 }
 
 void

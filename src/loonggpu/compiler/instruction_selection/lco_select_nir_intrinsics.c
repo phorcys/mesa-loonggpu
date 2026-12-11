@@ -810,20 +810,29 @@ lco_select_uniform_dynamic_ubo_load(struct lco_isel_context *ctx,
       .num_components = components,
       .bit_size = bit_size,
    };
-   unsigned slot = 0;
-   for (unsigned i = 0; i < components; ++i) {
-      const uint32_t base = bit_size == 64 ? i * 8 : i * 4;
-      const unsigned words = bit_size == 64 ? 2 : 1;
-      for (unsigned w = 0; w < words; ++w) {
-         value.components[slot] = lco_temp(ctx->program, LCO_REG_SGPR);
+   const unsigned words = components * (bit_size / 32);
+   for (unsigned i = 0; i < words; ++i)
+      value.components[i] = lco_temp(ctx->program, LCO_REG_SGPR);
+
+   /* The shifted descriptor starts at the access. Only use a wide load
+    * for a complete aligned row, and honor scalar-row allocation retry. */
+   if (words == 4 && nir_intrinsic_align(intrinsic) >= 16 &&
+       !(ctx->options && ctx->options->scalar_ubo_rows)) {
+      if (!lco_build_load_s_buff_w4(
+             &ctx->builder, value.components[0], value.components[1],
+             value.components[2], value.components[3], shifted[0], shifted[1],
+             shifted[2], shifted[3], lco_constant(0)))
+         return lco_isel_error(error, error_size, lco_builder_failure(ctx),
+                               "failed to build a uniform dynamic UBO row load");
+   } else {
+      for (unsigned i = 0; i < words; ++i) {
          if (!lco_build_load_s_buff_w1(
-                &ctx->builder, value.components[slot], shifted[0],
+                &ctx->builder, value.components[i], shifted[0],
                 shifted[1], shifted[2], shifted[3],
-                lco_constant(base + w * 4)))
+                lco_constant(i * 4)))
             return lco_isel_error(
                error, error_size, lco_builder_failure(ctx) ,
                "failed to build a uniform dynamic constant-buffer load");
-         ++slot;
       }
    }
    if (!lco_set_ssa(ctx, &intrinsic->def, value))
@@ -2131,6 +2140,11 @@ lco_select_shared_access_vector(struct lco_isel_context *ctx,
     * components[] layout lco_select_load_const establishes for 64-bit
     * vectors (components[i*2], components[i*2+1]). */
    const unsigned lane_slots = bit_size == 64 ? 2 : 1;
+   const nir_src offset = intrinsic->src[is_store ? 1 : 0];
+   const unsigned base = nir_intrinsic_base(intrinsic);
+   const bool aligned_pair = nir_src_is_const(offset)
+      ? (nir_src_as_uint(offset) + base) % 8 == 0
+      : base % 8 == 0 && nir_intrinsic_align(intrinsic) >= 8;
 
    /* Two adjacent 32-bit lanes are one 8-byte LDS access, and going through
     * load_sm_b64 is what puts the pair in an ALIGNED VGPR pair: the opcode
@@ -2140,7 +2154,7 @@ lco_select_shared_access_vector(struct lco_isel_context *ctx,
     * when the NIR alignment allows a wider access - a 4-byte-aligned pair must
     * stay two scalar loads. */
    if (!is_store && bit_size == 32 && (components == 2 || components == 4) &&
-       nir_intrinsic_align_mul(intrinsic) >= components * 4) {
+       aligned_pair) {
       struct lco_index group[4];
       for (unsigned lane = 0; lane < components; lane += 2) {
          struct lco_index lo = lco_temp(ctx->program, LCO_REG_VGPR);
@@ -2213,25 +2227,29 @@ lco_select_shared_access_vector(struct lco_isel_context *ctx,
    };
    const unsigned write_mask = is_store ? nir_intrinsic_write_mask(intrinsic)
                                         : BITFIELD_MASK(components);
-   for (unsigned lane = 0; lane < components; ++lane) {
-      /* NIR's write mask is a component mask, not a hint that the whole
-       * vector may be stored. Keep the address progression below intact, but
-       * emit no LDS request for an unselected component. */
-      const bool emit = write_mask & BITFIELD_BIT(lane);
-      if (lane > 0) {
+   unsigned address_lane = 0;
+   for (unsigned lane = 0; lane < components; ) {
+      if (!(write_mask & BITFIELD_BIT(lane))) {
+         ++lane;
+         continue;
+      }
+      const bool pair = is_store && bit_size == 32 && aligned_pair &&
+                        !(lane & 1) && lane + 1 < components &&
+                        (write_mask & BITFIELD_BIT(lane + 1));
+      if (lane != address_lane) {
          struct lco_index next = lco_temp(ctx->program, LCO_REG_VGPR);
          if (!lco_build_v_add_imm_u32(&ctx->builder, next, address,
-                                      lco_constant(bit_size / 8u))) {
+                                      lco_constant((lane - address_lane) * (bit_size / 8u)))) {
             return lco_isel_error(error, error_size, lco_builder_failure(ctx) ,
                                   "failed to advance a vector LDS address");
          }
          address = next;
+         address_lane = lane;
       }
-      if (!emit)
-         continue;
       if (is_store) {
          status = lco_select_shared_scalar_store(
-            ctx, &stored, lane * lane_slots, address, bit_size, error, error_size);
+            ctx, &stored, lane * lane_slots, address, pair ? 64 : bit_size,
+            error, error_size);
       } else if (bit_size == 64) {
          struct lco_index lo = lco_temp(ctx->program, LCO_REG_VGPR);
          struct lco_index hi = lco_temp(ctx->program, LCO_REG_VGPR);
@@ -2255,6 +2273,7 @@ lco_select_shared_access_vector(struct lco_isel_context *ctx,
       }
       if (status != LCO_SUCCESS)
          return status;
+      lane += pair ? 2 : 1;
    }
    ctx->program->uses_shared = true;
    if (is_store)
@@ -2327,16 +2346,7 @@ lco_select_shared_access(struct lco_isel_context *ctx,
    if (status != LCO_SUCCESS)
       return status;
 
-   /*
-    * A multi-component 32-bit shared store/load is a contiguous vector access:
-    * nir_zero_initialize_shared_memory emits one aligned vec4 store per
-    * invocation (VK_KHR_zero_initialize_workgroup_memory), and NIR also
-    * produces vector shared accesses from lowered explicit-io code.  The
-    * hardware has no 128-bit LDS form, so split the access into one LDS
-    * instruction per 32-bit lane at consecutive addresses.  One LDS width per
-    * access is the whole point of the split, not an approximation: a single
-    * load_sm_b32/store_sm_b32 is exactly the right carrier.
-    */
+   /* LG200 supports at most eight bytes per LDS instruction. */
    if (components > 1)
       return lco_select_shared_access_vector(ctx, intrinsic, is_store,
                                              bit_size, components, slots,
@@ -2590,8 +2600,8 @@ lco_select_shared_memory(struct lco_isel_context *ctx, nir_intrinsic_instr *intr
          ++component;
       if (component >= data->num_components)
          break;
-      const unsigned width = !atomic && !store &&
-                             instr->opcode == LCO_OPCODE_LOAD_SM_B64 &&
+      const unsigned width = (instr->opcode == LCO_OPCODE_LOAD_SM_B64 ||
+                              instr->opcode == LCO_OPCODE_STORE_SM_B64) &&
                              data->bit_size == 32 ? 2 : 1;
       lco_mark_shared_access(ctx, intrinsic, store, atomic, component, width,
                              instr, element_bytes);

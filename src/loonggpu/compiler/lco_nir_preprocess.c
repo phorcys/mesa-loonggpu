@@ -2063,21 +2063,30 @@ lco_vectorize_address_reads(unsigned align_mul, unsigned align_offset,
    return low->intrinsic == high->intrinsic &&
           (low->intrinsic == nir_intrinsic_load_global ||
            low->intrinsic == nir_intrinsic_load_ssbo) &&
-          bit_size >= 32 && components * bit_size <= 128 &&
+          /* Keep each original scalar width. Packing two narrow reads into
+           * a dword introduces unpack operations after narrow legalization. */
+          bit_size >= 32 && low->def.bit_size == bit_size &&
+          high->def.bit_size == bit_size && components * bit_size <= 128 &&
           align_mul >= 4 && align_offset % 4 == 0 && hole_size <= 0;
 }
 
-static bool
-lco_has_global_load(nir_shader *nir)
+static nir_variable_mode
+lco_address_read_modes(nir_shader *nir)
 {
+   nir_variable_mode modes = 0;
    nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
       nir_foreach_instr(instr, block) {
-         if (instr->type == nir_instr_type_intrinsic &&
-             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_global)
-            return true;
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+         if (op == nir_intrinsic_load_ssbo)
+            modes |= nir_var_mem_ssbo;
+         if (op == nir_intrinsic_load_global &&
+             nir->info.stage != MESA_SHADER_COMPUTE)
+            modes |= nir_var_mem_global;
       }
    }
-   return false;
+   return modes;
 }
 
 static bool
@@ -2771,13 +2780,14 @@ lco_preprocess_nir_internal(nir_shader *nir, bool sample_v_flip,
    NIR_PASS(_, nir, nir_lower_flrp, 32 | 64, false);
    NIR_PASS(_, nir, nir_normalize_sin_cos);
    lco_scalarize_nir(nir);
-   if (vulkan && nir->info.stage != MESA_SHADER_COMPUTE && lco_has_global_load(nir)) {
+   const nir_variable_mode address_reads = vulkan ? lco_address_read_modes(nir) : 0;
+   if (address_reads) {
       /* Deduplicate the descriptor loads and then the global loads derived
        * from them. Each merge can expose another shared level of addresses.
        * The vectorizer orders reads against potentially aliasing writes. */
       const nir_load_store_vectorize_options vectorize = {
          .callback = lco_vectorize_address_reads,
-         .modes = nir_var_mem_global | nir_var_mem_ssbo,
+         .modes = address_reads,
          .robust_modes = nir_var_mem_ssbo,
       };
       for (;;) {

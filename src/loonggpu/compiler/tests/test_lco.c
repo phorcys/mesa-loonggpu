@@ -793,6 +793,7 @@ main(int argc, char **argv)
    RUN_TEST(test_masked_lds_spill_reload());
    RUN_TEST(test_ssbo_dynamic_addressing());
    RUN_TEST(test_ubo_dynamic_address_contract());
+   RUN_TEST(test_ubo_uniform_dynamic_row());
    RUN_TEST(test_ubo_window_read_values());
    RUN_TEST(test_ubo_scalar_offset_beyond_16_bits());
    RUN_TEST(test_robust_ubo_constant_end_address());

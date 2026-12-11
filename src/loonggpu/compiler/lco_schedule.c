@@ -38,6 +38,25 @@ lco_is_scalar_load(enum lco_format format)
           format == LCO_FORMAT_LOAD_S_BUFF;
 }
 
+static bool
+lco_is_descriptor_base_copy(const struct lco_block *block, size_t i)
+{
+   const struct lco_instr *copy = block->instructions[i];
+   if (copy->opcode != LCO_OPCODE_P_PARALLELCOPY_S2 ||
+       i + 1 == block->instruction_count)
+      return false;
+
+   const struct lco_instr *load = block->instructions[i + 1];
+   const enum lco_format format = lco_opcode_infos[load->opcode].format;
+   return load->is_invariant_load && format == LCO_FORMAT_LOAD_S_FLAT_W4 &&
+          copy->defs[0].kind == LCO_INDEX_TEMP &&
+          copy->defs[1].kind == LCO_INDEX_TEMP &&
+          load->srcs[0].kind == LCO_INDEX_TEMP &&
+          load->srcs[1].kind == LCO_INDEX_TEMP &&
+          copy->defs[0].value == load->srcs[0].value &&
+          copy->defs[1].value == load->srcs[1].value;
+}
+
 
 /* Only the uniform-buffer row loads are sunk.  The flat loads carry the
  * descriptor, push-constant and streamout words; sinking those lengthens the
@@ -420,11 +439,12 @@ lco_hoist_loop_loads(struct lco_program *program)
             struct lco_instr *instr = header->instructions[i];
             const enum lco_format format =
                lco_opcode_infos[instr->opcode].format;
-            if (!lco_is_scalar_load(format))
+            if (!lco_is_scalar_load(format) &&
+                !lco_is_descriptor_base_copy(header, i))
                continue;
 
             bool invariant = true;
-            const size_t region_end = loop_end_at[h];
+            const size_t region_end = loop_end;
             /* The load executes only on the lanes its gate selects.  Leaving
              * the loop keeps that only when the gate cannot be recomputed
              * inside it; an unproven gate would run the load on the

@@ -1267,6 +1267,19 @@ lco_normalize_txd_gradients(nir_builder *b, nir_instr *instr, void *data)
       nir_def *size = nir_build_texture_query(
          b, tex, nir_texop_txs, ddx->num_components, nir_type_int32,
          false, true);
+      nir_tex_instr *query = nir_def_as_tex(size);
+      query->texture_non_uniform = tex->texture_non_uniform;
+      /* Image extents are independent of the sampler. Use the same NIR
+       * expression for all taps on one view, even with separate samplers. */
+      query->sampler_index = 0;
+      query->is_shadow = false;
+      query->is_new_style_shadow = false;
+      for (unsigned i = query->num_srcs; i-- > 0;) {
+         const nir_tex_src_type type = query->src[i].src_type;
+         if (type == nir_tex_src_sampler_deref || type == nir_tex_src_sampler_offset ||
+             type == nir_tex_src_sampler_handle)
+            nir_tex_instr_remove_src(query, i);
+      }
       /* An array target's txs is wider than the spatial gradient tuple
        * (2D array -> {w, h, layers}); keep only the spatial axes. */
       texel_scale =
