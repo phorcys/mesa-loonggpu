@@ -194,6 +194,11 @@ struct lco_isel_context {
    struct lco_isel_descriptor_cache_entry
       descriptor_cache[LCO_ISEL_DESCRIPTOR_CACHE_SIZE];
    unsigned descriptor_cache_count;
+   /* A dynamic handle can name several records in the same descriptor slot. */
+   const struct lco_block *descriptor_pointer_block;
+   struct lco_index descriptor_pointer_handle;
+   struct lco_index descriptor_set_pointer[2];
+   struct lco_index descriptor_slot_offset;
    struct lco_builder builder;
    /* Phi plan: one entry per phi, with a per-predecessor copy emitted at
     * the end of the predecessor block. */

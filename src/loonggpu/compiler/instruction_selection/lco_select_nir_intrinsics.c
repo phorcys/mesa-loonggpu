@@ -277,6 +277,63 @@ lco_clip_record_handle(const struct lco_isel_context *ctx, uint64_t handle)
           (ctx->program->stage == MESA_SHADER_VERTEX || ctx->program->stage == MESA_SHADER_GEOMETRY);
 }
 
+static enum lco_status
+lco_resolve_dynamic_descriptor_slot(struct lco_isel_context *ctx,
+                                    struct lco_index handle,
+                                    struct lco_index pointer[2],
+                                    struct lco_index *slot_offset,
+                                    char *error, size_t error_size)
+{
+   const bool cacheable = handle.kind == LCO_INDEX_TEMP && !handle.modifiers;
+   if (cacheable && ctx->descriptor_pointer_block == ctx->builder.block &&
+       ctx->descriptor_pointer_handle.value == handle.value) {
+      memcpy(pointer, ctx->descriptor_set_pointer, sizeof(ctx->descriptor_set_pointer));
+      *slot_offset = ctx->descriptor_slot_offset;
+      return LCO_SUCCESS;
+   }
+
+   struct lco_builder *b = &ctx->builder;
+   const unsigned set_bits = util_bitcount(LCO_ABI_VK_DESCRIPTOR_SET_MASK);
+   const unsigned stride_shift = util_logbase2(LCO_ABI_VK_DESCRIPTOR_POINTER_STRIDE);
+   const struct lco_index root_lo = lco_fixed(LCO_REG_SGPR, LCO_ABI_FS_RESOURCE_ROOT_LO);
+   const struct lco_index root_hi = lco_fixed(LCO_REG_SGPR, LCO_ABI_FS_RESOURCE_ROOT_LO + 1);
+   const struct lco_index set = lco_temp(ctx->program, LCO_REG_SGPR);
+   const struct lco_index displacement = lco_temp(ctx->program, LCO_REG_SGPR);
+   const struct lco_index lo = lco_temp(ctx->program, LCO_REG_SGPR);
+   const struct lco_index hi = lco_temp(ctx->program, LCO_REG_SGPR);
+   const struct lco_index aligned_lo = lco_temp(ctx->program, LCO_REG_SGPR);
+   const struct lco_index aligned_hi = lco_temp(ctx->program, LCO_REG_SGPR);
+   struct lco_index words[4];
+   for (unsigned i = 0; i < ARRAY_SIZE(words); ++i)
+      words[i] = lco_temp(ctx->program, LCO_REG_SGPR);
+   *slot_offset = lco_temp(ctx->program, LCO_REG_SGPR);
+
+   if (!lco_build_s_bfe_u32(b, set, handle,
+                             lco_constant(LCO_ABI_VK_DESCRIPTOR_SET_SHIFT),
+                             lco_constant(set_bits)) ||
+       !lco_build_s_sll_b32(b, displacement, set, lco_constant(stride_shift)) ||
+       !lco_build_s_add_i32(b, lo, root_lo, displacement) ||
+       !lco_build_s_cmp_lt_u32(b, lco_scc(), lo, root_lo) ||
+       !lco_build_s_addc_u32(b, hi, root_hi, lco_constant(0), lco_scc()) ||
+       !lco_build_p_parallelcopy_s2(b, aligned_lo, aligned_hi, lo, hi) ||
+       !lco_build_load_s_flat_w4(b, words[0], words[1], words[2], words[3],
+                                  aligned_lo, aligned_hi, lco_constant(0)) ||
+       !lco_build_s_and_imm_b32(b, *slot_offset, handle,
+                                 lco_constant(LCO_ABI_VK_DESCRIPTOR_OFFSET_MASK)))
+      return lco_isel_error(error, error_size, lco_builder_failure(ctx),
+                            "failed to resolve the dynamic descriptor slot");
+
+   pointer[0] = words[0];
+   pointer[1] = words[1];
+   if (cacheable) {
+      ctx->descriptor_pointer_block = ctx->builder.block;
+      ctx->descriptor_pointer_handle = handle;
+      memcpy(ctx->descriptor_set_pointer, pointer, sizeof(ctx->descriptor_set_pointer));
+      ctx->descriptor_slot_offset = *slot_offset;
+   }
+   return LCO_SUCCESS;
+}
+
 enum lco_status
 lco_resolve_vulkan_descriptor_address(struct lco_isel_context *ctx,
                                       struct lco_index handle,
@@ -370,56 +427,12 @@ lco_resolve_vulkan_descriptor_address(struct lco_isel_context *ctx,
       return lco_isel_error(error, error_size, LCO_ERROR_UNSUPPORTED,
                             "indirect descriptor handle must be scalar SGPR");
 
-   struct lco_index set = lco_temp(ctx->program, LCO_REG_SGPR);
-   struct lco_index masked_set = lco_temp(ctx->program, LCO_REG_SGPR);
-   struct lco_index pointer_offset = lco_temp(ctx->program, LCO_REG_SGPR);
-   struct lco_index pointer_address[2] = {
-      lco_temp(ctx->program, LCO_REG_SGPR),
-      lco_temp(ctx->program, LCO_REG_SGPR),
-   };
-   if (!lco_build_s_srl_b32(
-          &ctx->builder, set, handle,
-          lco_constant(LCO_ABI_VK_DESCRIPTOR_SET_SHIFT)) ||
-       !lco_build_s_and_imm_b32(
-          &ctx->builder, masked_set, set,
-          lco_constant(LCO_ABI_VK_DESCRIPTOR_SET_MASK)) ||
-       !lco_build_s_mul_imm_i32(
-          &ctx->builder, pointer_offset, masked_set,
-          lco_constant(LCO_ABI_VK_DESCRIPTOR_POINTER_STRIDE)) ||
-       !lco_build_s_add_i32(
-          &ctx->builder, pointer_address[0],
-          lco_fixed(LCO_REG_SGPR, LCO_ABI_FS_RESOURCE_ROOT_LO),
-          pointer_offset) ||
-       !lco_build_s_cmp_lt_u32(
-          &ctx->builder, lco_scc(), pointer_address[0],
-          lco_fixed(LCO_REG_SGPR, LCO_ABI_FS_RESOURCE_ROOT_LO)) ||
-       !lco_build_s_addc_u32(
-          &ctx->builder, pointer_address[1],
-          lco_fixed(LCO_REG_SGPR, LCO_ABI_FS_RESOURCE_ROOT_LO + 1),
-          lco_constant(0), lco_scc()))
-      return lco_isel_error(error, error_size, lco_builder_failure(ctx) ,
-                            "failed to compute indirect descriptor set pointer");
-
-   struct lco_index table_base[2] = {
-      lco_temp(ctx->program, LCO_REG_SGPR),
-      lco_temp(ctx->program, LCO_REG_SGPR),
-   };
-   if (!lco_build_p_parallelcopy_s2(
-          &ctx->builder, table_base[0], table_base[1], pointer_address[0],
-          pointer_address[1]))
-      return lco_isel_error(error, error_size, lco_builder_failure(ctx) ,
-                            "failed to align indirect descriptor table address");
-
-   struct lco_index pointer[4];
-   for (unsigned i = 0; i < ARRAY_SIZE(pointer); i++)
-      pointer[i] = lco_temp(ctx->program, LCO_REG_SGPR);
-   if (!lco_build_load_s_flat_w4(
-          &ctx->builder, pointer[0], pointer[1], pointer[2], pointer[3],
-          table_base[0], table_base[1], lco_constant(0)))
-      return lco_isel_error(error, error_size, lco_builder_failure(ctx) ,
-                            "failed to load dynamic descriptor set pointer");
-
-   struct lco_index masked_offset = lco_temp(ctx->program, LCO_REG_SGPR);
+   struct lco_index pointer[2], masked_offset;
+   enum lco_status status =
+      lco_resolve_dynamic_descriptor_slot(ctx, handle, pointer, &masked_offset,
+                                          error, error_size);
+   if (status != LCO_SUCCESS)
+      return status;
    struct lco_index offset = masked_offset;
    if (extra_offset)
       offset = lco_temp(ctx->program, LCO_REG_SGPR);
@@ -429,10 +442,7 @@ lco_resolve_vulkan_descriptor_address(struct lco_isel_context *ctx,
    };
    base[0] = lco_temp(ctx->program, LCO_REG_SGPR);
    base[1] = lco_temp(ctx->program, LCO_REG_SGPR);
-   if (!lco_build_s_and_imm_b32(
-          &ctx->builder, masked_offset, handle,
-          lco_constant(LCO_ABI_VK_DESCRIPTOR_OFFSET_MASK)) ||
-       (extra_offset &&
+   if ((extra_offset &&
         !lco_build_s_add_imm_i32(&ctx->builder, offset, masked_offset,
                                  lco_constant(extra_offset))) ||
        !lco_build_s_add_i32(&ctx->builder, computed[0], pointer[0], offset) ||
