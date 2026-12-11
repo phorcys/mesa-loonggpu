@@ -407,8 +407,9 @@ lco_tex_load_image(struct lco_isel_context *ctx,
    if (!image_cached) {
       struct lco_index image_base[2];
       struct lco_index image_offset;
-      if (ctx->options &&
-          ctx->options->frontend.vulkan_descriptor_handles_are_indirect) {
+      const bool indirect = ctx->options &&
+         ctx->options->frontend.vulkan_descriptor_handles_are_indirect;
+      if (indirect) {
          enum lco_status status = lco_resolve_vulkan_descriptor_address(
             ctx, texture_value, 0, image_base, &image_offset, error,
             error_size);
@@ -447,8 +448,7 @@ lco_tex_load_image(struct lco_isel_context *ctx,
             error, error_size, LCO_ERROR_UNSUPPORTED,
             "texture descriptor handles must be constant or uniform byte offsets");
       }
-      if (image_base[0].kind != LCO_INDEX_FIXED ||
-          image_base[0].value != LCO_ABI_FS_RESOURCE_ROOT_LO) {
+      if (!indirect && image_base[0].kind != LCO_INDEX_FIXED) {
          /* The flat load reads a consecutive aligned SGPR pair; pack the
           * computed base through a scalar parallel copy. */
          struct lco_index base_pair[2] = {
@@ -727,8 +727,9 @@ lco_tex_load_sampler(struct lco_isel_context *ctx,
          sampler[i] = ctx->sampler_descriptors[cache_slot][i];
       return LCO_SUCCESS;
    }
-   if (ctx->options &&
-       ctx->options->frontend.vulkan_descriptor_handles_are_indirect) {
+   const bool indirect = ctx->options &&
+      ctx->options->frontend.vulkan_descriptor_handles_are_indirect;
+   if (indirect) {
       enum lco_status status = lco_resolve_vulkan_descriptor_address(
          ctx, sampler_value, LCO_ABI_VK_DESCRIPTOR_SAMPLER_OFFSET,
          sampler_base, &sampler_offset, error, error_size);
@@ -785,8 +786,8 @@ lco_tex_load_sampler(struct lco_isel_context *ctx,
     * measure the pointer and materialize only one dword. */
    for (unsigned i = 0; i < 4; ++i)
       sampler[i] = lco_temp(ctx->program, LCO_REG_SGPR);
-   if (!lco_build_load_s_flat_w4(
-          &ctx->builder, sampler[0], sampler[1], sampler[2], sampler[3],
+   if (!lco_load_private_record(
+          &ctx->builder, sampler,
           sampler_base[0], sampler_base[1], sampler_offset)) {
       return lco_isel_error(error, error_size, lco_builder_failure(ctx) ,
                             "failed to load the texture sampler descriptor");

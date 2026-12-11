@@ -943,16 +943,15 @@ lco_lower_anisotropic_sample(nir_builder *b, nir_tex_instr *tex, void *data)
 
    nir_def *handle = nir_get_tex_src(tex, nir_tex_src_sampler_handle);
    nir_def *max_taps = lco_vulkan_sampler_max_taps(b, handle);
-   nir_if *enabled = nir_push_if(b, nir_ugt_imm(b, max_taps, 1));
-   nir_def *face = NULL;
-   if (cube)
-      spatial = lco_cube_project_footprint(b, spatial, &face, &dx, &dy);
    nir_def *texture_handle = nir_get_tex_src(tex, nir_tex_src_texture_handle);
+   nir_def *sampler = NULL;
    nir_def *image = NULL;
    if (tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array &&
-       !reference && texture_handle) {
-      /* The descriptor is immutable across the footprint taps. Share the
-       * eight words with the size query in the loop preheader. */
+       !reference && texture_handle &&
+       !nir_get_tex_src(tex, nir_tex_src_backend1) &&
+       !nir_get_tex_src(tex, nir_tex_src_backend2)) {
+      /* Both arms use the same descriptors. Load them before the branch and
+       * feed the size query and the tap loop from the same words. */
       nir_tex_instr *query = nir_tex_instr_create(b->shader, 1);
       query->op = nir_texop_descriptor_amd;
       query->sampler_dim = GLSL_SAMPLER_DIM_2D;
@@ -961,7 +960,12 @@ lco_lower_anisotropic_sample(nir_builder *b, nir_tex_instr *tex, void *data)
       nir_def_init(&query->instr, &query->def, 8, 32);
       nir_builder_instr_insert(b, &query->instr);
       image = &query->def;
+      sampler = lco_vulkan_sampler_descriptor(b, handle);
    }
+   nir_if *enabled = nir_push_if(b, nir_ugt_imm(b, max_taps, 1));
+   nir_def *face = NULL;
+   if (cube)
+      spatial = lco_cube_project_footprint(b, spatial, &face, &dx, &dy);
    nir_def *size = nir_build_texture_query(b, tex, nir_texop_txs, spatial->num_components + tex->is_array,
                                             nir_type_int32, false, true);
    if (image) {
@@ -972,7 +976,8 @@ lco_lower_anisotropic_sample(nir_builder *b, nir_tex_instr *tex, void *data)
    nir_def *scale = nir_i2f32(b, nir_trim_vector(b, size, spatial->num_components));
    nir_def *axis, *count;
    nir_def *lod = lco_anisotropic_lod(b, dx, dy, scale, max_taps, &axis, &count);
-   nir_def *sampler = lco_vulkan_sampler_descriptor(b, handle);
+   if (!sampler)
+      sampler = lco_vulkan_sampler_descriptor(b, handle);
    nir_tex_src_type bias_src = (tex->backend_flags & LCO_TEX_BACKEND_FACE_GRADIENT)
       ? nir_tex_src_backend1 : nir_tex_src_bias;
    lod = nir_fadd(b, lod, lco_vulkan_sample_bias(b, nir_channel(b, sampler, 2),
@@ -1055,6 +1060,11 @@ lco_lower_anisotropic_sample(nir_builder *b, nir_tex_instr *tex, void *data)
    nir_push_else(b, enabled);
    nir_tex_instr *native = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
    nir_builder_instr_insert(b, &native->instr);
+   if (image) {
+      native->backend_flags |= LCO_TEX_BACKEND_PREFETCHED_DESCRIPTORS;
+      nir_tex_instr_add_src(native, nir_tex_src_backend1, sampler);
+      nir_tex_instr_add_src(native, nir_tex_src_backend2, image);
+   }
    nir_pop_if(b, enabled);
    nir_def_replace(&tex->def, nir_if_phi(b, filtered, &native->def));
    return true;
