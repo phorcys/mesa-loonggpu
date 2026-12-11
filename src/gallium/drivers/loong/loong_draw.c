@@ -252,7 +252,6 @@ loong_key_fill_sampler_lod(struct loong_context *ctx,
                            enum mesa_shader_stage stage,
                            struct loong_shader_key *key)
 {
-   key->samplers_single_level = true;
    for (unsigned i = 0; i < LOONG_MAX_TEXTURE_SAMPLERS; ++i) {
       const struct pipe_sampler_view *view = NULL;
       const struct pipe_sampler_state *sampler = NULL;
@@ -260,14 +259,12 @@ loong_key_fill_sampler_lod(struct loong_context *ctx,
                                              &sampler) ||
           !view->texture || view->texture->target == PIPE_BUFFER)
          continue;
-      /* A mip chain makes the LOD metric matter, and a cube target needs the
-       * promotion for correctness rather than consistency: LCO's cube path
-       * derives {s, t, face} only, so the native implicit form samples the
-       * wrong face. */
-      if (view->u.tex.last_level != view->u.tex.first_level ||
-          view->texture->target == PIPE_TEXTURE_CUBE ||
-          view->texture->target == PIPE_TEXTURE_CUBE_ARRAY)
-         key->samplers_single_level = false;
+      if (stage == MESA_SHADER_FRAGMENT && view->target == PIPE_TEXTURE_2D &&
+          (view->u.tex.last_level == view->u.tex.first_level ||
+           sampler->min_mip_filter == PIPE_TEX_MIPFILTER_NONE) &&
+          sampler->min_img_filter == sampler->mag_img_filter &&
+          sampler->max_anisotropy <= 1)
+         key->native_implicit_sampler_mask |= BITFIELD_BIT(i);
       key->sampler_lod[i].fold = true;
       key->sampler_lod[i].bias = sampler->lod_bias;
       const bool cube_view = view->target == PIPE_TEXTURE_CUBE ||

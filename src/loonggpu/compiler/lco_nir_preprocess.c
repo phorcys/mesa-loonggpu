@@ -2677,13 +2677,8 @@ lco_preprocess_nir_internal(nir_shader *nir, bool sample_v_flip,
     * The promotion duplicates gradient work per sample, so a pathological
     * shader (fp-indirections2's 128 indirections) is left on the native
     * implicit metric rather than overflowing the 16-bit code_size field. */
-   const bool promote_implicit =
-      promote_implicit_gradients &&
-      lco_count_promotable_implicit_samples(nir) <=
-         LCO_MAX_PROMOTED_IMPLICIT_SAMPLES;
-   nir_shader_instructions_pass(nir, lco_explicit_implicit_gradients,
-                                nir_metadata_control_flow,
-                                (void *)&promote_implicit);
+   if (promote_implicit_gradients)
+      lco_promote_implicit_gradients(nir, 0);
    nir_shader_instructions_pass(nir, lco_normalize_txd_gradients,
                                 nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_lower_tex,
@@ -3051,19 +3046,15 @@ lco_preprocess_nir_gradients(nir_shader *nir, bool promote_implicit)
    return lco_preprocess_nir_with_sample_v_flip(nir, false, 0, promote_implicit);
 }
 
-/* See lco_compile.h: the frontend decides per variant, because only it knows
- * whether every sampler bound to the stage is single-level. */
 void
-lco_promote_implicit_gradients(nir_shader *nir)
+lco_promote_implicit_gradients(nir_shader *nir, uint32_t native_samplers)
 {
-   if (!nir || nir->info.stage != MESA_SHADER_FRAGMENT)
+   if (!nir || !nir_shader_supports_implicit_lod(nir) ||
+       lco_count_promotable_implicit_samples(nir, native_samplers) >
+          LCO_MAX_PROMOTED_IMPLICIT_SAMPLES)
       return;
-   if (lco_count_promotable_implicit_samples(nir) >
-       LCO_MAX_PROMOTED_IMPLICIT_SAMPLES)
-      return;
-   bool promote = true;
    nir_shader_instructions_pass(nir, lco_explicit_implicit_gradients,
-                                nir_metadata_control_flow, (void *)&promote);
+                                nir_metadata_control_flow, &native_samplers);
 }
 
 /* See lco_compile.h: the Vulkan frontends own this policy, because only they

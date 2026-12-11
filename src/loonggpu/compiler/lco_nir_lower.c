@@ -450,79 +450,58 @@ lco_round_array_coord(nir_builder *b, nir_instr *instr, void *data)
 }
 
 
-/* Count the implicit samples this pass would promote.  The promotion adds a
- * per-sample gradient + LOD-normalization sequence, so its binary cost is
- * linear in this count.  lco_preprocess_nir uses the count to keep the
- * promoted binary inside the 16-bit Shader Info code_size field. */
+/* Cube gradients need the derivative of the projected coordinate, not
+ * the derivative of the incoming direction. Leave cube samples implicit. */
+bool
+lco_can_promote_implicit_sample(const nir_tex_instr *tex)
+{
+   if (tex->op != nir_texop_tex || tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
+       tex->is_array || tex->is_shadow ||
+       nir_tex_instr_src_index(tex, nir_tex_src_projector) >= 0)
+      return false;
+
+   const int coord = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   return coord >= 0 && tex->src[coord].src.ssa->num_components == 2 &&
+      !nir_src_is_const(tex->src[coord].src);
+}
+
+static bool
+lco_promote_sample(const nir_tex_instr *tex, uint32_t native_samplers)
+{
+   return lco_can_promote_implicit_sample(tex) &&
+      (tex->sampler_index >= 32 ||
+       !(native_samplers & BITFIELD_BIT(tex->sampler_index)));
+}
+
 unsigned
-lco_count_promotable_implicit_samples(nir_shader *nir)
+lco_count_promotable_implicit_samples(nir_shader *nir, uint32_t native_samplers)
 {
    unsigned count = 0;
-   nir_foreach_function_impl (impl, nir) {
-      nir_foreach_block (block, impl) {
-         nir_foreach_instr (instr, block) {
-            if (instr->type != nir_instr_type_tex)
-               continue;
-            nir_tex_instr *tex = nir_instr_as_tex(instr);
-            if (tex->op != nir_texop_tex ||
-                (tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
-                 tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE) ||
-                tex->is_array || tex->is_shadow ||
-                nir_tex_instr_src_index(tex, nir_tex_src_projector) >= 0)
-               continue;
-            int coord_index = nir_tex_instr_src_index(tex, nir_tex_src_coord);
-            unsigned coord_components =
-               tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ? 3 : 2;
-            if (coord_index < 0 ||
-                tex->src[coord_index].src.ssa->num_components !=
-                   coord_components ||
-                nir_src_is_const(tex->src[coord_index].src))
-               continue;
-            ++count;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex)
+               count += lco_promote_sample(nir_instr_as_tex(instr), native_samplers);
          }
       }
    }
    return count;
 }
 
-
 bool
 lco_explicit_implicit_gradients(nir_builder *b, nir_instr *instr, void *data)
 {
-   /* data is a const bool *: false disables the promotion for the whole
-    * shader (see lco_count_promotable_implicit_samples). */
-   if (data && !*(const bool *)data)
-      return false;
+   const uint32_t native_samplers = *(const uint32_t *)data;
    if (!nir_shader_supports_implicit_lod(b->shader) ||
        instr->type != nir_instr_type_tex)
       return false;
 
    nir_tex_instr *tex = nir_instr_as_tex(instr);
-   /* Cube samples are deliberately not promoted.  The promotion replaces the
-    * texture unit's implicit level with explicit gradients of the coordinate
-    * value, which is right for a 2D sample, where the coordinate is (s, t),
-    * and wrong for a cube sample, whose coordinate is the raw GLSL direction:
-    * the derivative the level metric needs is the quotient-rule projection of
-    * that direction onto the face, not the direction's own derivative.
-    * Promoting a cube sample therefore computes a meaningless level and lands
-    * on a far mip.  Leaving the op as nir_texop_tex lets the selector emit a
-    * plain implicit sample carrying only the three projected values
-    * (v6 = s, v7 = t, v8 = face, no derivative operands). */
-   if (tex->op != nir_texop_tex ||
-       tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
-       tex->is_array || tex->is_shadow ||
-       nir_tex_instr_src_index(tex, nir_tex_src_projector) >= 0)
-      return false;
-
-   int coord_index = nir_tex_instr_src_index(tex, nir_tex_src_coord);
-   const unsigned coord_components = 2;
-   if (coord_index < 0 ||
-       tex->src[coord_index].src.ssa->num_components != coord_components ||
-       nir_src_is_const(tex->src[coord_index].src))
+   if (!lco_promote_sample(tex, native_samplers))
       return false;
 
    b->cursor = nir_before_instr(instr);
-   nir_def *coord = tex->src[coord_index].src.ssa;
+   nir_def *coord = nir_get_tex_src(tex, nir_tex_src_coord);
    nir_tex_instr_add_src(tex, nir_tex_src_ddx, nir_ddx(b, coord));
    nir_tex_instr_add_src(tex, nir_tex_src_ddy, nir_ddy(b, coord));
    tex->op = nir_texop_txd;

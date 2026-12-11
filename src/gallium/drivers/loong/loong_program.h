@@ -17,10 +17,8 @@
 struct loong_context;
 
 struct loong_shader_key {
-   /* Every sampler bound to this stage refers to a single-level view, so an
-    * implicit-LOD sample has no LOD metric to honour and the cheaper native
-    * form is exact. */
-   bool samplers_single_level;
+   /* Units where the LOD metric cannot change filtering or mip selection. */
+   uint32_t native_implicit_sampler_mask;
    bool geometry_pipeline;
    bool flatshade_color;
    bool polygon_stipple;

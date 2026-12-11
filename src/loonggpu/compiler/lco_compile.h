@@ -184,11 +184,10 @@ bool lco_preprocess_nir_gradients(nir_shader *nir, bool promote_implicit);
 bool lco_nir_lower_cube_seamless(
    nir_shader *shader, const struct lco_sampler_lod_state *sampler_lod, unsigned count);
 
-/* Rewrite this shader's implicit-LOD 2D/cube samples into explicit-gradient
- * ones so both paths share a LOD metric.  Applied by the frontend per variant,
- * because a stage whose samplers are all single-level has no metric to honour
- * and should keep the cheaper native form. */
-void lco_promote_implicit_gradients(nir_shader *nir);
+/* Rewrite implicit 2D samples to use the explicit-gradient LOD metric.
+ * The frontend may mark individual sampler units as safe for native sampling. */
+bool lco_can_promote_implicit_sample(const nir_tex_instr *tex);
+void lco_promote_implicit_gradients(nir_shader *nir, uint32_t native_samplers);
 /* The early scratch-spill budget is per call; zero falls back to the
  * LCO_FLAG_SCRATCH_SPILL environment value.  It is not process/thread state,
  * so two concurrent pipeline compilations cannot observe each other's

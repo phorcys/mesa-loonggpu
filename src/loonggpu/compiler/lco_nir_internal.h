@@ -124,7 +124,7 @@ lco_narrow_mem_access_size_align(nir_intrinsic_op intrin, uint8_t bytes,
 #define LCO_MAX_PROMOTED_IMPLICIT_SAMPLES 32
 
 unsigned
-lco_count_promotable_implicit_samples(nir_shader *nir);
+lco_count_promotable_implicit_samples(nir_shader *nir, uint32_t native_samplers);
 
 bool
 lco_explicit_implicit_gradients(nir_builder *b, nir_instr *instr, void *data);

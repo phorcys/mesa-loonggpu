@@ -473,29 +473,39 @@ test_gradient_promotion_key(struct pipe_context *ctx, bool force)
 {
    struct pipe_shader_state cso = {
       .type = PIPE_SHADER_IR_NIR,
-      .ir.nir = build_texture_fs(0, LOONG_MAX_TEXTURE_SAMPLERS),
+      .ir.nir = build_texture_fs(0, 7),
    };
    void *state = ctx->create_fs_state(ctx, &cso);
    CHECK(state, "create an implicit-LOD fragment shader");
    if (!state)
       return;
 
-   struct loong_shader_key key = {.samplers_single_level = true};
-   const struct loong_shader_variant *single, *mips;
+   struct loong_shader_key key = {.native_implicit_sampler_mask = BITFIELD_BIT(0)};
+   const struct loong_shader_variant *mixed, *mips, *native, *unused;
    char error[160];
    enum loong_shader_status a =
-      loong_shader_get_variant(state, &key, &single, error, sizeof(error));
-   key.samplers_single_level = false;
+      loong_shader_get_variant(state, &key, &mixed, error, sizeof(error));
+   key.native_implicit_sampler_mask = 0;
    enum loong_shader_status b =
       loong_shader_get_variant(state, &key, &mips, error, sizeof(error));
-   CHECK(a == LOONG_SHADER_SUCCESS && b == LOONG_SHADER_SUCCESS,
-         "compile both levels of the gradient-promotion key");
-   if (a == LOONG_SHADER_SUCCESS && b == LOONG_SHADER_SUCCESS) {
-      bool same_code = single->binary.code_size == mips->binary.code_size &&
-                       !memcmp(single->binary.code, mips->binary.code,
-                               mips->binary.code_size);
-      CHECK((single == mips) == force && same_code == force,
-            "forced gradients reuse the mipmapped sampling variant");
+   key.native_implicit_sampler_mask = BITFIELD_BIT(0) | BITFIELD_BIT(7);
+   enum loong_shader_status c =
+      loong_shader_get_variant(state, &key, &native, error, sizeof(error));
+   key.native_implicit_sampler_mask |= BITFIELD_BIT(1);
+   enum loong_shader_status d =
+      loong_shader_get_variant(state, &key, &unused, error, sizeof(error));
+   CHECK(a == LOONG_SHADER_SUCCESS && b == LOONG_SHADER_SUCCESS &&
+            c == LOONG_SHADER_SUCCESS && d == LOONG_SHADER_SUCCESS,
+         "compile native, promoted and mixed gradient variants");
+   if (a == LOONG_SHADER_SUCCESS && b == LOONG_SHADER_SUCCESS &&
+       c == LOONG_SHADER_SUCCESS && d == LOONG_SHADER_SUCCESS) {
+      CHECK(native == unused, "ignore bindings unused by the fragment shader");
+      if (force)
+         CHECK(native == mixed && mixed == mips, "force gradient promotion on both units");
+      else
+         CHECK(native->binary.code_size < mixed->binary.code_size &&
+               mixed->binary.code_size < mips->binary.code_size,
+               "each native binding eliminates its gradient preparation");
    }
    ctx->delete_fs_state(ctx, state);
 }

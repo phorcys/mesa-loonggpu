@@ -76,7 +76,7 @@ loong_shader_key_serialize(const struct loong_shader_key *key,
       }                                                                      \
       bytes += sizeof(value);                                                \
    } while (0)
-   FIELD(key->samplers_single_level);
+   FIELD(key->native_implicit_sampler_mask);
    FIELD(key->geometry_pipeline);
    FIELD(key->flatshade_color);
    FIELD(key->polygon_stipple);

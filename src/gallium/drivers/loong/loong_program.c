@@ -47,6 +47,7 @@ struct loong_shader_state {
     * on other units cannot force a variant recompile. */
    uint32_t explicit_lod_mask;
    uint32_t projected_sample_mask;
+   uint32_t implicit_gradient_mask;
    bool lod_masks_valid;
    /* G2-13: digest of the *unmodified* program NIR, part of the persistent
     * variant cache key.  Latched on the first variant miss: nir_serialize plus
@@ -1015,6 +1016,9 @@ loong_collect_lod_masks(struct loong_shader_state *shader)
             uint32_t bit = 1u << tex->texture_index;
             if (tex->op == nir_texop_txl)
                shader->explicit_lod_mask |= bit;
+            if (shader->stage == MESA_SHADER_FRAGMENT &&
+                lco_can_promote_implicit_sample(tex))
+               shader->implicit_gradient_mask |= bit;
             if (tex->sampler_dim == GLSL_SAMPLER_DIM_2D && tex->is_array &&
                 !tex->is_shadow && !tex->is_sparse &&
                 (tex->op == nir_texop_tex || tex->op == nir_texop_txd))
@@ -1201,10 +1205,10 @@ loong_shader_get_variant(void *shader_state,
 
    /* Forced gradients use the mipmapped variant even with single-level views.
     * Keep the legacy leading-'1' switch and its process-wide first value. */
-   if (shader->stage == MESA_SHADER_FRAGMENT && normalized.samplers_single_level) {
+   if (normalized.native_implicit_sampler_mask) {
       const char *force = os_get_option_cached("LOONG_FORCE_GRADIENT_PROMOTION");
       if (force && force[0] == '1')
-         normalized.samplers_single_level = false;
+         normalized.native_implicit_sampler_mask = 0;
    }
 
    /* gl_FrontFacing and the sample mask cannot be read by the same fragment
@@ -1230,6 +1234,7 @@ loong_shader_get_variant(void *shader_state,
       loong_collect_lod_masks(shader);
       shader->lod_masks_valid = true;
    }
+   normalized.native_implicit_sampler_mask &= shader->implicit_gradient_mask;
    for (unsigned i = 0; i < LOONG_MAX_TEXTURE_SAMPLERS; ++i) {
       const uint32_t bit = 1u << i;
       if (shader->explicit_lod_mask & bit)
@@ -1667,8 +1672,12 @@ loong_shader_get_variant(void *shader_state,
       if (shader->stage == MESA_SHADER_FRAGMENT)
          nir_print_shader(nir, stderr);
    }
-   if (shader->stage == MESA_SHADER_FRAGMENT && !normalized.samplers_single_level)
-      lco_promote_implicit_gradients(nir);
+   if (shader->stage == MESA_SHADER_FRAGMENT) {
+      uint32_t native_samplers = normalized.native_implicit_sampler_mask;
+      if (variant->polygon_stipple_sampler < 32)
+         native_samplers |= BITFIELD_BIT(variant->polygon_stipple_sampler);
+      lco_promote_implicit_gradients(nir, native_samplers);
+   }
    enum lco_status status =
       lco_compile_shader_nir(nir, &options, &variant->binary);
    if (LOONG_DBG(LOONG_DBG_DUMP_ASM))
