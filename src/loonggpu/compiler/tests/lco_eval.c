@@ -786,6 +786,11 @@ eval_alu(const struct lco_program *program, struct lco_eval *state, const struct
       case LCO_OPCODE_V_PACK_U16_U32:
          result = MIN2(a, 0xffffu) | (MIN2(b, 0xffffu) << 16);
          break;
+      case LCO_OPCODE_V_PACK_U8_U32: {
+         const unsigned shift = (b & 3u) * 8;
+         result = (c & ~(0xffu << shift)) | (MIN2(a, 0xffu) << shift);
+         break;
+      }
       case LCO_OPCODE_V_PACK_F16RTZ_F32:
          result = ((uint32_t)lco_round_f32_to_f16(b, LCO_ROUND_TOWARD_ZERO) << 16) |
                   lco_round_f32_to_f16(a, LCO_ROUND_TOWARD_ZERO);

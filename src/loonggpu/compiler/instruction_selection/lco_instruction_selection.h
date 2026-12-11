@@ -970,6 +970,10 @@ lco_select_fragment_front_face(struct lco_isel_context *ctx,
 
 
 enum lco_status
+lco_select_pack_unorm_4x8(struct lco_isel_context *ctx, nir_alu_instr *alu,
+                          char *error, size_t error_size);
+
+enum lco_status
 lco_select_pack_uvec_to_uint(struct lco_isel_context *ctx, nir_alu_instr *alu,
                              char *error, size_t error_size);
 

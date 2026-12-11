@@ -59,14 +59,9 @@ const nir_shader_compiler_options lco_nir_options = {
     * expands it to 32-bit conversion, shift and OR operations. */
    .lower_pack_32_2x16_split = true,
    .lower_pack_half_2x16 = true,
-   /* GLSL packUnorm/packSnorm/unpackUnorm/unpackSnorm (the 4x8 and 2x16
-    * families) have no LCO selector.  Lower them to the generic
-    * clamp/scale/round/convert sequence plus a lane concatenation, which
-    * the selector covers (lco_select_pack_uvec_to_uint).  unpack_unorm_4x8
-    * keeps its own native selector, so it is deliberately not in this list. */
+   /* Lower the normalized packs that lack a dedicated selector. */
    .lower_pack_unorm_2x16 = true,
    .lower_pack_snorm_2x16 = true,
-   .lower_pack_unorm_4x8 = true,
    .lower_pack_snorm_4x8 = true,
    .lower_unpack_unorm_2x16 = true,
    .lower_unpack_snorm_2x16 = true,

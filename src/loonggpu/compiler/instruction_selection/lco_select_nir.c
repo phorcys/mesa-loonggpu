@@ -2944,6 +2944,8 @@ lco_select_instruction(struct lco_isel_context *ctx, nir_instr *instr,
          return lco_select_unpack_half_2x16(ctx, alu, error, error_size);
       case nir_op_unpack_unorm_4x8:
          return lco_select_unpack_unorm_4x8(ctx, alu, error, error_size);
+      case nir_op_pack_unorm_4x8:
+         return lco_select_pack_unorm_4x8(ctx, alu, error, error_size);
       case nir_op_pack_uvec2_to_uint:
       case nir_op_pack_uvec4_to_uint:
          return lco_select_pack_uvec_to_uint(ctx, alu, error, error_size);

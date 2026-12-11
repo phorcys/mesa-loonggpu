@@ -3595,24 +3595,64 @@ lco_select_pack_2x16(struct lco_isel_context *ctx, nir_alu_instr *alu,
    return LCO_SUCCESS;
 }
 
-/* pack_uvec2_to_uint / pack_uvec4_to_uint: concatenate two 16-bit or four
- * 8-bit lanes into one 32-bit word.  nir_opt_algebraic emits these as the
- * final step of the GLSL packUnorm/packSnorm builtins once the driver asks
- * it to lower them (see the pack options in lco_nir_preprocess.c); the
- * clamp, scale, round and convert steps in front of it are ordinary NIR ALU
- * that the selector already covers.  There is no generic lowering for the
- * concatenation itself outside nir_lower_alu_width, which this driver does
- * not run, so it stays native - the same reason unpack_unorm_4x8 is native.
- * The lanes arrive already clamped, so a mask is all the sign handling the
- * signed packs need: pack_snorm truncates through a two's-complement
- * convert and the mask keeps exactly the low lane. */
+enum lco_status
+lco_select_pack_unorm_4x8(struct lco_isel_context *ctx, nir_alu_instr *alu,
+                          char *error, size_t error_size)
+{
+   struct lco_isel_value source;
+   if (alu->def.num_components != 1 || alu->def.bit_size != 32 ||
+       !lco_get_alu_src(ctx, &alu->src[0], 4, &source) || source.bit_size != 32)
+      return lco_isel_error(error, error_size, LCO_ERROR_UNSUPPORTED,
+                            "pack_unorm_4x8 requires four f32 lanes");
+
+   const struct lco_index zero = lco_constant(0);
+   const struct lco_index scale = lco_constant(0x437f0000); /* 255.0f */
+   struct lco_index word = zero;
+   for (unsigned i = 0; i < 4; ++i) {
+      struct lco_index src;
+      enum lco_status status = lco_prepare_vop_source(
+         ctx, source.components[i], &src, error, error_size);
+      if (status != LCO_SUCCESS)
+         return status;
+      const struct lco_index clamped = lco_temp(ctx->program, LCO_REG_VGPR);
+      struct lco_instr *sat = lco_build_v_add_f32(&ctx->builder, clamped, src, zero);
+      if (!sat)
+         return lco_isel_error(error, error_size, lco_builder_failure(ctx),
+                               "failed to clamp a normalized byte");
+      sat->clamp_result = true;
+
+      /* The insert converts by truncating, so round the scaled value first. */
+      const struct lco_index scaled = lco_temp(ctx->program, LCO_REG_VGPR);
+      const struct lco_index rounded = lco_temp(ctx->program, LCO_REG_VGPR);
+      const struct lco_index packed = lco_temp(ctx->program, LCO_REG_VGPR);
+      if (!lco_build_v_mul_imm_f32(&ctx->builder, scaled, clamped, scale) ||
+          !lco_build_v_rndne_f32(&ctx->builder, rounded, scaled) ||
+          !lco_build_v_pack_u8_f32(&ctx->builder, packed, rounded,
+                                   lco_constant(i), word))
+         return lco_isel_error(error, error_size, lco_builder_failure(ctx),
+                               "failed to pack a normalized byte");
+      word = packed;
+   }
+
+   const struct lco_isel_value result = {
+      .num_components = 1,
+      .bit_size = 32,
+      .components = {word},
+   };
+   if (!lco_set_ssa(ctx, &alu->def, result))
+      return lco_isel_error(error, error_size, LCO_ERROR_INVALID_IR,
+                            "invalid pack_unorm_4x8 SSA definition");
+   return LCO_SUCCESS;
+}
+
+/* The hardware pack instructions saturate. Mask the inputs to preserve
+ * the low bits of arbitrary values, including signed normalized lanes. */
 enum lco_status
 lco_select_pack_uvec_to_uint(struct lco_isel_context *ctx, nir_alu_instr *alu,
                              char *error, size_t error_size)
 {
    const bool wide = alu->op == nir_op_pack_uvec4_to_uint;
    const unsigned lanes = wide ? 4u : 2u;
-   const unsigned lane_bits = wide ? 8u : 16u;
    const uint32_t lane_mask = wide ? 0xffu : 0xffffu;
 
    if (alu->def.num_components != 1 || alu->def.bit_size != 32) {
@@ -3627,52 +3667,46 @@ lco_select_pack_uvec_to_uint(struct lco_isel_context *ctx, nir_alu_instr *alu,
                             "pack_uvec concatenation requires 32-bit lanes");
    }
 
-   struct lco_index word = lco_constant(0);
+   struct lco_index masked[4];
    for (unsigned i = 0; i < lanes; ++i) {
-      struct lco_index lane;
-      enum lco_status status = lco_prepare_vop_source(
-         ctx, source.components[i], &lane, error, error_size);
-      if (status != LCO_SUCCESS)
-         return status;
-
-      struct lco_index masked = lco_temp(ctx->program, LCO_REG_VGPR);
-      if (!lco_build_v_and_imm_b32(&ctx->builder, masked, lane,
-                                   lco_constant(lane_mask))) {
-         return lco_isel_error(error, error_size, LCO_ERROR_INVALID_IR,
-                               "failed to mask a pack_uvec lane");
-      }
-      if (i == 0) {
-         word = masked;
+      const struct lco_index value = source.components[i];
+      if (lco_is_plain_constant(value)) {
+         enum lco_status status = lco_prepare_vop_source(
+            ctx, lco_constant(value.value & lane_mask), &masked[i],
+            error, error_size);
+         if (status != LCO_SUCCESS)
+            return status;
          continue;
       }
 
-      if (!wide) {
-         struct lco_index packed = lco_temp(ctx->program, LCO_REG_VGPR);
-         if (!lco_build_v_pack_u16_u32(&ctx->builder, packed, word, masked))
-            return lco_isel_error(error, error_size, lco_builder_failure(ctx),
-                                  "failed to pack two masked halfwords");
-         word = packed;
-         break;
-      }
-
-      struct lco_index amount;
-      status = lco_prepare_vop_source(ctx, lco_constant(lane_bits * i), &amount,
-                                      error, error_size);
+      struct lco_index lane;
+      enum lco_status status = lco_prepare_vop_immediate_source(
+         ctx, value, &lane, error, error_size);
       if (status != LCO_SUCCESS)
          return status;
 
-      struct lco_index placed = lco_temp(ctx->program, LCO_REG_VGPR);
-      if (!lco_build_v_sll_b32(&ctx->builder, placed, masked, amount)) {
-         return lco_isel_error(error, error_size, LCO_ERROR_INVALID_IR,
-                               "failed to place a pack_uvec lane");
-      }
+      masked[i] = lco_temp(ctx->program, LCO_REG_VGPR);
+      if (!lco_build_v_and_imm_b32(&ctx->builder, masked[i], lane,
+                                   lco_constant(lane_mask)))
+         return lco_isel_error(error, error_size, lco_builder_failure(ctx),
+                               "failed to mask a pack_uvec lane");
+   }
 
-      struct lco_index combined = lco_temp(ctx->program, LCO_REG_VGPR);
-      if (!lco_build_v_or_b32(&ctx->builder, combined, word, placed)) {
-         return lco_isel_error(error, error_size, LCO_ERROR_INVALID_IR,
-                               "failed to merge a pack_uvec lane");
+   struct lco_index word = masked[0];
+   if (wide) {
+      for (unsigned i = 1; i < lanes; ++i) {
+         const struct lco_index packed = lco_temp(ctx->program, LCO_REG_VGPR);
+         if (!lco_build_v_pack_u8_u32(&ctx->builder, packed, masked[i],
+                                     lco_constant(i), word))
+            return lco_isel_error(error, error_size, lco_builder_failure(ctx),
+                                  "failed to insert a masked byte");
+         word = packed;
       }
-      word = combined;
+   } else {
+      word = lco_temp(ctx->program, LCO_REG_VGPR);
+      if (!lco_build_v_pack_u16_u32(&ctx->builder, word, masked[0], masked[1]))
+         return lco_isel_error(error, error_size, lco_builder_failure(ctx),
+                               "failed to pack two masked halfwords");
    }
 
    const struct lco_isel_value result = {
