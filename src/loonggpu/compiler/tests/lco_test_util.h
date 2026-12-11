@@ -291,6 +291,8 @@ void test_narrow_boolean_to_integer(void);
 void test_repeated_integer_additions(void);
 void test_texture_descriptor_tuple_liveness(void);
 void test_texture_size_results(void);
+void test_volume_filter_format_branch(void);
+void test_cube_filter_branches(void);
 void test_texture_access_contract(void);
 void test_shadow_gradient_offset_tuple(void);
 void test_sampler_lod_table_bounds(void);

@@ -496,7 +496,9 @@ lco_cube_filter_level(nir_builder *b, nir_tex_instr *tex,
    const bool filterable = nir_alu_type_get_base_type(tex->dest_type) == nir_type_float;
    nir_def *filtered = NULL;
    if (filterable) {
-      nir_push_if(b, linear);
+      /* Keep point sampling and seamless taps on mutually exclusive paths. */
+      nir_if *if_linear = nir_push_if(b, linear);
+      if_linear->control = nir_selection_control_dont_flatten;
       filtered = lco_cube_seamless_level(b, tex, c->face, c->u, c->v, level,
                                          extent, first_face, mode);
       nir_push_else(b, NULL);
@@ -767,7 +769,9 @@ lco_vulkan_cube_sample(nir_builder *b, nir_tex_instr *tex,
       return nir_load_var(b, result);
    }
    nir_def *low = lco_cube_filter_level(b, tex, c, size, level, linear, first_face, mode);
-   nir_push_if(b, blend);
+   /* The high mip is needed only where linear mip interpolation is active. */
+   nir_if *if_blend = nir_push_if(b, blend);
+   if_blend->control = nir_selection_control_dont_flatten;
    nir_def *high = lco_cube_filter_level(b, tex, c, size, nir_iadd_imm(b, level, 1),
                                           linear, first_face, mode);
    nir_def *mixed = nir_flrp(b, low, high, fraction);

@@ -1743,24 +1743,30 @@ enum lco_status
 lco_select_texture(struct lco_isel_context *ctx, nir_tex_instr *tex,
                    char *error, size_t error_size)
 {
-   if (tex->op == nir_texop_sampler_descriptor_amd) {
-      const int index = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
+   const bool image_query = tex->op == nir_texop_descriptor_amd;
+   if (image_query || tex->op == nir_texop_sampler_descriptor_amd) {
+      const int index = nir_tex_instr_src_index(
+         tex, image_query ? nir_tex_src_texture_handle : nir_tex_src_sampler_handle);
       struct lco_isel_value handle;
       if (index < 0 || !lco_get_ssa(ctx, tex->src[index].src.ssa, &handle) ||
           handle.num_components != 1 || handle.bit_size != 32 ||
           !(lco_is_plain_constant(handle.components[0]) ||
             lco_is_sgpr_value(handle.components[0])))
          return lco_isel_error(error, error_size, LCO_ERROR_UNSUPPORTED,
-                               "sampler query requires a uniform handle");
-      struct lco_isel_value words = {.num_components = 4, .bit_size = 32};
-      enum lco_status status = tex->backend_flags & LCO_TEX_BACKEND_SAMPLER_METADATA ?
+                               "descriptor query requires a uniform handle");
+      struct lco_isel_value words = {
+         .num_components = image_query ? 8 : 4, .bit_size = 32,
+      };
+      enum lco_status status = image_query ?
+         lco_tex_load_image(ctx, handle.components[0], words.components, error, error_size) :
+         tex->backend_flags & LCO_TEX_BACKEND_SAMPLER_METADATA ?
          lco_tex_load_view_metadata(ctx, handle.components[0], words.components, error, error_size) :
          lco_tex_load_sampler(ctx, handle.components[0], words.components, error, error_size);
       if (status != LCO_SUCCESS)
          return status;
       if (!lco_set_ssa(ctx, &tex->def, words))
          return lco_isel_error(error, error_size, LCO_ERROR_INVALID_IR,
-                               "invalid sampler query result");
+                               "invalid descriptor query result");
       ctx->program->uses_texture = true;
       return LCO_SUCCESS;
    }
@@ -1828,10 +1834,21 @@ lco_select_texture(struct lco_isel_context *ctx, nir_tex_instr *tex,
       ctx->program->uses_texture = true;
       return LCO_SUCCESS;
    }
-   enum lco_status image_status =
-      lco_tex_load_image(ctx, texture_value, image, error, error_size);
-   if (image_status != LCO_SUCCESS)
-      return image_status;
+   const bool prefetched = tex->backend_flags & LCO_TEX_BACKEND_PREFETCHED_DESCRIPTORS;
+   if (prefetched) {
+      nir_def *def = nir_get_tex_src(tex, nir_tex_src_backend2);
+      struct lco_isel_value words;
+      if (!def || !lco_get_ssa(ctx, def, &words) ||
+          words.num_components != ARRAY_SIZE(image) || words.bit_size != 32)
+         return lco_isel_error(error, error_size, LCO_ERROR_INVALID_IR,
+                               "invalid prefetched image descriptor");
+      memcpy(image, words.components, sizeof(image));
+   } else {
+      enum lco_status status = lco_tex_load_image(
+         ctx, texture_value, image, error, error_size);
+      if (status != LCO_SUCCESS)
+         return status;
+   }
 
    if (tex->op == nir_texop_texture_samples)
       return lco_tex_select_samples(ctx, tex, image, error, error_size);
@@ -1843,10 +1860,20 @@ lco_select_texture(struct lco_isel_context *ctx, nir_tex_instr *tex,
    struct lco_index sampler[4] = {0};
    const bool have_sampler = ti.sampler_index >= 0;
    if (have_sampler) {
-      enum lco_status sampler_status = lco_tex_load_sampler(
-         ctx, sampler_handle.components[0], sampler, error, error_size);
-      if (sampler_status != LCO_SUCCESS)
-         return sampler_status;
+      if (prefetched) {
+         nir_def *def = nir_get_tex_src(tex, nir_tex_src_backend1);
+         struct lco_isel_value words;
+         if (!def || !lco_get_ssa(ctx, def, &words) ||
+             words.num_components != ARRAY_SIZE(sampler) || words.bit_size != 32)
+            return lco_isel_error(error, error_size, LCO_ERROR_INVALID_IR,
+                                  "invalid prefetched sampler descriptor");
+         memcpy(sampler, words.components, sizeof(sampler));
+      } else {
+         enum lco_status status = lco_tex_load_sampler(
+            ctx, sampler_handle.components[0], sampler, error, error_size);
+         if (status != LCO_SUCCESS)
+            return status;
+      }
 
       /* Combined Vulkan slots already carry the format-specific border
        * index. A separate sampler can be paired with different formats.
@@ -1861,7 +1888,8 @@ lco_select_texture(struct lco_isel_context *ctx, nir_tex_instr *tex,
          (tex->sampler_dim == GLSL_SAMPLER_DIM_1D || tex->sampler_dim == GLSL_SAMPLER_DIM_2D);
       const bool linear_slice = tex->backend_flags & LCO_TEX_BACKEND_LINEAR_SLICE;
       if (array_sampler) {
-         sampler_status = lco_tex_array_sampler(ctx, texture_value, sampler, error, error_size);
+         enum lco_status sampler_status =
+            lco_tex_array_sampler(ctx, texture_value, sampler, error, error_size);
          if (sampler_status != LCO_SUCCESS)
             return sampler_status;
       }

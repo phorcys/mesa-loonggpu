@@ -151,6 +151,7 @@ enum {
    LCO_TEX_BACKEND_SAMPLER_METADATA = 1u << 8,
    LCO_TEX_BACKEND_IMMUTABLE_ISOTROPIC = 1u << 9,
    LCO_TEX_BACKEND_FACE_GRADIENT = 1u << 10,
+   LCO_TEX_BACKEND_PREFETCHED_DESCRIPTORS = 1u << 11,
 };
 
 /* Vulkan color cube views use a 2D-array descriptor over their faces. */

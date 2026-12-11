@@ -924,8 +924,28 @@ lco_lower_anisotropic_sample(nir_builder *b, nir_tex_instr *tex, void *data)
    nir_def *face = NULL;
    if (cube)
       spatial = lco_cube_project_footprint(b, spatial, &face, &dx, &dy);
+   nir_def *texture_handle = nir_get_tex_src(tex, nir_tex_src_texture_handle);
+   nir_def *image = NULL;
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array &&
+       !reference && texture_handle) {
+      /* The descriptor is immutable across the footprint taps. Share the
+       * eight words with the size query in the loop preheader. */
+      nir_tex_instr *query = nir_tex_instr_create(b->shader, 1);
+      query->op = nir_texop_descriptor_amd;
+      query->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      query->dest_type = nir_type_uint32;
+      query->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, texture_handle);
+      nir_def_init(&query->instr, &query->def, 8, 32);
+      nir_builder_instr_insert(b, &query->instr);
+      image = &query->def;
+   }
    nir_def *size = nir_build_texture_query(b, tex, nir_texop_txs, spatial->num_components + tex->is_array,
                                             nir_type_int32, false, true);
+   if (image) {
+      nir_tex_instr *query = nir_def_as_tex(size);
+      query->backend_flags |= LCO_TEX_BACKEND_PREFETCHED_DESCRIPTORS;
+      nir_tex_instr_add_src(query, nir_tex_src_backend2, image);
+   }
    nir_def *scale = nir_i2f32(b, nir_trim_vector(b, size, spatial->num_components));
    nir_def *axis, *major, *minor;
    lco_anisotropic_footprint(b, dx, dy, scale, &axis, &major, &minor);
@@ -983,10 +1003,14 @@ lco_lower_anisotropic_sample(nir_builder *b, nir_tex_instr *tex, void *data)
    nir_def *sample = nir_build_tex(b, tap_dx ? nir_texop_txd : nir_texop_txl, .dim = tex->sampler_dim,
       .is_array = tex->is_array, .coord = uv, .comparator = reference,
       .lod = tap_dx ? NULL : lod, .dest_type = tex->dest_type,
-      .texture_handle = nir_get_tex_src(tex, nir_tex_src_texture_handle),
-      .sampler_handle = nir_get_tex_src(tex, nir_tex_src_sampler_handle));
+      .texture_handle = texture_handle, .sampler_handle = handle);
    nir_tex_instr *tap = nir_def_as_tex(sample);
    tap->backend_flags |= LCO_TEX_BACKEND_BIAS_APPLIED;
+   if (image) {
+      tap->backend_flags |= LCO_TEX_BACKEND_PREFETCHED_DESCRIPTORS;
+      nir_tex_instr_add_src(tap, nir_tex_src_backend1, sampler);
+      nir_tex_instr_add_src(tap, nir_tex_src_backend2, image);
+   }
    if (tap_dx) {
       nir_tex_instr_add_src(tap, nir_tex_src_ddx, tap_dx);
       nir_tex_instr_add_src(tap, nir_tex_src_ddy, tap_dy);
@@ -1095,6 +1119,9 @@ lco_vulkan_lower_snorm8_volume(nir_builder *b, nir_tex_instr *tex, void *data)
    nir_def *affected = nir_ieq_imm(b, flags, LCO_ABI_VK_IMAGE_SNORM8_VOLUME);
    nir_def *any_linear = nir_ine_imm(b, nir_ior(b, mag_filter, min_filter), 0);
    nir_if *if_affected = nir_push_if(b, nir_iand(b, affected, any_linear));
+   /* Keep slice filtering behind the descriptor format test. Flattening
+    * this branch issues the slice samples for ordinary 3D formats too. */
+   if_affected->control = nir_selection_control_dont_flatten;
 
    nir_def *size = nir_build_texture_query(b, tex, nir_texop_txs, 3,
                                            nir_type_int32, false, true);

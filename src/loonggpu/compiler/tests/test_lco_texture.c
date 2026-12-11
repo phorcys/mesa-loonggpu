@@ -675,6 +675,84 @@ test_sampler_lod_table_bounds(void)
    }
 }
 
+void
+test_volume_filter_format_branch(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, lco_get_nir_options(MESA_SHADER_FRAGMENT),
+      "3D SNORM slice filtering");
+   nir_def *handle = nir_imm_int(&b, 0x40);
+   nir_def *sample = nir_build_tex(
+      &b, nir_texop_txl, .coord = nir_imm_vec3(&b, 0.3f, 0.4f, 0.6f),
+      .lod = nir_imm_float(&b, 0.5f), .dim = GLSL_SAMPLER_DIM_3D,
+      .texture_handle = handle, .sampler_handle = handle,
+      .dest_type = nir_type_float32, .can_speculate = true);
+   nir_store_output(&b, sample, nir_imm_int(&b, 0), .write_mask = 0xf,
+                    .src_type = nir_type_float32,
+                    .io_semantics.location = FRAG_RESULT_DATA0);
+   expect(lco_preprocess_vulkan_nir(b.shader, false), "preprocess 3D filtering");
+
+   nir_cf_node *node = nir_cf_node_next(&nir_start_block(b.impl)->cf_node);
+   expect(node && node->type == nir_cf_node_if, "keep the 3D format branch");
+   nir_if *format = nir_cf_node_as_if(node);
+   unsigned slice_samples = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_tex ||
+             !(nir_instr_as_tex(instr)->backend_flags & LCO_TEX_BACKEND_LINEAR_SLICE))
+            continue;
+         nir_cf_node *parent = &block->cf_node;
+         while (parent && parent->parent != &format->cf_node)
+            parent = parent->parent;
+         while (parent && nir_cf_node_prev(parent))
+            parent = nir_cf_node_prev(parent);
+         expect(parent == &nir_if_first_then_block(format)->cf_node,
+                "issue the slice sample only in the affected format arm");
+         slice_samples++;
+      }
+   }
+   expect(slice_samples == 4, "preserve the four slice samples");
+   nir_validate_shader(b.shader, "after volume filter lowering");
+   ralloc_free(b.shader);
+}
+
+void
+test_cube_filter_branches(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, lco_get_nir_options(MESA_SHADER_FRAGMENT),
+      "cube filtering branches");
+   nir_def *handle = nir_imm_int(&b, 0x40);
+   nir_def *sample = nir_build_tex(
+      &b, nir_texop_txl, .coord = nir_imm_vec3(&b, 1.0f, 0.25f, 0.5f),
+      .lod = nir_imm_float(&b, 0.5f), .dim = GLSL_SAMPLER_DIM_CUBE,
+      .texture_handle = handle, .sampler_handle = handle,
+      .dest_type = nir_type_float32, .can_speculate = true);
+   nir_store_output(&b, sample, nir_imm_int(&b, 0), .write_mask = 0xf,
+                    .src_type = nir_type_float32,
+                    .io_semantics.location = FRAG_RESULT_DATA0);
+   expect(lco_preprocess_vulkan_nir(b.shader, false), "preprocess cube filtering");
+
+   unsigned low_mip_fetches = 0, high_mip_fetches = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_tex ||
+             nir_instr_as_tex(instr)->op != nir_texop_txf)
+            continue;
+         unsigned depth = 0;
+         for (const nir_cf_node *parent = block->cf_node.parent;
+              parent; parent = parent->parent)
+            depth += parent->type == nir_cf_node_if;
+         expect(depth == 1 || depth == 2, "guard each cube fetch by its filter");
+         low_mip_fetches += depth == 1;
+         high_mip_fetches += depth == 2;
+      }
+   }
+   expect(low_mip_fetches == 5 && high_mip_fetches == 5,
+          "guard high-mip fetches by the mip blend condition");
+   ralloc_free(b.shader);
+}
+
 static void
 check_geometry_cube_sampling_loops(bool separate_images)
 {

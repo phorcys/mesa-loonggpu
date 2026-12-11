@@ -874,6 +874,8 @@ main(int argc, char **argv)
    RUN_TEST(test_native_gather_fail_closed());
    RUN_TEST(test_texture_size_results());
    RUN_TEST(test_texture_access_contract());
+   RUN_TEST(test_volume_filter_format_branch());
+   RUN_TEST(test_cube_filter_branches());
    RUN_TEST(test_shadow_gradient_offset_tuple());
    RUN_TEST(test_sampler_lod_table_bounds());
    RUN_TEST(test_geometry_cube_sampling_loops());
