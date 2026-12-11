@@ -3034,18 +3034,11 @@ lco_select_unary_alu(struct lco_isel_context *ctx, nir_alu_instr *alu,
          instruction = lco_build_v_trunc_f32(&ctx->builder, dest, src);
          break;
       case nir_op_fsin_normalized_2_pi:
-      case nir_op_fcos_normalized_2_pi: {
-         const struct lco_index fractional =
-            lco_temp(ctx->program, LCO_REG_VGPR);
-         if (!lco_build_v_fract_f32(&ctx->builder, fractional, src))
-            break;
+      case nir_op_fcos_normalized_2_pi:
          instruction = alu->op == nir_op_fsin_normalized_2_pi
-                          ? lco_build_v_sin_f32(&ctx->builder, dest,
-                                                fractional)
-                          : lco_build_v_cos_f32(&ctx->builder, dest,
-                                                fractional);
+                          ? lco_build_v_sin_f32(&ctx->builder, dest, src)
+                          : lco_build_v_cos_f32(&ctx->builder, dest, src);
          break;
-      }
       case nir_op_i2f32:
          instruction = lco_build_v_fcvt_f32_i32(&ctx->builder, dest, src);
          break;
@@ -3105,15 +3098,20 @@ lco_try_select_clamp(struct lco_isel_context *ctx, nir_alu_instr *alu,
                      bool *matched, char *error, size_t error_size)
 {
    *matched = false;
-   if (alu->def.num_components != 1 || alu->def.bit_size != 32 ||
-       (alu->op != nir_op_fmin && alu->op != nir_op_fmax))
+   if (alu->def.num_components != 1 || alu->def.bit_size != 32)
       return LCO_SUCCESS;
+   const bool outer_is_min = alu->op == nir_op_fmin ||
+                             alu->op == nir_op_imin || alu->op == nir_op_umin;
+   const bool fp = alu->op == nir_op_fmin || alu->op == nir_op_fmax;
+   const bool signed_int = alu->op == nir_op_imin || alu->op == nir_op_imax;
    if (alu->op == nir_op_fmin) {
       enum lco_status status = select_modified_add(ctx, alu, matched, error, error_size);
       if (status != LCO_SUCCESS || *matched)
          return status;
    }
-   const nir_op inner_op = alu->op == nir_op_fmax ? nir_op_fmin : nir_op_fmax;
+   const nir_op inner_op = fp ? (outer_is_min ? nir_op_fmax : nir_op_fmin) :
+      signed_int ? (outer_is_min ? nir_op_imax : nir_op_imin) :
+                   (outer_is_min ? nir_op_umax : nir_op_umin);
    /* Ordered constant bounds let a median implement the numeric portion
     * of either min/max nesting. The inner bound is the answer for NaN. */
    for (unsigned inner_side = 0; inner_side < 2; ++inner_side) {
@@ -3137,7 +3135,8 @@ lco_try_select_clamp(struct lco_isel_context *ctx, nir_alu_instr *alu,
          nir_get_scalar(outer->src.ssa, outer->swizzle[0]);
       if (!nir_scalar_is_const(c_scalar))
          continue;
-      const double c_value = nir_scalar_as_float(c_scalar);
+      const double c_value = fp ? nir_scalar_as_float(c_scalar) :
+         signed_int ? (double)nir_scalar_as_int(c_scalar) : (double)nir_scalar_as_uint(c_scalar);
       if (isnan(c_value))
          continue;
       /* The inner operand that the outer op turns into a bound has to be a
@@ -3149,7 +3148,6 @@ lco_try_select_clamp(struct lco_isel_context *ctx, nir_alu_instr *alu,
        * The reversed pairs are not clamps at all: max(min(x, lo), hi) with
        * lo < hi is the constant hi, and merging it into a median returns the
        * inner bound instead.  The direction has to follow the outer op. */
-      const bool outer_is_min = alu->op == nir_op_fmin;
       int bound_side = -1;
       for (unsigned side = 0; side < 2 && bound_side < 0; ++side) {
          const nir_alu_src *na = &inner->src[side];
@@ -3159,7 +3157,8 @@ lco_try_select_clamp(struct lco_isel_context *ctx, nir_alu_instr *alu,
             nir_get_scalar(na->src.ssa, na->swizzle[0]);
          if (!nir_scalar_is_const(bound))
             continue;
-         const double bound_value = nir_scalar_as_float(bound);
+         const double bound_value = fp ? nir_scalar_as_float(bound) :
+            signed_int ? (double)nir_scalar_as_int(bound) : (double)nir_scalar_as_uint(bound);
          if (isnan(bound_value))
             continue;
          const bool ordered = outer_is_min ? bound_value <= c_value
@@ -3178,6 +3177,9 @@ lco_try_select_clamp(struct lco_isel_context *ctx, nir_alu_instr *alu,
       const struct lco_index src[3] = {
          v0.components[0], v1.components[0], v2.components[0],
       };
+      /* Preserve scalar integer clamps so uniform consumers stay scalar. */
+      if (!fp && lco_is_uniform_value(src[1 - bound_side]))
+         continue;
       /* v_med3_f32 is a VOP3 form: the packer requires an 8-bit VGPR
        * destination and three VOP selectors (VGPR or the verified inline
        * constants).  A clamp bound can arrive as an SGPR or a non-inline
@@ -3194,10 +3196,17 @@ lco_try_select_clamp(struct lco_isel_context *ctx, nir_alu_instr *alu,
       const struct lco_index result = lco_temp(ctx->program, LCO_REG_VGPR);
       const nir_scalar inner_bound =
          nir_scalar_chase_alu_src(nir_get_scalar(&inner->def, 0), bound_side);
-      const bool saturate = outer_is_min && c_value == 1.0 &&
+      const bool saturate = fp && outer_is_min && c_value == 1.0 &&
                             nir_scalar_as_uint(inner_bound) == 0 &&
                             !nir_is_denorm_preserve(ctx->nir->info.float_controls_execution_mode, 32);
-      if (saturate) {
+      if (!fp) {
+         struct lco_instr *median = signed_int
+            ? lco_build_v_med3_i32(&ctx->builder, result, vop[0], vop[1], vop[2])
+            : lco_build_v_med3_u32(&ctx->builder, result, vop[0], vop[1], vop[2]);
+         if (!median)
+            return lco_isel_error(error, error_size, lco_builder_failure(ctx),
+                                  "failed to build an integer clamp median");
+      } else if (saturate) {
          /* v_add.f32 with clmp1 also maps either sign of NaN to +0.
           * Adding +0 preserves finite values and gives +0 for -0. */
          struct lco_instr *add = lco_build_v_add_f32(

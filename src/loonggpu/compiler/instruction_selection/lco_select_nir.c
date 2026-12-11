@@ -2851,7 +2851,11 @@ lco_select_instruction(struct lco_isel_context *ctx, nir_instr *instr,
       case nir_op_fsub:
       case nir_op_fmul:
       case nir_op_fmin:
-      case nir_op_fmax: {
+      case nir_op_fmax:
+      case nir_op_imin:
+      case nir_op_imax:
+      case nir_op_umin:
+      case nir_op_umax: {
          bool clamp_matched = false;
          enum lco_status clamp_status =
             lco_try_select_clamp(ctx, alu, &clamp_matched, error, error_size);
@@ -2878,10 +2882,6 @@ lco_select_instruction(struct lco_isel_context *ctx, nir_instr *instr,
       case nir_op_umul24_relaxed:
       case nir_op_imul_high:
       case nir_op_umul_high:
-      case nir_op_imin:
-      case nir_op_umin:
-      case nir_op_imax:
-      case nir_op_umax:
       case nir_op_iand:
       case nir_op_ior:
       case nir_op_ixor:

@@ -729,6 +729,14 @@ eval_alu(const struct lco_program *program, struct lco_eval *state, const struct
       case LCO_OPCODE_V_MIN_IMM_I32:
          result = ((int32_t)a < (int32_t)b) ? a : b;
          break;
+      case LCO_OPCODE_V_MED3_I32: {
+         const int32_t x = a, y = b, z = c;
+         result = MAX2(MIN2(x, y), MIN2(MAX2(x, y), z));
+         break;
+      }
+      case LCO_OPCODE_V_MED3_U32:
+         result = MAX2(MIN2(a, b), MIN2(MAX2(a, b), c));
+         break;
       case LCO_OPCODE_V_FREXP_EXP_I32_F32: {
          /* frexp's exponent: v = m * 2^e with 0.5 <= |m| < 1.  Zero, infinity
           * and NaN have no exponent and report 0. */

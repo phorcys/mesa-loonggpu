@@ -16,6 +16,7 @@
 #include "compiler/nir/nir_builder_opcodes.h"
 #include "compiler/nir/nir_control_flow.h"
 #include "compiler/nir/nir_loop_analyze.h"
+#include "compiler/nir/nir_range_analysis.h"
 #include "nir_intrinsics.h"
 #include "util/hash_table.h"
 #include "util/u_call_once.h"
@@ -3160,6 +3161,16 @@ lco_lower_fpow_signed(nir_builder *b, nir_instr *instr, void *data)
    /* Idempotence guard: the rewritten form feeds exp2 from log2(|x|). */
    if (nir_def_is_alu(base) && nir_def_as_alu(base)->op == nir_op_fabs)
       return false;
+   nir_fp_analysis_state *fp = data;
+   if (fp->impl != b->impl) {
+      nir_free_fp_analysis_state(fp);
+      *fp = nir_create_fp_analysis_state(b->impl);
+   }
+   if (base->index >= fp->size)
+      nir_invalidate_fp_analysis_state(fp);
+   if (!(nir_analyze_fp_class(fp, base) &
+         (FP_CLASS_ANY_NEG | FP_CLASS_NEG_ZERO | FP_CLASS_NAN)))
+      return false;
 
    const unsigned bit_size = alu->def.bit_size;
    nir_def *zero = nir_imm_floatN_t(b, 0.0, bit_size);
@@ -3178,6 +3189,7 @@ lco_lower_fpow_signed(nir_builder *b, nir_instr *instr, void *data)
 
    nir_def_replace(&alu->def,
                    nir_bcsel(b, negate, nir_fneg(b, magnitude), magnitude));
+   nir_invalidate_fp_analysis_state(fp);
    return true;
 }
 
@@ -4003,10 +4015,12 @@ lco_compile_shader_nir_inner(nir_shader *nir,
 
    /* Repair the exp2(y * log2(x)) that gl_nir_opts() built for pow(x, y)
     * when x can be negative.  See lco_lower_fpow_signed. */
+   nir_fp_analysis_state pow_analysis = {0};
    nir_shader_instructions_pass(nir, lco_lower_fpow_signed,
                                 nir_metadata_block_index |
                                    nir_metadata_dominance,
-                                NULL);
+                                &pow_analysis);
+   nir_free_fp_analysis_state(&pow_analysis);
 
    enum lco_status matrix_status = lco_legalize_cooperative_matrix(nir);
    if (matrix_status != LCO_SUCCESS)

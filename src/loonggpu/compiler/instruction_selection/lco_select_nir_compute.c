@@ -270,61 +270,33 @@ lco_select_load_subgroup_mask(struct lco_isel_context *ctx,
          "subgroup invocation id could not be encoded");
    }
 
-   const struct lco_index one = lco_temp(ctx->program, LCO_REG_VGPR);
-   if (!lco_build_v_mov_imm_b32(&ctx->builder, one, lco_constant(1u))) {
-      return lco_isel_error(error, error_size, LCO_ERROR_INVALID_IR,
-                            "subgroup mask constant could not be encoded");
+   const nir_intrinsic_op op = intrinsic->intrinsic;
+   const bool equal = op == nir_intrinsic_load_subgroup_eq_mask;
+   const bool inclusive = op == nir_intrinsic_load_subgroup_le_mask ||
+                          op == nir_intrinsic_load_subgroup_gt_mask;
+   const bool invert = op == nir_intrinsic_load_subgroup_ge_mask ||
+                       op == nir_intrinsic_load_subgroup_gt_mask;
+   struct lco_index result = lco_temp(ctx->program, LCO_REG_VGPR);
+   bool built;
+   if (equal) {
+      built = lco_build_v_bfm_b32(&ctx->builder, result, lco_constant(1), lane);
+   } else if (inclusive) {
+      /* For 0 <= lane < 32, shifting down by 31 - lane keeps exactly
+       * lane + 1 bits, including all 32 bits for the last invocation. */
+      const struct lco_index shift = lco_temp(ctx->program, LCO_REG_VGPR);
+      built = lco_build_v_xor_imm_b32(&ctx->builder, shift, lane, lco_constant(31)) &&
+              lco_build_v_srl_b32(&ctx->builder, result, lco_constant(UINT32_MAX), shift);
+   } else {
+      built = lco_build_v_bfm_b32(&ctx->builder, result, lane, lco_constant(0));
    }
-
-   /* BFM(a, b) = ((1 << a) - 1) << b, so lt needs shift 0:
-    * lt = (1 << n) - 1 ; eq = 1 << n ; le = lt | eq ; ge = ~lt ; gt = ~le. */
-   const struct lco_index lt = lco_temp(ctx->program, LCO_REG_VGPR);
-   if (!lco_build_v_bfm_b32(&ctx->builder, lt, lane, lco_constant(0))) {
-      return lco_isel_error(error, error_size, LCO_ERROR_INVALID_IR,
-                            "subgroup lt-mask could not be encoded");
+   if (built && invert) {
+      const struct lco_index negated = lco_temp(ctx->program, LCO_REG_VGPR);
+      built = lco_build_v_not_b32(&ctx->builder, negated, result);
+      result = negated;
    }
-
-   const struct lco_index eq = lco_temp(ctx->program, LCO_REG_VGPR);
-   if (!lco_build_v_bfm_b32(&ctx->builder, eq, one, lane)) {
-      return lco_isel_error(error, error_size, LCO_ERROR_INVALID_IR,
-                            "subgroup eq-mask could not be encoded");
-   }
-
-   const struct lco_index le = lco_temp(ctx->program, LCO_REG_VGPR);
-   if (!lco_build_v_or_b32(&ctx->builder, le, lt, eq)) {
-      return lco_isel_error(error, error_size, LCO_ERROR_INVALID_IR,
-                            "subgroup le-mask could not be encoded");
-   }
-
-   struct lco_index result = {0};
-   switch (intrinsic->intrinsic) {
-   case nir_intrinsic_load_subgroup_eq_mask:
-      result = eq;
-      break;
-   case nir_intrinsic_load_subgroup_lt_mask:
-      result = lt;
-      break;
-   case nir_intrinsic_load_subgroup_le_mask:
-      result = le;
-      break;
-   case nir_intrinsic_load_subgroup_gt_mask:
-      result = lco_temp(ctx->program, LCO_REG_VGPR);
-      if (!lco_build_v_not_b32(&ctx->builder, result, le)) {
-         return lco_isel_error(error, error_size, LCO_ERROR_INVALID_IR,
-                               "subgroup gt-mask could not be encoded");
-      }
-      break;
-   case nir_intrinsic_load_subgroup_ge_mask:
-      result = lco_temp(ctx->program, LCO_REG_VGPR);
-      if (!lco_build_v_not_b32(&ctx->builder, result, lt)) {
-         return lco_isel_error(error, error_size, LCO_ERROR_INVALID_IR,
-                               "subgroup ge-mask could not be encoded");
-      }
-      break;
-   default:
-      return lco_isel_error(error, error_size, LCO_ERROR_UNSUPPORTED,
-                            "unhandled subgroup mask variable");
-   }
+   if (!built)
+      return lco_isel_error(error, error_size, lco_builder_failure(ctx),
+                            "failed to build the subgroup mask");
 
    struct lco_isel_value value = {
       .num_components = intrinsic->def.num_components,
