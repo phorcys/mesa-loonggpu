@@ -329,6 +329,7 @@ case_clamp(struct lco_contract_run *run, const char *name,
 {
    nir_builder builder = nir_builder_init_simple_shader(
       MESA_SHADER_VERTEX, &lco_nir_options, "%s", name);
+   builder.fp_math_ctrl = nir_fp_preserve_nan | nir_fp_preserve_inf;
    store_result(&builder, build_clamp_form(&builder, form));
 
    struct lco_program program = {0};
@@ -396,6 +397,7 @@ case_ordered_minmax(struct lco_contract_run *run, bool is_min)
    const char *name = is_min ? "min_with_negative_bound" : "max_with_positive_bound";
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_VERTEX, &lco_nir_options, "%s", name);
+   b.fp_math_ctrl = nir_fp_preserve_nan | nir_fp_preserve_inf;
    const float bound = is_min ? -1.0f : 1.0f;
    nir_def *x = shader_input(&b);
    nir_def *limit = nir_imm_float(&b, bound);
@@ -420,6 +422,51 @@ case_ordered_minmax(struct lco_contract_run *run, bool is_min)
    }
    lco_contract_check(run, name, ok && ordered,
                       ordered ? error : "ordered comparison was not selected");
+   lco_program_finish(&program);
+   ralloc_free(b.shader);
+}
+
+static void
+case_abs_source(struct lco_contract_run *run)
+{
+   const char *name = "mul_abs_source";
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &lco_nir_options, "%s", name);
+   nir_def *x = shader_input(&b);
+   nir_def *magnitude = nir_fabs(&b, x);
+   nir_def *y = second_input(&b);
+   nir_store_ssbo(&b, magnitude, nir_imm_int(&b, 0), nir_imm_int(&b, 8),
+                  .write_mask = 1, .align_mul = 4);
+   store_result(&b, nir_fmul(&b, magnitude, y));
+
+   struct lco_program program = {0};
+   char error[256] = {0};
+   bool ok = select_for_evaluation(b.shader, &program, error, sizeof(error));
+   bool folded = false;
+   for (size_t j = 0; j < program.block_count; ++j) {
+      const struct lco_block *block = program.blocks[j];
+      for (size_t i = 0; i < block->instruction_count; ++i) {
+         const struct lco_instr *instr = block->instructions[i];
+         if (instr->opcode == LCO_OPCODE_V_MUL_F32)
+            folded |= instr->srcs[0].modifiers == LCO_SRC_MOD_ABS ||
+                      instr->srcs[1].modifiers == LCO_SRC_MOD_ABS;
+      }
+   }
+   const float inputs[] = {-INFINITY, -2.0f, -0.0f, 0.0f, 2.0f, INFINITY};
+   for (unsigned i = 0; i < ARRAY_SIZE(inputs) && ok; ++i) {
+      struct lco_eval state;
+      lco_eval_init(&state, bits_of_float(inputs[i]));
+      state.memory[4] = bits_of_float(3.0f);
+      const float expected = fabsf(inputs[i]);
+      ok = lco_eval_run(&program, &state) &&
+           state.memory[2] == bits_of_float(expected) &&
+           state.memory[0] == bits_of_float(expected * 3.0f);
+      if (!ok)
+         snprintf(error, sizeof(error), "source modifier or separate store differs for %a",
+                  (double)inputs[i]);
+   }
+   lco_contract_check(run, name, ok && folded,
+                      folded ? error : "source modifier was not selected");
    lco_program_finish(&program);
    ralloc_free(b.shader);
 }
@@ -601,7 +648,74 @@ case_rtz_constants(struct lco_contract_run *run)
 /* Defined below main(), next to the cases they drive. */
 static void test_f2f16_from_f64_single_rounding(struct lco_contract_run *run);
 static void test_f2f16_from_f64_lowers(struct lco_contract_run *run);
-static void case_fmax(struct lco_contract_run *run, const char *name, bool raw);
+static void case_fmax(struct lco_contract_run *run, const char *name, bool raw,
+                      bool preserve_nan);
+
+static void
+case_minmax_flushed(struct lco_contract_run *run, bool is_min,
+                    bool flush_inputs, bool signed_zero, bool subnormal_bound)
+{
+   static const float inputs[][2] = {
+      {1.0f, 2.0f}, {2.0f, 1.0f}, {-2.0f, -1.0f},
+      {NAN, 2.0f}, {2.0f, NAN}, {NAN, NAN},
+      {-INFINITY, INFINITY}, {INFINITY, -INFINITY}, {-0.0f, 0.0f},
+   };
+   char name[64], failure[256] = {0};
+   snprintf(name, sizeof(name), "f%s_number_flush_%u_signed_zero_%u_subnormal_%u",
+            is_min ? "min" : "max", flush_inputs, signed_zero, subnormal_bound);
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &lco_nir_options, "%s", name);
+   b.fp_math_ctrl = nir_fp_preserve_nan | nir_fp_preserve_inf;
+   if (signed_zero)
+      b.fp_math_ctrl |= nir_fp_preserve_signed_zero;
+   nir_def *x = shader_input(&b);
+   nir_def *y = subnormal_bound ? nir_imm_int(&b, 1) : second_input(&b);
+   if (flush_inputs) {
+      x = nir_fmul_imm(&b, x, 2.0f);
+      if (!subnormal_bound)
+         y = nir_fmul_imm(&b, y, 2.0f);
+   }
+   store_result(&b, is_min ? nir_fmin(&b, x, y) : nir_fmax(&b, x, y));
+   struct lco_program program = {0};
+   bool ok = select_for_evaluation(b.shader, &program, failure, sizeof(failure));
+   if (ok) {
+      unsigned native = 0, selects = 0;
+      for (size_t block = 0; block < program.block_count; ++block) {
+         for (size_t i = 0; i < program.blocks[block]->instruction_count; ++i) {
+            const enum lco_opcode op = program.blocks[block]->instructions[i]->opcode;
+            native += op == (is_min ? LCO_OPCODE_V_MIN_F32 : LCO_OPCODE_V_MAX_F32);
+            selects += op == LCO_OPCODE_V_SELECT_B32;
+         }
+      }
+      const bool short_form = flush_inputs && !signed_zero && !subnormal_bound;
+      ok = short_form ? native == 0 && selects == 1 : native == 1;
+      if (!ok)
+         snprintf(failure, sizeof(failure), "unexpected native min/max and select counts");
+   }
+   for (unsigned i = 0; ok && i < ARRAY_SIZE(inputs); ++i) {
+      float lhs = inputs[i][0], rhs = inputs[i][1];
+      const float effective_lhs = flush_inputs ? lhs * 2.0f : lhs;
+      float effective_rhs = flush_inputs ? rhs * 2.0f : rhs;
+      if (subnormal_bound)
+         effective_rhs = float_of_bits(1);
+      float expected = is_min ? fminf(effective_lhs, effective_rhs)
+                              : fmaxf(effective_lhs, effective_rhs);
+      uint32_t result;
+      ok = evaluate(&program, bits_of_float(lhs), bits_of_float(rhs),
+                    &result, failure, sizeof(failure));
+      /* Signed-zero selection on the fallback is checked by requiring
+       * the native operation above. The evaluator compares zero values. */
+      if (ok && !(isnan(expected) ? isnan(float_of_bits(result))
+                                  : float_of_bits(result) == expected)) {
+         ok = false;
+         snprintf(failure, sizeof(failure), "%s(%g, %g): stored %g, expected %g",
+                  name, lhs, rhs, float_of_bits(result), expected);
+      }
+   }
+   lco_contract_check(run, name, ok, failure);
+   lco_program_finish(&program);
+   ralloc_free(b.shader);
+}
 
 int
 main(void)
@@ -617,6 +731,7 @@ main(void)
    struct lco_contract_run run;
    lco_contract_init(&run, "lco_fp_semantics_tests");
    case_rtz_constants(&run);
+   case_abs_source(&run);
    for (unsigned scale = 0; scale < 4; ++scale) {
       case_modified_add(&run, scale, false);
       case_modified_add(&run, scale, true);
@@ -649,10 +764,16 @@ main(void)
    case_pack_subnormal_midpoint(&run, false);
    case_pack_subnormal_midpoint(&run, true);
    case_fp64_subnormal_fma(&run);
-   case_fmax(&run, "fmax_raw", true);
-   case_fmax(&run, "fmax_maximum_number", false);
+   case_fmax(&run, "fmax_raw", true, false);
+   case_fmax(&run, "fmax_maximum_number", false, true);
+   case_fmax(&run, "fmax_without_nan_preservation", false, false);
    case_ordered_minmax(&run, true);
    case_ordered_minmax(&run, false);
+   case_minmax_flushed(&run, true, true, false, false);
+   case_minmax_flushed(&run, false, true, false, false);
+   case_minmax_flushed(&run, true, true, true, false);
+   case_minmax_flushed(&run, false, false, false, false);
+   case_minmax_flushed(&run, true, true, false, true);
 
    /* NaN is part of every clamp case: NIR's min/max ignore it, so the answer
     * is decided by which operand each instruction keeps, and the fused median
@@ -780,7 +901,7 @@ test_f2f16_from_f64_lowers(struct lco_contract_run *run)
 }
 
 static void
-case_fmax(struct lco_contract_run *run, const char *name, bool raw)
+case_fmax(struct lco_contract_run *run, const char *name, bool raw, bool preserve_nan)
 {
    static const float inputs[][2] = {
       {1.0f, 2.0f}, {2.0f, 1.0f}, {-2.0f, -1.0f},
@@ -788,6 +909,8 @@ case_fmax(struct lco_contract_run *run, const char *name, bool raw)
    };
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_VERTEX, &lco_nir_options, "%s", name);
+   if (preserve_nan)
+      b.fp_math_ctrl = nir_fp_preserve_nan;
    nir_def *x = shader_input(&b);
    nir_def *y = second_input(&b);
    store_result(&b, raw ? nir_fmax_raw_pco(&b, x, y) : nir_fmax(&b, x, y));
@@ -795,8 +918,24 @@ case_fmax(struct lco_contract_run *run, const char *name, bool raw)
    struct lco_program program = {0};
    char failure[256] = {0};
    bool ok = select_for_evaluation(b.shader, &program, failure, sizeof(failure));
+   if (ok && !raw && !preserve_nan) {
+      unsigned native = 0, guards = 0;
+      for (size_t j = 0; j < program.block_count; ++j) {
+         const struct lco_block *block = program.blocks[j];
+         for (size_t i = 0; i < block->instruction_count; ++i) {
+            const enum lco_opcode op = block->instructions[i]->opcode;
+            native += op == LCO_OPCODE_V_MAX_F32;
+            guards += op == LCO_OPCODE_V_CMP_NEQ_F32 || op == LCO_OPCODE_V_SELECT_B32;
+         }
+      }
+      ok = native == 1 && guards == 0;
+      if (!ok)
+         snprintf(failure, sizeof(failure), "expected one unguarded native max");
+   }
    for (unsigned i = 0; ok && i < ARRAY_SIZE(inputs); ++i) {
       float lhs = inputs[i][0], rhs = inputs[i][1];
+      if (!raw && !preserve_nan && (isnan(lhs) || isnan(rhs)))
+         continue;
       float expected = raw && (isnan(lhs) || isnan(rhs)) ? NAN : fmaxf(lhs, rhs);
       uint32_t actual;
       ok = evaluate(&program, bits_of_float(lhs), bits_of_float(rhs),

@@ -2245,21 +2245,10 @@ lco_should_unroll_private_arrays(nir_shader *nir)
    return false;
 }
 
-/* D3D9 flushes denormals, so DXVK's shader helpers wrap a value before using
- * it:
- *   r = (|x| < 0x00800000) ? (x & 0x80000000) : x
- * This vector unit already reads a denormal operand as zero and flushes a
- * denormal result to a signed zero (u-l-i-g docs/gpu/isa/families/vector.md,
- * "The policy is fixed by the row, not selected by a field"), so a float
- * arithmetic consumer cannot tell r from x.  Drop the wrapper when every
- * reader is such an op; a stored or exported value keeps it, because the
- * hardware does not flush those.  The wrapper is what makes DXVK's D3D9
- * fragment shaders large: alphaTest alone wraps every interpolated channel.
- */
-static bool
+bool
 lco_flushes_f32_result(nir_scalar x)
 {
-   if (!nir_scalar_is_alu(x))
+   if (x.def->bit_size != 32 || !nir_scalar_is_alu(x))
       return false;
 
    /* These vector operations flush subnormal results to signed zero.
@@ -2278,6 +2267,10 @@ lco_flushes_f32_result(nir_scalar x)
    }
 }
 
+/* DXVK wraps D3D9 values before using them:
+ *   r = (|x| < 0x00800000) ? (x & 0x80000000) : x
+ * A consumer whose FP32 instruction already flushes its inputs cannot
+ * distinguish r from x. Stores and exports can observe the difference. */
 static bool
 lco_match_flush(nir_scalar value, nir_scalar *source)
 {

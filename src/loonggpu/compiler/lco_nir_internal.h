@@ -127,6 +127,9 @@ unsigned
 lco_count_promotable_implicit_samples(nir_shader *nir, uint32_t native_samplers);
 
 bool
+lco_flushes_f32_result(nir_scalar value);
+
+bool
 lco_explicit_implicit_gradients(nir_builder *b, nir_instr *instr, void *data);
 
 bool

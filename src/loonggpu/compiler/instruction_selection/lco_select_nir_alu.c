@@ -4,6 +4,7 @@
  */
 
 #include "lco_instruction_selection.h"
+#include "lco_nir_internal.h"
 
 
 static bool
@@ -1937,6 +1938,18 @@ lco_scalar_is_nan_free(nir_scalar scalar, unsigned depth)
    }
 }
 
+/* The bitwise select in the short min/max sequence bypasses the FP ALU's
+ * output flush, so it can only return inputs already free of denormals. */
+static bool
+lco_f32_has_no_denorm(nir_scalar scalar)
+{
+   if (nir_scalar_is_const(scalar)) {
+      const uint32_t magnitude = nir_scalar_as_uint(scalar) & 0x7fffffff;
+      return magnitude == 0 || magnitude >= 0x00800000;
+   }
+   return lco_flushes_f32_result(scalar);
+}
+
 /* Peel a scalar operation with one exact, constant operand. Stay on the
  * original control path and keep explicit FP execution contracts intact. */
 static bool
@@ -2035,6 +2048,29 @@ arithmetic_partner(struct lco_isel_context *ctx, nir_alu_instr *alu, nir_op othe
          return pair;
    }
    return NULL;
+}
+
+/* These FP32 arithmetic consumers flush denormal inputs, as does v_abs.f32.
+ * Keep the original producer for other uses and avoid combined ABS/NEG. */
+static struct lco_index
+lco_fold_fp32_source_sign(struct lco_isel_context *ctx, nir_scalar scalar,
+                          struct lco_index original)
+{
+   if (!nir_scalar_is_alu(scalar))
+      return original;
+   const nir_op op = nir_scalar_alu_op(scalar);
+   if (op != nir_op_fabs && op != nir_op_fneg)
+      return original;
+
+   const nir_scalar input = nir_scalar_chase_alu_src(scalar, 0);
+   struct lco_isel_value value;
+   if (!lco_get_ssa(ctx, input.def, &value) || value.bit_size != 32)
+      return original;
+
+   const struct lco_index src = value.components[input.comp];
+   if (src.modifiers || !lco_is_vop_source(src))
+      return original;
+   return op == nir_op_fabs ? lco_abs(src) : lco_neg(src);
 }
 
 enum lco_status
@@ -2187,18 +2223,27 @@ lco_select_binary_alu(struct lco_isel_context *ctx, nir_alu_instr *alu,
       }
 
       struct lco_index src0, src1;
+      struct lco_index left_input = left_value;
+      struct lco_index right_input = right_value;
+      if (!use_scalar && (alu->op == nir_op_fadd || alu->op == nir_op_fsub ||
+                          alu->op == nir_op_fmul)) {
+         left_input = lco_fold_fp32_source_sign(ctx, nir_get_scalar(
+            alu->src[0].src.ssa, alu->src[0].swizzle[i]), left_value);
+         right_input = lco_fold_fp32_source_sign(ctx, nir_get_scalar(
+            alu->src[1].src.ssa, alu->src[1].swizzle[i]), right_value);
+      }
       enum lco_status status =
          use_scalar
             ? lco_prepare_sop_source(ctx, left_value, &src0, error,
                                      error_size)
-            : lco_prepare_vop_source(ctx, left_value, &src0, error,
+            : lco_prepare_vop_source(ctx, left_input, &src0, error,
                                      error_size);
       if (status != LCO_SUCCESS)
          return status;
       status = use_scalar
                   ? lco_prepare_sop_source(ctx, right_value, &src1,
                                            error, error_size)
-                  : lco_prepare_vop_source(ctx, right_value, &src1,
+                  : lco_prepare_vop_source(ctx, right_input, &src1,
                                            error, error_size);
       if (status != LCO_SUCCESS)
          return status;
@@ -2230,6 +2275,14 @@ lco_select_binary_alu(struct lco_isel_context *ctx, nir_alu_instr *alu,
       case nir_op_fmin:
       case nir_op_fmax: {
          const bool is_min = alu->op == nir_op_fmin;
+         /* Without NaN preservation NIR leaves the result undefined for
+          * NaN operands. Native min/max already handles ordered operands. */
+         if (!nir_alu_instr_is_nan_preserve(alu)) {
+            instruction = is_min
+               ? lco_build_v_min_f32(&ctx->builder, dest, src0, src1)
+               : lco_build_v_max_f32(&ctx->builder, dest, src0, src1);
+            break;
+         }
          const nir_scalar left_scalar =
             nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[i]);
          const nir_scalar right_scalar =
@@ -2268,6 +2321,38 @@ lco_select_binary_alu(struct lco_isel_context *ctx, nir_alu_instr *alu,
                instruction = lco_build_v_select_b32(&ctx->builder, dest, maybe, known, take);
                break;
             }
+         }
+         if (!nir_alu_instr_is_signed_zero_preserve(alu) &&
+             !nir_is_denorm_preserve(ctx->nir->info.float_controls_execution_mode, 32) &&
+             lco_f32_has_no_denorm(left_scalar) &&
+             lco_f32_has_no_denorm(right_scalar)) {
+            /* Prefer the left operand if it wins the ordered comparison
+             * or if only the right operand can be NaN. Both NaNs select
+             * the right operand, as in the general sequence below. */
+            struct lco_index take = lco_temp(ctx->program, LCO_REG_LANE_MASK);
+            if (left_nan_free || right_nan_free) {
+               const struct lco_index known = left_nan_free ? src0 : src1;
+               const struct lco_index maybe = left_nan_free ? src1 : src0;
+               struct lco_instr *cmp = is_min
+                  ? lco_build_v_cmp_lt_f32(&ctx->builder, take, maybe, known)
+                  : lco_build_v_cmp_lt_f32(&ctx->builder, take, known, maybe);
+               if (cmp)
+                  instruction = lco_build_v_select_b32(&ctx->builder, dest,
+                                                       maybe, known, take);
+               break;
+            }
+
+            const struct lco_index wins_or_unordered =
+               lco_temp(ctx->program, LCO_REG_LANE_MASK);
+            const struct lco_index left_nan = lco_temp(ctx->program, LCO_REG_LANE_MASK);
+            struct lco_instr *cmp = is_min
+               ? lco_build_v_cmp_nge_f32(&ctx->builder, wins_or_unordered, src0, src1)
+               : lco_build_v_cmp_nle_f32(&ctx->builder, wins_or_unordered, src0, src1);
+            if (cmp &&
+                lco_build_v_cmp_neq_f32(&ctx->builder, left_nan, src0, src0) &&
+                lco_build_s_andn2_b32(&ctx->builder, take, wins_or_unordered, left_nan))
+               instruction = lco_build_v_select_b32(&ctx->builder, dest, src0, src1, take);
+            break;
          }
          const struct lco_index ordered =
             lco_temp(ctx->program, LCO_REG_VGPR);
@@ -3210,6 +3295,9 @@ lco_select_ternary_alu(struct lco_isel_context *ctx, nir_alu_instr *alu,
             value = lco_constant(offset);
          else if (use_scalar_bfe && s == 2)
             value = lco_constant(width);
+         else if (alu->op == nir_op_ffma || alu->op == nir_op_ffma_weak)
+            value = lco_fold_fp32_source_sign(ctx, nir_get_scalar(
+               alu->src[s].src.ssa, alu->src[s].swizzle[i]), value);
          enum lco_status status =
             use_scalar_bfe
                ? lco_prepare_sop_source(ctx, value, &src[s], error,
