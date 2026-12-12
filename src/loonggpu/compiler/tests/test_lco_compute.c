@@ -257,6 +257,38 @@ test_compute_subgroup_gather(void)
    ralloc_free(b.shader);
 }
 
+void
+test_compute_invocation_endpoints(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &lco_nir_options, "compute invocation endpoints");
+   b.shader->info.workgroup_size[0] = 13;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   nir_def *lane = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_push_if(&b, nir_uge_imm(&b, lane, 3));
+   nir_def *first = nir_first_invocation(&b);
+   nir_def *last = nir_last_invocation(&b);
+   nir_def *word = nir_ior(&b, first, nir_ishl_imm(&b, last, 8));
+   nir_store_ssbo(&b, word, nir_imm_int(&b, 0), nir_ishl_imm(&b, lane, 2),
+                  .write_mask = 1, .align_mul = 4);
+   nir_pop_if(&b, NULL);
+
+   lco_preprocess_nir(b.shader);
+   struct lco_binary binary = {0};
+   expect(lco_compile_shader_nir(b.shader, NULL, &binary) == LCO_SUCCESS,
+          binary.error);
+   unsigned first_count = 0, last_count = 0;
+   for (size_t i = 0; i < binary.instruction_count; ++i) {
+      struct lg200_instruction instr = {binary.code[2 * i], binary.code[2 * i + 1]};
+      first_count += lg200_validate_encoding(LG200_OPCODE_S_CTZ_B32, &instr);
+      last_count += lg200_validate_encoding(LG200_OPCODE_S_CLZ_B32, &instr);
+   }
+   expect(first_count == 1 && last_count == 1,
+          "select both endpoints from the divergent execution mask");
+   lco_binary_finish(&binary);
+   ralloc_free(b.shader);
+}
+
 /* The same lane index is consumed in disjoint arms. A byte address built
  * in the first arm cannot be read by an invocation taking the second. */
 void

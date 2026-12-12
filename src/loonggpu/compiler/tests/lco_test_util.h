@@ -169,6 +169,7 @@ void test_compute_shared_partial_store(void);
 void test_compute_shared_vector_load(void);
 void test_compute_workgroup_private_array(void);
 void test_compute_subgroup_gather(void);
+void test_compute_invocation_endpoints(void);
 void test_compute_shuffle_branches(void);
 void test_compute_barrier_execution_scope(void);
 void test_compute_boolean_phi(void);

@@ -2053,7 +2053,7 @@ lco_select_read_first_invocation(struct lco_isel_context *ctx,
 /* @first_invocation is the subgroup invocation id of the FIRST ACTIVE lane -
  * a uniform value, and a different intrinsic from read_first_invocation, which
  * reads the first active lane's value of a supplied operand.  The same
- * hardware primitive serves both: u-l-i-g documents v_firstv2s_b32 as
+ * vector primitive serves the graphics path: u-l-i-g documents v_firstv2s_b32 as
  * "Copies the 32-bit value of the first active lane to a scalar register", so
  * applying it to the per-lane invocation id yields exactly this.
  *
@@ -2063,39 +2063,53 @@ lco_select_read_first_invocation(struct lco_isel_context *ctx,
  *
  * The LG200 execution ABI fixes one 32-lane subgroup. */
 static enum lco_status
-lco_select_first_invocation(struct lco_isel_context *ctx,
+lco_select_invocation_endpoint(struct lco_isel_context *ctx,
                             nir_intrinsic_instr *intrinsic, char *error,
                             size_t error_size)
 {
+   const bool last = intrinsic->intrinsic == nir_intrinsic_last_invocation;
    if ((ctx->program->stage != MESA_SHADER_FRAGMENT &&
         ctx->program->stage != MESA_SHADER_COMPUTE) ||
+       (last && ctx->program->stage != MESA_SHADER_COMPUTE) ||
        intrinsic->def.num_components != 1 || intrinsic->def.bit_size != 32) {
       return lco_isel_error(
          error, error_size, LCO_ERROR_UNSUPPORTED,
-         "first_invocation is only closed for a 32-bit fragment or compute "
-         "result");
+         "unsupported first/last invocation stage or result width");
    }
 
-   /* The lane id is per-lane, so it must live in a VGPR before the first-lane
-    * read can collapse it to a uniform scalar. */
-   const struct lco_index lane = lco_temp(ctx->program, LCO_REG_VGPR);
-   const struct lco_index first = lco_temp(ctx->program, LCO_REG_SGPR);
-   if (!lco_build_v_threadid_u32(&ctx->builder, lane) ||
-       !lco_build_v_firstv2s_b32(&ctx->builder, first, lane)) {
+   const struct lco_index result = lco_temp(ctx->program, LCO_REG_SGPR);
+   bool built;
+   if (ctx->program->stage == MESA_SHADER_COMPUTE) {
+      /* Track the reaching execution mask through branches and loops. */
+      const struct lco_index mask = ctx->program->selection_exec;
+      if (last) {
+         const struct lco_index count = lco_temp(ctx->program, LCO_REG_SGPR);
+         built = lco_build_s_clz_b32(&ctx->builder, count, mask) &&
+                 lco_build_s_subrev_imm_u32(&ctx->builder, result, count,
+                                            lco_constant(LCO_ABI_WAVE_SIZE - 1));
+      } else {
+         built = lco_build_s_ctz_b32(&ctx->builder, result, mask) != NULL;
+      }
+   } else {
+      const struct lco_index lane = lco_temp(ctx->program, LCO_REG_VGPR);
+      built = lco_build_v_threadid_u32(&ctx->builder, lane) &&
+              lco_build_v_firstv2s_b32(&ctx->builder, result, lane);
+   }
+   if (!built) {
       return lco_isel_error(
          error, error_size,
          lco_builder_failure(ctx),
-         "failed to build first_invocation");
+         "failed to build first/last invocation");
    }
 
    const struct lco_isel_value value = {
       .num_components = 1,
       .bit_size = 32,
-      .components = {first},
+      .components = {result},
    };
    if (!lco_set_ssa(ctx, &intrinsic->def, value))
       return lco_isel_error(error, error_size, LCO_ERROR_INVALID_IR,
-                            "invalid first_invocation SSA definition");
+                            "invalid first/last invocation SSA definition");
    return LCO_SUCCESS;
 }
 
@@ -2648,7 +2662,8 @@ lco_select_intrinsic(struct lco_isel_context *ctx,
    case nir_intrinsic_barrier:
       return lco_select_barrier(ctx, intrinsic, error, error_size);
    case nir_intrinsic_first_invocation:
-      return lco_select_first_invocation(ctx, intrinsic, error, error_size);
+   case nir_intrinsic_last_invocation:
+      return lco_select_invocation_endpoint(ctx, intrinsic, error, error_size);
    case nir_intrinsic_read_first_invocation:
       return lco_select_read_first_invocation(ctx, intrinsic, error,
                                               error_size);

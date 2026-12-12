@@ -64,9 +64,7 @@ const nir_shader_compiler_options lco_nir_options = {
    .lower_pack_snorm_2x16 = true,
    .lower_pack_snorm_4x8 = true,
    .lower_unpack_unorm_2x16 = true,
-   .lower_unpack_snorm_2x16 = true,
    .lower_unpack_unorm_4x8 = true,
-   .lower_unpack_snorm_4x8 = true,
    /* Keep the raw 2x16 pack and the 64-bit split forms native; the LG200
     * v_pack_u16/u32 family and the 64-bit split helpers have selectors.
     * Lowering them to 16-bit shifts and ors re-creates narrow ALU nodes that
@@ -1622,26 +1620,6 @@ lco_lower_narrow_bool_to_int(nir_builder *b, nir_instr *instr, void *data)
  *
  * The narrow ALU the lowering creates is widened right after. */
 
-/* NIR keeps last_invocation as an intrinsic because the common subgroup
- * lowering has no option for it.  LG200's wave is one 32-lane ballot, so the
- * most-significant active bit is the last active invocation.  Compute only:
- * a graphics helper/WQM carrier is not established. */
-static bool
-lco_rewrite_last_invocation(nir_builder *b, nir_intrinsic_instr *intr,
-                            void *data)
-{
-   if (intr->intrinsic != nir_intrinsic_last_invocation ||
-       b->shader->info.stage != MESA_SHADER_COMPUTE)
-      return false;
-
-   b->cursor = nir_before_instr(&intr->instr);
-   nir_def *active_mask = nir_ballot(b, 1, LCO_ABI_WAVE_SIZE,
-                                     nir_imm_true(b));
-   nir_def *last = nir_ufind_msb(b, active_mask);
-   nir_def_replace(&intr->def, last);
-   return true;
-}
-
 /* nir_lower_subgroups inserts as_uniform on the index of a non-constant
  * subgroupBroadcast/Shuffle and nothing later removes it, so it reaches
  * selection as "NIR intrinsic as_uniform is not implemented".
@@ -1683,10 +1661,6 @@ lco_lower_subgroups_passes(nir_shader *nir)
    NIR_PASS(_, nir, nir_lower_subgroups, &subgroup_opts);
    /* Remove the as_uniform hints that lowering just inserted (see above). */
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lco_lower_as_uniform,
-            nir_metadata_control_flow, NULL);
-   /* nir_lower_subgroups has no last_invocation option.  Lower it after the
-    * ballot shape is fixed so the generated ballot uses LCO's ballot path. */
-   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lco_rewrite_last_invocation,
             nir_metadata_control_flow, NULL);
    /* Widen the narrow ALU the subgroup lowering just created. */
    lco_lower_fp16_rounding(nir);

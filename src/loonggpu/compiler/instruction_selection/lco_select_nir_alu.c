@@ -64,16 +64,20 @@ lco_build_scalar_binary(struct lco_isel_context *ctx, nir_op op,
    }
 
    struct lco_index count = src1;
-   if (op == nir_op_urol) {
+   if (count.kind == LCO_INDEX_CONSTANT && !count.modifiers) {
+      count = lco_constant((op == nir_op_urol ? 0u - count.value : count.value) & 31u);
+   } else if (op == nir_op_urol) {
       count = lco_temp(ctx->program, LCO_REG_SGPR);
       if (!lco_build_s_ineg_i32(&ctx->builder, count, src1))
          return NULL;
    }
-   const struct lco_index masked_count =
-      lco_temp(ctx->program, LCO_REG_SGPR);
-   if (!lco_build_s_and_b32(&ctx->builder, masked_count, count,
-                            lco_constant(31)))
-      return NULL;
+   struct lco_index masked_count = count;
+   if (count.kind != LCO_INDEX_CONSTANT) {
+      masked_count = lco_temp(ctx->program, LCO_REG_SGPR);
+      if (!lco_build_s_and_b32(&ctx->builder, masked_count, count,
+                               lco_constant(31)))
+         return NULL;
+   }
 
    switch (op) {
    case nir_op_ishl:

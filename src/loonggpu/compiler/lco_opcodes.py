@@ -380,6 +380,7 @@ FORMAT_SIGNATURES = {
     ),
     "sop1": (
         ((SGPR,), (SGPR,)),
+        ((SGPR,), (SGPR | LANE_MASK,)),
         ((LANE_MASK,), (SGPR | LANE_MASK,)),
         ((SGPR | LANE_MASK,), (SGPR | LANE_MASK | CONSTANT,)),
     ),
@@ -826,9 +827,12 @@ machine_op("s_mov_imm_b32",
 # the same SOP1 general source.
 machine_op("s_wqm_b32", defs=(LANE_MASK,), srcs=(SGPR | LANE_MASK,),
            format="sop1", can_eliminate=True, scc_clobber=True)
+for name in ("s_clz_b32", "s_ctz_b32"):
+    machine_op(name, defs=(SGPR,), srcs=(SGPR | LANE_MASK,), format="sop1",
+               can_eliminate=True, scc_clobber=True)
 for name in ("s_abs_i32", "s_bcnt_0_b32", "s_bcnt_1_b32", "s_bfrev_b32",
-             "s_clb_b32", "s_clo_b32", "s_clz_b32", "s_cto_b32",
-             "s_ctz_b32", "s_ineg_i32", "s_not_b32", "s_sext_i32_i8",
+             "s_clb_b32", "s_clo_b32", "s_cto_b32",
+             "s_ineg_i32", "s_not_b32", "s_sext_i32_i8",
              "s_sext_i32_i16", "s_quadmask_b32"):
     machine_op(name, defs=(SGPR,), srcs=(SGPR,), format="sop1",
                can_eliminate=True, scc_clobber=True)

@@ -3845,9 +3845,38 @@ lco_opt_loop_unroll(nir_shader *nir)
    return nir_opt_loop_unroll(nir);
 }
 
+static bool
+lco_lower_unpack_snorm(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op != nir_op_unpack_snorm_2x16 &&
+       alu->op != nir_op_unpack_snorm_4x8)
+      return false;
+
+   const bool half = alu->op == nir_op_unpack_snorm_2x16;
+   const unsigned channels = half ? 2 : 4;
+   const float scale = half ? 32767.0f : 127.0f;
+   b->cursor = nir_before_instr(&alu->instr);
+   b->fp_math_ctrl = alu->fp_math_ctrl;
+   nir_def *word = nir_ssa_for_alu_src(b, alu, 0);
+   nir_def *components[4];
+   for (unsigned i = 0; i < channels; ++i) {
+      nir_def *index = nir_imm_int(b, i);
+      nir_def *field = half ? nir_extract_i16(b, word, index)
+                           : nir_extract_i8(b, word, index);
+      /* The largest signed field maps to +1. Only the negative endpoint
+       * can exceed the range, and both operands of the clamp are numeric. */
+      nir_def *normalized =
+         nir_fdiv(b, nir_i2f32(b, field), nir_imm_float(b, scale));
+      components[i] = nir_fmax_raw_pco(b, normalized, nir_imm_float(b, -1.0f));
+   }
+   nir_def_replace(&alu->def, nir_vec(b, components, channels));
+   return true;
+}
+
 void
 lco_scalarize_nir(nir_shader *nir)
 {
+   nir_shader_alu_pass(nir, lco_lower_unpack_snorm, nir_metadata_control_flow, NULL);
    lco_optimize_nir(nir);
    lco_dump_loops(nir);
    /* The run-mask rewrite below is now a *proved* subset only (WP-03): it

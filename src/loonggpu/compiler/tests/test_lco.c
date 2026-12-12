@@ -672,6 +672,7 @@ main(int argc, char **argv)
    RUN_TEST(test_compute_shared_vector_load());
    RUN_TEST(test_compute_workgroup_private_array());
    RUN_TEST(test_compute_subgroup_gather());
+   RUN_TEST(test_compute_invocation_endpoints());
    RUN_TEST(test_compute_shuffle_branches());
    RUN_TEST(test_compute_barrier_execution_scope());
    RUN_TEST(test_compute_boolean_phi());

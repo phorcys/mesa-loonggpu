@@ -23,12 +23,20 @@ lco_remap_vulkan_sample(struct lco_isel_context *ctx, struct lco_index index,
 
    const struct lco_index shift = lco_temp(ctx->program, LCO_REG_VGPR);
    const struct lco_index mapped = lco_temp(ctx->program, LCO_REG_VGPR);
+   if (!lco_build_v_sll_b32(&ctx->builder, shift, index, lco_constant(1)) ||
+       !lco_build_v_bfe_u32(&ctx->builder, mapped, packed, shift, lco_constant(2)))
+      return lco_isel_error(error, error_size, lco_builder_failure(ctx),
+                            "failed to look up the Vulkan sample index");
+   /* A fragment sample ID is defined only for a covered sample slot.
+    * A texture fetch still needs its original out-of-range index. */
+   if (from_slot) {
+      *result = mapped;
+      return LCO_SUCCESS;
+   }
    const struct lco_index valid = lco_temp(ctx->program, LCO_REG_LANE_MASK);
    *result = lco_temp(ctx->program, LCO_REG_VGPR);
    /* Keep the original value outside the four defined slots. */
-   if (!lco_build_v_sll_b32(&ctx->builder, shift, index, lco_constant(1)) ||
-       !lco_build_v_bfe_u32(&ctx->builder, mapped, packed, shift, lco_constant(2)) ||
-       !lco_build_v_cmp_lt_u32(&ctx->builder, valid, index, lco_constant(4)) ||
+   if (!lco_build_v_cmp_lt_u32(&ctx->builder, valid, index, lco_constant(4)) ||
        !lco_build_v_select_b32(&ctx->builder, *result, mapped, index, valid))
       return lco_isel_error(error, error_size, lco_builder_failure(ctx),
                             "failed to remap the Vulkan sample index");
