@@ -251,6 +251,14 @@ place_interval(const struct lco_ra_interval *intervals, size_t count,
          best = votes[base];
       }
    }
+   /* Place the first dying scalar in a free six-word sampler window.
+    * Later producers can follow its relative offsets without a shuffle. */
+   if (!placed && interval->size == 1 && interval->copy_offset <= 0 &&
+       interval->copy_offset >= -5 && interval->sampler_input) {
+      uint32_t base = choose_run(map, pool, 6, 1);
+      if (base != UINT32_MAX)
+         return base - interval->copy_offset;
+   }
    if (!placed && interval->has_prefer && interval->prefer_reg >= pool->base &&
        (uint64_t)interval->prefer_reg + interval->size <= pool->limit &&
        interval->prefer_reg % interval->alignment == 0) {
@@ -599,6 +607,26 @@ prefer_copy_locations(const struct lco_program *program,
             }
             continue;
          }
+         /* Keep both request tuples distinct until the second issue.
+          * Reusing even one pending input forces an early VM drain. */
+         if (ins->opcode == LCO_OPCODE_SAMP_D_W6 && ins->srcs[0].kind == LCO_INDEX_TEMP) {
+            uint32_t tuple = by_root[groups[ins->srcs[0].value].root];
+            if (tuple != UINT32_MAX && intervals[tuple].end == pos + 1) {
+               for (size_t j = i + 1; j < block->instruction_count && j <= i + 8; ++j) {
+                  const struct lco_instr *next = block->instructions[j];
+                  if (next->opcode == LCO_OPCODE_SAMP_D_W6) {
+                     intervals[tuple].end = pos + 2 * (j - i) + 1;
+                     break;
+                  }
+                  if (next->opcode != LCO_OPCODE_P_PARALLELCOPY6 &&
+                      next->opcode != LCO_OPCODE_P_QUAD_PERM &&
+                      next->opcode != LCO_OPCODE_P_QUAD_SUB &&
+                      next->opcode != LCO_OPCODE_V_FMA_F32 &&
+                      next->opcode != LCO_OPCODE_V_MOV_IMM_B32)
+                     break;
+               }
+            }
+         }
          if (!lco_opcode_infos[ins->opcode].is_value_copy || ins->is_phi_transfer ||
              ins->num_srcs != ins->num_defs)
             continue;
@@ -620,6 +648,7 @@ prefer_copy_locations(const struct lco_program *program,
             /* Anchor the later producer to the earlier one even when their
              * order in the sampler tuple is reversed. */
             if (dst.size >= 6 && src.size == 1 && d.reg_class == LCO_REG_VGPR) {
+               intervals[si].sampler_input = dst.size == 6 && intervals[si].alignment == 1;
                for (uint32_t link = intervals[di].copy_sources; link; ) {
                   const uint32_t other = link - 1;
                   link = intervals[other].next_copy_source;

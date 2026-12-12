@@ -996,6 +996,69 @@ lco_accept_schedule(const struct lco_liveness *live, struct lco_block *block,
    return true;
 }
 
+/* Sink a weighted sum past one independent gradient sample. Only move
+ * SSA arithmetic, never the texture operation across another memory op. */
+static void
+lco_pair_samples(struct lco_program *program, struct lco_block *block)
+{
+   struct lco_instr **ins = block->instructions;
+   for (size_t i = 0; i < block->instruction_count; ++i) {
+      if (ins[i]->opcode != LCO_OPCODE_SAMP_D_W6)
+         continue;
+      size_t split = i + 1;
+      size_t end = split;
+      for (; end < block->instruction_count && end - i <= 24; ++end) {
+         const struct lco_instr *op = ins[end];
+         if (op->gate.kind != ins[i]->gate.kind || op->gate.value != ins[i]->gate.value ||
+             op->gate.modifiers != ins[i]->gate.modifiers ||
+             lco_instr_in_schedule_bundle(program, block, end) || op->is_memory_fence)
+            break;
+         for (unsigned d = 0; d < op->num_defs; ++d)
+            if (op->defs[d].kind != LCO_INDEX_TEMP || op->defs[d].reg_class != LCO_REG_VGPR)
+               goto next;
+         switch (op->opcode) {
+         case LCO_OPCODE_V_MUL_F32:
+         case LCO_OPCODE_V_MAC_F32:
+            split = end + 1;
+            continue;
+         case LCO_OPCODE_V_MOV_IMM_B32:
+            continue;
+         case LCO_OPCODE_V_FMA_F32:
+         case LCO_OPCODE_P_QUAD_PERM:
+         case LCO_OPCODE_P_QUAD_SUB:
+         case LCO_OPCODE_P_PARALLELCOPY6:
+            continue;
+         case LCO_OPCODE_SAMP_D_W6:
+            break;
+         default:
+            goto next;
+         }
+         if (split == i + 1 || split - i > 10)
+            break;
+         struct lco_instr *sum[9];
+         for (size_t j = i + 1; j < split; ++j) {
+            if (ins[j]->opcode != LCO_OPCODE_V_MOV_IMM_B32 &&
+                ins[j]->opcode != LCO_OPCODE_V_MUL_F32 &&
+                ins[j]->opcode != LCO_OPCODE_V_MAC_F32)
+               goto next;
+            for (size_t k = split; k <= end; ++k)
+               for (unsigned s = 0; s < ins[k]->num_srcs; ++s)
+                  if (ins[k]->srcs[s].kind == LCO_INDEX_TEMP &&
+                      ins[k]->srcs[s].value == ins[j]->defs[0].value)
+                     goto next;
+         }
+         size_t n = split - i - 1;
+         memcpy(sum, ins + i + 1, n * sizeof(*sum));
+         memmove(ins + i + 1, ins + split, (end - split + 1) * sizeof(*sum));
+         memcpy(ins + end + 1 - n, sum, n * sizeof(*sum));
+         i = end;
+         break;
+      }
+next:
+      continue;
+   }
+}
+
 enum lco_status
 lco_schedule_program(struct lco_program *program)
 {
@@ -1010,6 +1073,8 @@ lco_schedule_program(struct lco_program *program)
    size_t max_count = 0;
    for (size_t b = 0; b < program->block_count; ++b) {
       const size_t count = program->blocks[b]->instruction_count;
+      if (count <= cap && program->stage == MESA_SHADER_FRAGMENT)
+         lco_pair_samples(program, program->blocks[b]);
       if (count <= cap)
          max_count = MAX2(max_count, count);
    }

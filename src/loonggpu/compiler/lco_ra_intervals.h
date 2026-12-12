@@ -71,6 +71,7 @@ struct lco_ra_interval {
     * Each source ends at exactly one transfer. */
    uint32_t copy_sources, next_copy_source;
    int32_t copy_offset;
+   bool sampler_input;
 };
 
 static inline enum lco_reg_class
