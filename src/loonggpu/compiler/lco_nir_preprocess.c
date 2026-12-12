@@ -520,6 +520,16 @@ lco_rewrite_subgroup_id_to_index(nir_builder *b, nir_intrinsic_instr *intr,
                   "subgroup-id lowering assumes a power-of-two wave size");
 
    b->cursor = nir_before_instr(&intr->instr);
+   const shader_info *info = &b->shader->info;
+   const uint64_t invocations =
+      (uint64_t)info->workgroup_size[0] * info->workgroup_size[1] *
+      info->workgroup_size[2];
+   if (!info->workgroup_size_variable && invocations &&
+       invocations <= LCO_ABI_WAVE_SIZE) {
+      nir_def_replace(&intr->def, nir_imm_int(b, 0));
+      return true;
+   }
+
    nir_def *index = nir_load_local_invocation_index(b);
    nir_def *id = nir_ushr(b, index,
                           nir_imm_int(b, __builtin_ctz(LCO_ABI_WAVE_SIZE)));
