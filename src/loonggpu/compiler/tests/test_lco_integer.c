@@ -8,6 +8,7 @@
 #include "lco_builder.h"
 #include "lco_cfg.h"
 #include "lco_compile.h"
+#include "lco_eval.h"
 #include "lco_flags.h"
 #include "lco_compiler.h"
 #include "lco_gather.h"
@@ -26,6 +27,70 @@
 #include "lco_test_util.h"
 #include "lco_test_shared.h"
 
+void
+test_integer_alu_selection(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &lco_nir_options, "integer ALU selection");
+   b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] =
+      b.shader->info.workgroup_size[2] = 1;
+   nir_def *buffer = nir_imm_int(&b, 0);
+   nir_def *a = nir_load_ssbo(&b, 1, 32, buffer, nir_imm_int(&b, 32), .align_mul = 4);
+   nir_def *c = nir_load_ssbo(&b, 1, 32, buffer, nir_imm_int(&b, 36), .align_mul = 4);
+   nir_def *outputs[] = {
+      nir_uadd_sat(&b, a, c), nir_usub_sat(&b, a, c),
+      nir_uabs_usub(&b, a, c), nir_uabs_isub(&b, a, c),
+      nir_imul_32x16(&b, a, c), nir_umul_32x16(&b, a, c),
+      nir_isign(&b, a),
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(outputs); ++i)
+      nir_store_ssbo(&b, outputs[i], buffer, nir_imm_int(&b, 4 * i),
+                     .write_mask = 1, .align_mul = 4);
+
+   lco_preprocess_nir(b.shader);
+   struct lco_program program = {0};
+   struct lco_binary binary = {0};
+   char error[160] = {0};
+   const bool selected = lco_select_program(b.shader, NULL, &program, error,
+                                            sizeof(error)) == LCO_SUCCESS;
+   expect(selected, error);
+   if (selected && lco_compile_program(&program, NULL, &binary) == LCO_SUCCESS) {
+      unsigned absdiffs = 0, medians = 0;
+      for (size_t i = 0; i < binary.instruction_count; ++i) {
+         struct lg200_instruction insn = {binary.code[2 * i], binary.code[2 * i + 1]};
+         absdiffs += lg200_validate_encoding(LG200_OPCODE_V_ABSDIFF_U32, &insn);
+         medians += lg200_validate_encoding(LG200_OPCODE_V_MED3_I32, &insn);
+      }
+      expect(absdiffs == 2 && medians == 1, "select native absdiff and sign");
+      const uint32_t cases[][2] = {
+         {0, 0}, {1, 2}, {UINT32_MAX, 1}, {0x80000000, 0x7fffffff},
+         {0x7fffffff, 0x80000000}, {3, 0xabcd8001},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+         uint32_t x = cases[i][0], y = cases[i][1];
+         int64_t sx = (int32_t)x, sy = (int32_t)y;
+         const uint64_t sum = (uint64_t)x + y;
+         const uint32_t expected[] = {
+            sum > UINT32_MAX ? UINT32_MAX : sum, x < y ? 0 : x - y,
+            x < y ? y - x : x - y, sx < sy ? sy - sx : sx - sy,
+            x * (uint32_t)(int16_t)y, x * (uint16_t)y,
+            (sx > 0) - (sx < 0),
+         };
+         struct lco_eval state;
+         lco_eval_init(&state, 0);
+         state.memory[8] = x;
+         state.memory[9] = y;
+         expect(lco_eval_run(&program, &state), lco_eval_unsupported_name(&state));
+         for (unsigned j = 0; j < ARRAY_SIZE(expected); ++j)
+            expect(state.memory[j] == expected[j], "integer ALU boundary result");
+      }
+   } else if (selected) {
+      expect(false, binary.error);
+   }
+   lco_binary_finish(&binary);
+   lco_program_finish(&program);
+   ralloc_free(b.shader);
+}
 
 void
 test_narrow_integer_shifts(void)

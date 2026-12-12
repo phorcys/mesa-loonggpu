@@ -869,6 +869,7 @@ main(int argc, char **argv)
    RUN_TEST(test_integer_texel_fetch_targets());
    RUN_TEST(test_integer_fragment_exports());
    RUN_TEST(test_narrow_integer_shifts());
+   RUN_TEST(test_integer_alu_selection());
    RUN_TEST(test_narrow_boolean_to_integer());
    RUN_TEST(test_repeated_integer_additions());
    RUN_TEST(test_native_gather_isel());

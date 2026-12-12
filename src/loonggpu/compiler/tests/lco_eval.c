@@ -617,6 +617,9 @@ eval_alu(const struct lco_program *program, struct lco_eval *state, const struct
       case LCO_OPCODE_V_MUL_IMM_U32:
          result = a * b;
          break;
+      case LCO_OPCODE_V_ABSDIFF_U32:
+         result = a < b ? b - a : a - b;
+         break;
       /* v_mad_i32: d = a * b + c, wrapped modulo 2^32.  The selector
        * fuses multiply-add shapes, so the model needs the fused form or the
        * differential fixtures fail to evaluate at all. */

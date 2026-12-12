@@ -2841,6 +2841,7 @@ lco_select_instruction(struct lco_isel_context *ctx, nir_instr *instr,
       case nir_op_fneg:
       case nir_op_fabs:
       case nir_op_iabs:
+      case nir_op_isign:
       case nir_op_bit_count:
       case nir_op_bitfield_reverse:
       case nir_op_ineg:
@@ -2913,6 +2914,10 @@ lco_select_instruction(struct lco_isel_context *ctx, nir_instr *instr,
          return lco_select_binary_alu(ctx, alu, error, error_size);
       case nir_op_uadd_carry:
       case nir_op_usub_borrow:
+      case nir_op_uadd_sat:
+      case nir_op_usub_sat:
+      case nir_op_uabs_usub:
+      case nir_op_uabs_isub:
       case nir_op_fcopysign_pco:
       case nir_op_iadd:
       case nir_op_isub:

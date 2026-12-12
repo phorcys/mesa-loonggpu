@@ -535,6 +535,9 @@ typedef struct nir_shader_compiler_options {
     */
    bool lower_mul_32x16;
 
+   /** Supports 32-bit signed and unsigned absolute differences. */
+   bool has_uabs_sub32;
+
    /**
     * Set if bf2f and f2bf should be lowered to arithmetic.
     */

@@ -2536,6 +2536,43 @@ lco_select_binary_alu(struct lco_isel_context *ctx, nir_alu_instr *alu,
       case nir_op_imul:
          instruction = lco_build_v_mul_i32(&ctx->builder, dest, src0, src1);
          break;
+      case nir_op_uadd_sat:
+      case nir_op_usub_sat: {
+         const bool sub = alu->op == nir_op_usub_sat;
+         const struct lco_index word = lco_temp(ctx->program, LCO_REG_VGPR);
+         const struct lco_index overflow = lco_temp(ctx->program, LCO_REG_LANE_MASK);
+         struct lco_instr *arith = sub
+            ? lco_build_v_sub_u32(&ctx->builder, word, overflow, src0, src1)
+            : lco_build_v_add_u32(&ctx->builder, word, overflow, src0, src1);
+         if (arith)
+            instruction = lco_build_v_select_b32(&ctx->builder, dest,
+               lco_constant(sub ? 0 : UINT32_MAX), word, overflow);
+         break;
+      }
+      case nir_op_uabs_isub:
+      case nir_op_uabs_usub: {
+         if (alu->op == nir_op_uabs_isub) {
+            /* Bias both operands to map signed order to unsigned order
+             * without changing their distance, even across INT_MIN/MAX. */
+            const struct lco_index sign = lco_constant(0x80000000);
+            const struct lco_index a = lco_temp(ctx->program, LCO_REG_VGPR);
+            const struct lco_index b = lco_temp(ctx->program, LCO_REG_VGPR);
+            status = lco_prepare_vop_immediate_source(ctx, src0, &src0, error, error_size);
+            if (status != LCO_SUCCESS)
+               return status;
+            status = lco_prepare_vop_immediate_source(ctx, src1, &src1, error, error_size);
+            if (status != LCO_SUCCESS)
+               return status;
+            if (!lco_build_v_xor_imm_b32(&ctx->builder, a, src0, sign) ||
+                !lco_build_v_xor_imm_b32(&ctx->builder, b, src1, sign))
+               break;
+            src0 = a;
+            src1 = b;
+         }
+         const struct lco_index unused = lco_temp(ctx->program, LCO_REG_LANE_MASK);
+         instruction = lco_build_v_absdiff_u32(&ctx->builder, dest, unused, src0, src1);
+         break;
+      }
       case nir_op_imul24:
       case nir_op_imul24_relaxed:
          instruction =
@@ -2825,6 +2862,7 @@ static bool
 lco_scalar_unary_supported(nir_op op)
 {
    switch (op) {
+   case nir_op_isign:
    case nir_op_iabs:
    case nir_op_bit_count:
    case nir_op_bitfield_reverse:
@@ -2843,6 +2881,12 @@ lco_build_scalar_unary(struct lco_isel_context *ctx, nir_op op,
                        struct lco_index dest, struct lco_index src)
 {
    switch (op) {
+   case nir_op_isign: {
+      const struct lco_index lower = lco_temp(ctx->program, LCO_REG_SGPR);
+      if (!lco_build_s_max_imm_i32(&ctx->builder, lower, src, lco_constant(-1)))
+         return NULL;
+      return lco_build_s_min_imm_i32(&ctx->builder, dest, lower, lco_constant(1));
+   }
    case nir_op_iabs:
       return lco_build_s_abs_i32(&ctx->builder, dest, src);
    case nir_op_bit_count:
@@ -3081,6 +3125,10 @@ lco_select_unary_alu(struct lco_isel_context *ctx, nir_alu_instr *alu,
          break;
       case nir_op_iabs:
          instruction = lco_build_v_abs_i32(&ctx->builder, dest, src);
+         break;
+      case nir_op_isign:
+         instruction = lco_build_v_med3_i32(&ctx->builder, dest, src,
+                                           lco_constant(-1), lco_constant(1));
          break;
       case nir_op_bit_count:
          instruction = lco_build_v_bcnt1_u32(&ctx->builder, dest, src);

@@ -288,6 +288,7 @@ void test_mirrored_loop_stores(void);
 void test_integer_texel_fetch_targets(void);
 void test_integer_fragment_exports(void);
 void test_narrow_integer_shifts(void);
+void test_integer_alu_selection(void);
 void test_narrow_boolean_to_integer(void);
 void test_repeated_integer_additions(void);
 void test_texture_descriptor_tuple_liveness(void);
