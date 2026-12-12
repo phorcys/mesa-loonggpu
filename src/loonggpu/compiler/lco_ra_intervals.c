@@ -617,6 +617,24 @@ prefer_copy_locations(const struct lco_program *program,
                 intervals[si].end != pos + 1)
                continue;
             intervals[si].end = pos - 1;
+            /* Anchor the later producer to the earlier one even when their
+             * order in the sampler tuple is reversed. */
+            if (dst.size >= 6 && src.size == 1 && d.reg_class == LCO_REG_VGPR) {
+               for (uint32_t link = intervals[di].copy_sources; link; ) {
+                  const uint32_t other = link - 1;
+                  link = intervals[other].next_copy_source;
+                  if (intervals[other].size != 1)
+                     continue;
+                  const bool forward = intervals[other].start < intervals[si].start;
+                  struct lco_ra_interval *later = &intervals[forward ? si : other];
+                  if (later->has_prefer_interval)
+                     continue;
+                  const int32_t delta = intervals[other].copy_offset + (int32_t)dst.offset;
+                  later->has_prefer_interval = true;
+                  later->prefer_interval = forward ? other : si;
+                  later->prefer_offset = forward ? delta : -delta;
+               }
+            }
             intervals[si].copy_offset = (int32_t)src.offset - (int32_t)dst.offset;
             intervals[si].next_copy_source = intervals[di].copy_sources;
             intervals[di].copy_sources = si + 1;

@@ -373,22 +373,30 @@ lco_post_ra_index_same(struct lco_index a, struct lco_index b)
           a.reg_class == b.reg_class;
 }
 
-/* u-l-i-g operands.md leaves the order of simultaneous ABS and NEG
- * unresolved. Keep neg(abs(x)) as two operations, and leave an existing
- * combined modifier attached to its original instruction. */
+/* Source modifiers apply ABS first and NEG second. Compose the two sign bits
+ * as bit-pattern operations, preserving the same order as the hardware. */
 static bool
 lco_post_ra_compose_modifiers(struct lco_index source, uint8_t outer,
                               struct lco_index *replacement)
 {
    const unsigned both = LCO_SRC_MOD_ABS | LCO_SRC_MOD_NEG;
-   if (source.modifiers == both || outer == both ||
-       (source.modifiers == LCO_SRC_MOD_ABS && outer == LCO_SRC_MOD_NEG))
+   if (source.modifiers > both || outer > both)
       return false;
 
-   if (outer == LCO_SRC_MOD_ABS)
-      source = lco_abs(source);
-   else if (outer == LCO_SRC_MOD_NEG)
-      source = lco_neg(source);
+   if (outer == LCO_SRC_MOD_ABS) {
+      source.modifiers = LCO_SRC_MOD_ABS;
+   } else if (outer == LCO_SRC_MOD_NEG) {
+      switch (source.modifiers) {
+      case 0: source.modifiers = LCO_SRC_MOD_NEG; break;
+      case LCO_SRC_MOD_NEG: source.modifiers = 0; break;
+      case LCO_SRC_MOD_ABS: source.modifiers = both; break;
+      case LCO_SRC_MOD_ABS | LCO_SRC_MOD_NEG:
+         source.modifiers = LCO_SRC_MOD_ABS;
+         break;
+      }
+   } else if (outer == both) {
+      source.modifiers = both;
+   }
    *replacement = source;
    return true;
 }

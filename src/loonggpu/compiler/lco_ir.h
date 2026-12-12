@@ -187,13 +187,15 @@ lco_is_independent_edge_copy(const struct lco_instr *instr)
           !instr->phi_swap_bundle;
 }
 
-/* The register v_add.f32 row has measured scale and clamp semantics.
- * Other encodable rows need their own semantic contract for selection. */
+/* These FP32 ALU rows expose the VOP result-modifier fields. */
 static inline bool
 lco_result_modifiers_valid(const struct lco_instr *instr)
 {
    return (!instr->result_scale && !instr->clamp_result) ||
-          (instr->opcode == LCO_OPCODE_V_ADD_F32 && instr->result_scale <= LCO_SCALE_DIV2);
+          ((instr->opcode == LCO_OPCODE_V_ADD_F32 ||
+            instr->opcode == LCO_OPCODE_V_MUL_F32 ||
+            instr->opcode == LCO_OPCODE_V_FMA_F32) &&
+           instr->result_scale <= LCO_SCALE_DIV2);
 }
 
 /* Each branch arm feeding a prepared join owns one phi argument. Block

@@ -1299,6 +1299,12 @@ lco_normalize_txd_gradients(nir_builder *b, nir_instr *instr, void *data)
                        nir_fdot(b, scaled_ddy, scaled_ddy));
    nir_def *column_max_sq = NULL;
    for (unsigned i = 0; i < ddx->num_components; ++i) {
+      /* A column with one nonzero entry is bounded by its row norm. */
+      nir_scalar x = nir_scalar_resolved(ddx, i);
+      nir_scalar y = nir_scalar_resolved(ddy, i);
+      if ((nir_scalar_is_const(x) && nir_scalar_as_float(x) == 0.0) ||
+          (nir_scalar_is_const(y) && nir_scalar_as_float(y) == 0.0))
+         continue;
       nir_def *dx = nir_channel(b, scaled_ddx, i);
       nir_def *dy = nir_channel(b, scaled_ddy, i);
       nir_def *column_sq =

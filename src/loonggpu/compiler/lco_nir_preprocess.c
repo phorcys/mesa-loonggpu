@@ -60,11 +60,8 @@ const nir_shader_compiler_options lco_nir_options = {
    .lower_pack_32_2x16_split = true,
    .lower_pack_half_2x16 = true,
    /* Lower the normalized packs that lack a dedicated selector. */
-   .lower_pack_unorm_2x16 = true,
-   .lower_pack_snorm_2x16 = true,
    .lower_pack_snorm_4x8 = true,
    .lower_unpack_unorm_2x16 = true,
-   .lower_unpack_unorm_4x8 = true,
    /* Keep the raw 2x16 pack and the 64-bit split forms native; the LG200
     * v_pack_u16/u32 family and the 64-bit split helpers have selectors.
     * Lowering them to 16-bit shifts and ors re-creates narrow ALU nodes that

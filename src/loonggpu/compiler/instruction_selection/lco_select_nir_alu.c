@@ -2093,8 +2093,12 @@ peel_result_op(nir_def **value, nir_op op, uint32_t *literal, nir_block *block)
  * including NaN -> +0. Reversed min/max has a different NaN result.
  * Match the lowered NIR at its consumer; ordinary DCE drops intermediate
  * instructions and no operand or result outside this expression is changed. */
+static struct lco_index
+lco_fold_fp32_source_sign(struct lco_isel_context *ctx, nir_scalar scalar,
+                          struct lco_index original);
+
 static enum lco_status
-select_modified_add(struct lco_isel_context *ctx, nir_alu_instr *alu, bool *matched,
+select_modified_fp32(struct lco_isel_context *ctx, nir_alu_instr *alu, bool *matched,
                     char *error, size_t error_size)
 {
    *matched = false;
@@ -2119,20 +2123,32 @@ select_modified_add(struct lco_isel_context *ctx, nir_alu_instr *alu, bool *matc
       }
    }
    nir_alu_instr *add = nir_def_as_alu_or_null(value);
-   if ((!clamp && !scale) || !add || add->op != nir_op_fadd || add->instr.block != block ||
+   if ((!clamp && !scale) || !add || add->instr.block != block ||
+       (add->op != nir_op_fadd && add->op != nir_op_fmul &&
+        add->op != nir_op_ffma) ||
        nir_alu_instr_is_exact(add))
       return LCO_SUCCESS;
-   struct lco_index src[2];
-   for (unsigned i = 0; i < 2; ++i) {
+   const unsigned source_count = add->op == nir_op_ffma ? 3 : 2;
+   struct lco_index src[3];
+   for (unsigned i = 0; i < source_count; ++i) {
       struct lco_isel_value input;
       if (!lco_get_alu_src(ctx, &add->src[i], 1, &input))
-         return lco_isel_error(error, error_size, LCO_ERROR_INVALID_IR, "missing modified add input");
-      enum lco_status status = lco_prepare_vop_source(ctx, input.components[0], &src[i], error, error_size);
+         return lco_isel_error(error, error_size, LCO_ERROR_INVALID_IR, "missing modified arithmetic input");
+      struct lco_index source = input.components[0];
+      if (add->op == nir_op_ffma)
+         source = lco_fold_fp32_source_sign(ctx, nir_get_scalar(
+            add->src[i].src.ssa, add->src[i].swizzle[0]), source);
+      enum lco_status status = lco_prepare_vop_source(ctx, source, &src[i], error, error_size);
       if (status != LCO_SUCCESS)
          return status;
    }
    struct lco_index dst = lco_temp(ctx->program, LCO_REG_VGPR);
-   struct lco_instr *instr = lco_build_v_add_f32(&ctx->builder, dst, src[0], src[1]);
+   struct lco_instr *instr =
+      add->op == nir_op_ffma
+         ? lco_build_v_fma_f32(&ctx->builder, dst, src[0], src[1], src[2])
+         : add->op == nir_op_fmul
+              ? lco_build_v_mul_f32(&ctx->builder, dst, src[0], src[1])
+              : lco_build_v_add_f32(&ctx->builder, dst, src[0], src[1]);
    if (!instr)
       return lco_isel_error(error, error_size, lco_builder_failure(ctx), "failed to select modified add");
    instr->result_scale = scale;
@@ -2169,32 +2185,151 @@ arithmetic_partner(struct lco_isel_context *ctx, nir_alu_instr *alu, nir_op othe
 }
 
 /* These FP32 arithmetic consumers flush denormal inputs, as does v_abs.f32.
- * Keep the original producer for other uses and avoid combined ABS/NEG. */
+ * Keep the original producer for other uses. The selector applies ABS first
+ * and NEG second, so the combined source modifier represents -abs(x). */
 static struct lco_index
 lco_fold_fp32_source_sign(struct lco_isel_context *ctx, nir_scalar scalar,
                           struct lco_index original)
 {
-   if (!nir_scalar_is_alu(scalar))
+   enum { SIGN_IDENTITY, SIGN_NEGATE, SIGN_ABSOLUTE, SIGN_ABSOLUTE_NEGATED };
+   nir_op chain[8];
+   unsigned chain_length = 0;
+   nir_scalar input = scalar;
+   while (nir_scalar_is_alu(input) && chain_length < ARRAY_SIZE(chain)) {
+      const nir_op op = nir_scalar_alu_op(input);
+      if (op != nir_op_fabs && op != nir_op_fneg)
+         break;
+      chain[chain_length++] = op;
+      input = nir_scalar_chase_alu_src(input, 0);
+   }
+   if (chain_length == ARRAY_SIZE(chain) && nir_scalar_is_alu(input))
       return original;
-   const nir_op op = nir_scalar_alu_op(scalar);
-   if (op != nir_op_fabs && op != nir_op_fneg)
+   if (!chain_length)
       return original;
-
-   const nir_scalar input = nir_scalar_chase_alu_src(scalar, 0);
+   unsigned sign = SIGN_IDENTITY;
+   while (chain_length) {
+      const nir_op op = chain[--chain_length];
+      if (op == nir_op_fabs) {
+         sign = SIGN_ABSOLUTE;
+      } else {
+         switch (sign) {
+         case SIGN_IDENTITY: sign = SIGN_NEGATE; break;
+         case SIGN_NEGATE: sign = SIGN_IDENTITY; break;
+         case SIGN_ABSOLUTE: sign = SIGN_ABSOLUTE_NEGATED; break;
+         case SIGN_ABSOLUTE_NEGATED: sign = SIGN_ABSOLUTE; break;
+         }
+      }
+   }
    struct lco_isel_value value;
    if (!lco_get_ssa(ctx, input.def, &value) || value.bit_size != 32)
       return original;
-
    const struct lco_index src = value.components[input.comp];
    if (src.modifiers || !lco_is_vop_source(src))
       return original;
-   return op == nir_op_fabs ? lco_abs(src) : lco_neg(src);
+   return sign == SIGN_ABSOLUTE_NEGATED ? lco_neg(lco_abs(src))
+      : sign == SIGN_ABSOLUTE ? lco_abs(src)
+      : sign == SIGN_NEGATE ? lco_neg(src) : src;
+}
+
+static enum lco_status
+select_fma_from_sub(struct lco_isel_context *ctx, nir_alu_instr *alu,
+                    bool *matched, char *error, size_t error_size)
+{
+   *matched = false;
+   if (alu->op != nir_op_fsub || alu->def.bit_size != 32 ||
+       ctx->nir->info.float_controls_execution_mode ||
+       nir_alu_instr_no_contract(alu))
+      return LCO_SUCCESS;
+
+   nir_alu_instr *mul = NULL;
+   unsigned mul_side = 0;
+   for (unsigned side = 0; side < 2; ++side) {
+      nir_alu_instr *candidate =
+         nir_def_as_alu_or_null(alu->src[side].src.ssa);
+      if (!candidate || candidate->op != nir_op_fmul ||
+          candidate->def.bit_size != 32 ||
+          candidate->def.num_components != alu->def.num_components ||
+          candidate->instr.block != alu->instr.block ||
+          nir_alu_instr_no_contract(candidate) ||
+          !list_is_singular(&candidate->def.uses) ||
+          nir_src_use_instr(list_first_entry(&candidate->def.uses, nir_src,
+                                             use_link)) != &alu->instr)
+         continue;
+      mul = candidate;
+      mul_side = side;
+      break;
+   }
+   if (!mul)
+      return LCO_SUCCESS;
+
+   struct lco_isel_value product[2], other;
+   if (!lco_get_alu_src(ctx, &mul->src[0], alu->def.num_components,
+                        &product[0]) ||
+       !lco_get_alu_src(ctx, &mul->src[1], alu->def.num_components,
+                        &product[1]) ||
+       !lco_get_alu_src(ctx, &alu->src[1 - mul_side],
+                        alu->def.num_components, &other))
+      return lco_isel_error(error, error_size, LCO_ERROR_INVALID_IR,
+                            "missing multiply-subtract input");
+
+   struct lco_isel_value result = {
+      .num_components = alu->def.num_components,
+      .bit_size = 32,
+      .contiguity = alu->def.num_components == 1
+         ? LCO_ISEL_CONTIGUITY_LINEAR : LCO_ISEL_CONTIGUITY_SCATTERED,
+   };
+   for (unsigned i = 0; i < alu->def.num_components; ++i) {
+      struct lco_index a = lco_fold_fp32_source_sign(
+         ctx, nir_get_scalar(mul->src[0].src.ssa,
+                             mul->src[0].swizzle[i]), product[0].components[i]);
+      struct lco_index b = lco_fold_fp32_source_sign(
+         ctx, nir_get_scalar(mul->src[1].src.ssa,
+                             mul->src[1].swizzle[i]), product[1].components[i]);
+      struct lco_index c = lco_fold_fp32_source_sign(
+         ctx, nir_get_scalar(alu->src[1 - mul_side].src.ssa,
+                             alu->src[1 - mul_side].swizzle[i]),
+         other.components[i]);
+      if (a.modifiers || b.modifiers || c.modifiers)
+         return LCO_SUCCESS;
+
+      if (mul_side == 0)
+         c = lco_neg(c);
+      else
+         a = lco_neg(a);
+      if (!lco_is_vop_source(a) || !lco_is_vop_source(b) ||
+          !lco_is_vop_source(c))
+         return LCO_SUCCESS;
+      struct lco_index src[3];
+      enum lco_status status =
+         lco_prepare_vop_source(ctx, a, &src[0], error, error_size);
+      if (status == LCO_SUCCESS)
+         status = lco_prepare_vop_source(ctx, b, &src[1], error, error_size);
+      if (status == LCO_SUCCESS)
+         status = lco_prepare_vop_source(ctx, c, &src[2], error, error_size);
+      if (status != LCO_SUCCESS)
+         return status;
+      result.components[i] = lco_temp(ctx->program, LCO_REG_VGPR);
+      if (!lco_build_v_fma_f32(&ctx->builder, result.components[i],
+                               src[0], src[1], src[2]))
+         return lco_isel_error(error, error_size, lco_builder_failure(ctx),
+                               "failed to fuse multiply-subtract");
+   }
+   if (!lco_set_ssa(ctx, &alu->def, result))
+      return lco_isel_error(error, error_size, LCO_ERROR_INVALID_IR,
+                            "invalid multiply-subtract result");
+   *matched = true;
+   return LCO_SUCCESS;
 }
 
 enum lco_status
 lco_select_binary_alu(struct lco_isel_context *ctx, nir_alu_instr *alu,
                       char *error, size_t error_size)
 {
+   bool fused;
+   enum lco_status fuse_status =
+      select_fma_from_sub(ctx, alu, &fused, error, error_size);
+   if (fuse_status != LCO_SUCCESS || fused)
+      return fuse_status;
    if (alu->op == nir_op_fmin || alu->op == nir_op_fmax) {
       bool matched;
       enum lco_status status =
@@ -2204,7 +2339,7 @@ lco_select_binary_alu(struct lco_isel_context *ctx, nir_alu_instr *alu,
    }
    if (alu->op == nir_op_fmul) {
       bool matched;
-      enum lco_status status = select_modified_add(ctx, alu, &matched, error, error_size);
+      enum lco_status status = select_modified_fp32(ctx, alu, &matched, error, error_size);
       if (status != LCO_SUCCESS || matched)
          return status;
    }
@@ -2350,8 +2485,10 @@ lco_select_binary_alu(struct lco_isel_context *ctx, nir_alu_instr *alu,
       struct lco_index src0, src1;
       struct lco_index left_input = left_value;
       struct lco_index right_input = right_value;
-      if (!use_scalar && (alu->op == nir_op_fadd || alu->op == nir_op_fsub ||
-                          alu->op == nir_op_fmul)) {
+      if (!use_scalar &&
+          (alu->op == nir_op_fadd || alu->op == nir_op_fsub ||
+           alu->op == nir_op_fmul || alu->op == nir_op_fmin ||
+           alu->op == nir_op_fmax)) {
          left_input = lco_fold_fp32_source_sign(ctx, nir_get_scalar(
             alu->src[0].src.ssa, alu->src[0].swizzle[i]), left_value);
          right_input = lco_fold_fp32_source_sign(ctx, nir_get_scalar(
@@ -3091,8 +3228,13 @@ lco_select_unary_alu(struct lco_isel_context *ctx, nir_alu_instr *alu,
       if (use_scalar) {
          src = source.components[i];
       } else {
+         struct lco_index input = source.components[i];
+         if (source_bit_size == 32 && alu->op != nir_op_fneg &&
+             alu->op != nir_op_fabs)
+            input = lco_fold_fp32_source_sign(ctx, nir_get_scalar(
+               alu->src[0].src.ssa, alu->src[0].swizzle[i]), input);
          enum lco_status status = lco_prepare_vop_source(
-            ctx, source.components[i], &src, error, error_size);
+            ctx, input, &src, error, error_size);
          if (status != LCO_SUCCESS)
             return status;
       }
@@ -3270,7 +3412,7 @@ lco_try_select_clamp(struct lco_isel_context *ctx, nir_alu_instr *alu,
    const bool fp = alu->op == nir_op_fmin || alu->op == nir_op_fmax;
    const bool signed_int = alu->op == nir_op_imin || alu->op == nir_op_imax;
    if (alu->op == nir_op_fmin) {
-      enum lco_status status = select_modified_add(ctx, alu, matched, error, error_size);
+      enum lco_status status = select_modified_fp32(ctx, alu, matched, error, error_size);
       if (status != LCO_SUCCESS || *matched)
          return status;
    }
@@ -3601,40 +3743,16 @@ lco_select_unpack_unorm_4x8(struct lco_isel_context *ctx, nir_alu_instr *alu,
    if (status != LCO_SUCCESS)
       return status;
 
-    /* 1.0f / 255.0f, the unorm8 scaling factor.  It is not one of the VOP
-     * inline constants, so materialise it in a VGPR: the raw constant makes the
-     * encoder reject the multiply ('v_mul_f32 source 1 is not a VOP selector
-     * ... reg 998277249'). */
-   const uint32_t scale = 0x3b808081u;
-   struct lco_index scale_reg;
-   enum lco_status scale_status = lco_materialize_vgpr(
-      ctx, lco_constant(scale), &scale_reg, error, error_size);
-   if (scale_status != LCO_SUCCESS)
-      return scale_status;
-
+   const struct lco_index scale = lco_constant(0x3b808081u); /* 1 / 255 */
    struct lco_index converted[4];
    for (unsigned i = 0; i < 4; ++i) {
-      struct lco_index byte = lco_temp(ctx->program, LCO_REG_VGPR);
-      bool built;
-      if (i == 0) {
-         built = lco_build_v_and_imm_b32(&ctx->builder, byte, packed,
-                                         lco_constant(0xffu));
-      } else {
-         struct lco_index shifted = lco_temp(ctx->program, LCO_REG_VGPR);
-         built = lco_build_v_srlrev_imm_b32(&ctx->builder, shifted, packed,
-                                            lco_constant(8u * i)) &&
-                 lco_build_v_and_imm_b32(&ctx->builder, byte, shifted,
-                                         lco_constant(0xffu));
-      }
-      /* Separate temporaries: v_mul_f32 has no two-address form, so the
-       * widened value cannot be written back into its own source register
-       * (the pre-RA validator rejects a re-defined temporary). */
-      struct lco_index widened = lco_temp(ctx->program, LCO_REG_VGPR);
+      const struct lco_index byte = lco_temp(ctx->program, LCO_REG_VGPR);
+      const struct lco_index widened = lco_temp(ctx->program, LCO_REG_VGPR);
       converted[i] = lco_temp(ctx->program, LCO_REG_VGPR);
-      built = built &&
-              lco_build_v_fcvt_f32_u32(&ctx->builder, widened, byte) &&
-              lco_build_v_mul_f32(&ctx->builder, converted[i], widened,
-                                  scale_reg);
+      bool built = lco_build_v_bfe_u32(&ctx->builder, byte, packed,
+                                        lco_constant(8u * i), lco_constant(8)) &&
+                   lco_build_v_fcvt_f32_u32(&ctx->builder, widened, byte) &&
+                   lco_build_v_mul_imm_f32(&ctx->builder, converted[i], widened, scale);
       if (!built) {
          const enum lco_status builder_status =
             lco_builder_failure(ctx);
@@ -3822,6 +3940,14 @@ lco_select_pack_uvec_to_uint(struct lco_isel_context *ctx, nir_alu_instr *alu,
    struct lco_index masked[4];
    for (unsigned i = 0; i < lanes; ++i) {
       const struct lco_index value = source.components[i];
+      /* The three byte inserts overwrite all high bits of the seed. */
+      if (wide && i == 0) {
+         enum lco_status status = lco_prepare_vop_source(
+            ctx, value, &masked[i], error, error_size);
+         if (status != LCO_SUCCESS)
+            return status;
+         continue;
+      }
       if (lco_is_plain_constant(value)) {
          enum lco_status status = lco_prepare_vop_source(
             ctx, lco_constant(value.value & lane_mask), &masked[i],
@@ -5046,6 +5172,16 @@ lco_select_compare(struct lco_isel_context *ctx, nir_alu_instr *alu,
       .bit_size = 1,
       .contiguity = components == 1 ? LCO_ISEL_CONTIGUITY_LINEAR : LCO_ISEL_CONTIGUITY_SCATTERED,
    };
+   if (left.bit_size == 32) {
+      for (unsigned i = 0; i < components; ++i) {
+         left.components[i] = lco_fold_fp32_source_sign(
+            ctx, nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[i]),
+            left.components[i]);
+         right.components[i] = lco_fold_fp32_source_sign(
+            ctx, nir_get_scalar(alu->src[1].src.ssa, alu->src[1].swizzle[i]),
+            right.components[i]);
+      }
+   }
    enum lco_status compare_status =
       lco_emit_compare_components(ctx, alu, left, right, components, result,
                                   &result, error, error_size);

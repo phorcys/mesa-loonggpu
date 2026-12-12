@@ -2964,6 +2964,34 @@ lco_select_instruction(struct lco_isel_context *ctx, nir_instr *instr,
          return lco_select_unpack_half_2x16(ctx, alu, error, error_size);
       case nir_op_unpack_unorm_4x8:
          return lco_select_unpack_unorm_4x8(ctx, alu, error, error_size);
+      case nir_op_pack_unorm_2x16:
+      case nir_op_pack_snorm_2x16: {
+         struct lco_isel_value pair;
+         if (!lco_get_alu_src(ctx, &alu->src[0], 2, &pair) || pair.bit_size != 32)
+            return lco_isel_error(error, error_size, LCO_ERROR_UNSUPPORTED,
+                                  "normalized halfword pack requires two f32 lanes");
+         struct lco_index src[2];
+         for (unsigned i = 0; i < 2; ++i) {
+            enum lco_status status = lco_prepare_vop_source(
+               ctx, pair.components[i], &src[i], error, error_size);
+            if (status != LCO_SUCCESS)
+               return status;
+         }
+         const struct lco_index dst = lco_temp(ctx->program, LCO_REG_VGPR);
+         struct lco_instr *pack = alu->op == nir_op_pack_snorm_2x16
+            ? lco_build_v_pack_snorm16_f32(&ctx->builder, dst, src[0], src[1])
+            : lco_build_v_pack_unorm16_f32(&ctx->builder, dst, src[0], src[1]);
+         if (!pack)
+            return lco_isel_error(error, error_size, lco_builder_failure(ctx),
+                                  "failed to pack normalized halfwords");
+         const struct lco_isel_value packed = {
+            .num_components = 1, .bit_size = 32, .components = {dst},
+         };
+         if (!lco_set_ssa(ctx, &alu->def, packed))
+            return lco_isel_error(error, error_size, LCO_ERROR_INVALID_IR,
+                                  "invalid normalized pack definition");
+         return LCO_SUCCESS;
+      }
       case nir_op_pack_unorm_4x8:
          return lco_select_pack_unorm_4x8(ctx, alu, error, error_size);
       case nir_op_pack_uvec2_to_uint:

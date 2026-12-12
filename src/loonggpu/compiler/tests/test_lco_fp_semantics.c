@@ -201,6 +201,13 @@ second_input(nir_builder *b)
                         .align_mul = 4);
 }
 
+static nir_def *
+third_input(nir_builder *b)
+{
+   return nir_load_ssbo(b, 1, 32, nir_imm_int(b, 0), nir_imm_int(b, 32),
+                        .align_mul = 4);
+}
+
 /* The inputs every rounding mode is checked on: one value that separates
  * nearest-even from all three directed modes, its negative (which separates
  * toward-zero from down and up), the subnormal boundary, both ends of the
@@ -507,6 +514,61 @@ case_modified_add(struct lco_contract_run *run, unsigned scale, bool clamp)
    ralloc_free(b.shader);
 }
 
+static void
+case_fma_abs_neg_source_modifier(struct lco_contract_run *run)
+{
+   const char *name = "fma_neg_abs_source_modifier";
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &lco_nir_options, "%s", name);
+   nir_def *x = shader_input(&b);
+   nir_def *y = second_input(&b);
+   nir_def *z = third_input(&b);
+   nir_def *value = nir_ffma(&b, x, y, nir_fneg(&b, nir_fabs(&b, z)));
+   store_result(&b, value);
+
+   struct lco_program program = {0};
+   char error[256] = {0};
+   bool ok = select_for_evaluation(b.shader, &program, error, sizeof(error));
+   unsigned fused = 0;
+   for (size_t j = 0; j < program.block_count; ++j) {
+      for (size_t i = 0; i < program.blocks[j]->instruction_count; ++i) {
+         const struct lco_instr *instr = program.blocks[j]->instructions[i];
+         if (instr->opcode != LCO_OPCODE_V_FMA_F32)
+            continue;
+         fused += instr->srcs[2].modifiers ==
+                  (LCO_SRC_MOD_ABS | LCO_SRC_MOD_NEG);
+      }
+   }
+   const float values[][3] = {
+      {2.0f, 3.0f, 1.0f},
+      {0.5f, 0.5f, 1.0f},
+      {-1.0f, 2.0f, -1.0f},
+      {0.25f, 4.0f, 0.5f},
+      {0.0f, 0.0f, 0.5f},
+      {0.0f, 0.0f, -0.5f},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(values) && ok; ++i) {
+      struct lco_eval state;
+      lco_eval_init(&state, bits_of_float(values[i][0]));
+      state.memory[4] = bits_of_float(values[i][1]);
+      state.memory[8] = bits_of_float(values[i][2]);
+      const float expected = fmaf(values[i][0], values[i][1], -fabsf(values[i][2]));
+      const bool evaluated = lco_eval_run(&program, &state);
+      ok = evaluated && state.stored_value[0] == bits_of_float(expected);
+      if (!evaluated)
+         snprintf(error, sizeof(error), "case %u: evaluator stopped at %s", i,
+                  lco_eval_unsupported_name(&state));
+      else if (!ok)
+         snprintf(error, sizeof(error),
+                  "case %u: got 0x%08x expected 0x%08x", i,
+                  state.stored_value[0], bits_of_float(expected));
+   }
+   lco_contract_check(run, name, ok && fused == 1,
+                      fused == 1 ? error : "FMA ABS|NEG source modifier was not selected");
+   lco_program_finish(&program);
+   ralloc_free(b.shader);
+}
+
 /* The addend can lie below one binary32 ulp while still deciding which
  * binary16 number to return. Keep it dynamic through instruction selection. */
 static void
@@ -779,6 +841,7 @@ main(void)
    lco_contract_init(&run, "lco_fp_semantics_tests");
    case_rtz_constants(&run);
    case_abs_source(&run);
+   case_fma_abs_neg_source_modifier(&run);
    for (unsigned scale = 0; scale < 4; ++scale) {
       case_modified_add(&run, scale, false);
       case_modified_add(&run, scale, true);

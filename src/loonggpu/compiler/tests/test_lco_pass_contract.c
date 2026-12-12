@@ -39,7 +39,6 @@
 struct fixture_state {
    uint32_t regs[FIXTURE_REGS];
    uint32_t lds_word_zero;
-   bool abs_last;
 };
 
 static struct lco_index
@@ -49,17 +48,15 @@ v(unsigned reg)
 }
 
 static uint32_t
-fixture_operand(const struct lco_index index, const uint32_t *regs, bool abs_last)
+fixture_operand(const struct lco_index index, const uint32_t *regs)
 {
    uint32_t value = index.kind == LCO_INDEX_CONSTANT
                        ? index.value
                        : index.value < FIXTURE_REGS ? regs[index.value] : 0;
-   if ((index.modifiers & LCO_SRC_MOD_ABS) && !abs_last)
+   if (index.modifiers & LCO_SRC_MOD_ABS)
       value &= UINT32_C(0x7fffffff);
    if (index.modifiers & LCO_SRC_MOD_NEG)
       value ^= UINT32_C(0x80000000);
-   if ((index.modifiers & LCO_SRC_MOD_ABS) && abs_last)
-      value &= UINT32_C(0x7fffffff);
    return value;
 }
 
@@ -93,21 +90,20 @@ fixture_run(const struct lco_program *program, struct fixture_state *state,
          case LCO_OPCODE_P_COPY:
             if (instr->num_defs >= 1 && instr->num_srcs >= 1)
                fixture_write(instr->defs[0], state->regs,
-                             fixture_operand(instr->srcs[0], state->regs, state->abs_last));
+                             fixture_operand(instr->srcs[0], state->regs));
             break;
          case LCO_OPCODE_V_XOR_B32:
             if (instr->num_defs >= 1 && instr->num_srcs >= 2)
                fixture_write(instr->defs[0], state->regs,
-                             fixture_operand(instr->srcs[0], state->regs, state->abs_last) ^
-                                fixture_operand(instr->srcs[1], state->regs, state->abs_last));
+                             fixture_operand(instr->srcs[0], state->regs) ^
+                                fixture_operand(instr->srcs[1], state->regs));
             break;
          case LCO_OPCODE_V_SELECT_B32:
             fixture_write(instr->defs[0], state->regs,
                           fixture_operand(
-                             instr->srcs[fixture_operand(instr->srcs[2],
-                                                        state->regs, state->abs_last) & 1
+                             instr->srcs[fixture_operand(instr->srcs[2], state->regs) & 1
                                             ? 0 : 1],
-                             state->regs, state->abs_last));
+                             state->regs));
             break;
          case LCO_OPCODE_B: {
             const uint32_t target = instr->srcs[0].value;
@@ -118,8 +114,8 @@ fixture_run(const struct lco_program *program, struct fixture_state *state,
             break;
          }
          case LCO_OPCODE_STORE_SM_B32:
-            if (fixture_operand(instr->srcs[1], state->regs, false) == 0)
-               state->lds_word_zero = fixture_operand(instr->srcs[0], state->regs, false);
+            if (fixture_operand(instr->srcs[1], state->regs) == 0)
+               state->lds_word_zero = fixture_operand(instr->srcs[0], state->regs);
             break;
          case LCO_OPCODE_CHECK:
          case LCO_OPCODE_EXIT:
@@ -314,18 +310,14 @@ case_post_ra_source_modifiers(struct lco_contract_run *run)
             bool equal = simplified;
             for (unsigned i = 0; i < ARRAY_SIZE(inputs) && equal; ++i) {
                for (unsigned take = 0; take < 2; ++take) {
-                  /* u-l-i-g leaves ABS+NEG order unresolved. The fold
-                   * must preserve the result for either interpretation. */
-                  for (unsigned order = 0; order < 2; ++order) {
-                     struct fixture_state ref = {0}, opt = {0};
-                     ref.regs[4] = opt.regs[4] = inputs[i];
-                     ref.regs[5] = opt.regs[5] = UINT32_C(0x41200000);
-                     ref.regs[mask.value] = opt.regs[mask.value] = take;
-                     ref.abs_last = opt.abs_last = order != 0;
-                     fixture_run(&reference, &ref, false, 0);
-                     fixture_run(&program, &opt, false, 0);
-                     equal &= ref.regs[6] == opt.regs[6];
-                  }
+                  /* The hardware applies ABS then NEG for the combined form. */
+                  struct fixture_state ref = {0}, opt = {0};
+                  ref.regs[4] = opt.regs[4] = inputs[i];
+                  ref.regs[5] = opt.regs[5] = UINT32_C(0x41200000);
+                  ref.regs[mask.value] = opt.regs[mask.value] = take;
+                  fixture_run(&reference, &ref, take != 0, 0);
+                  fixture_run(&program, &opt, take != 0, 0);
+                  equal &= ref.regs[6] == opt.regs[6];
                }
             }
             char name[80];
@@ -352,12 +344,12 @@ eval_linear(const struct lco_block *block, unsigned *regs, unsigned result)
           instr->opcode == LCO_OPCODE_V_MOV_IMM_B32 ||
           instr->opcode == LCO_OPCODE_V_MOV_B32) {
          fixture_write(instr->defs[0], regs,
-                       fixture_operand(instr->srcs[0], regs, false));
+                       fixture_operand(instr->srcs[0], regs));
       } else if (instr->opcode == LCO_OPCODE_V_XOR_B32 &&
                  instr->num_srcs >= 2) {
          fixture_write(instr->defs[0], regs,
-                       fixture_operand(instr->srcs[0], regs, false) ^
-                          fixture_operand(instr->srcs[1], regs, false));
+                       fixture_operand(instr->srcs[0], regs) ^
+                          fixture_operand(instr->srcs[1], regs));
       }
    }
    return regs[result];

@@ -394,6 +394,17 @@ eval_modify(uint32_t bits, uint8_t modifiers)
    return bits;
 }
 
+static float
+eval_result_modifiers(const struct lco_instr *instr, float value)
+{
+   static const int exponent[] = {0, 1, 2, -1};
+   if (instr->result_scale)
+      value = scalbnf(value, exponent[instr->result_scale]);
+   if (instr->clamp_result)
+      value = value > 0.0f ? fminf(value, 1.0f) : 0.0f;
+   return value;
+}
+
 /* u-l-i-g vector and scalar compare rows. Each predicate accepts a subset
  * of the four possible relations. A double represents all the input integers
  * here exactly, as well as every binary16 and binary32 value. */
@@ -752,11 +763,7 @@ eval_alu(const struct lco_program *program, struct lco_eval *state, const struct
       }
       case LCO_OPCODE_V_ADD_F32: {
          float value = float_of_bits(a) + float_of_bits(b);
-         const int exponent[] = {0, 1, 2, -1};
-         if (instr->result_scale)
-            value = scalbnf(value, exponent[instr->result_scale]);
-         if (instr->clamp_result)
-            value = value > 0.0f ? fminf(value, 1.0f) : 0.0f;
+         value = eval_result_modifiers(instr, value);
          result = bits_of_float(value);
          break;
       }
@@ -764,11 +771,13 @@ eval_alu(const struct lco_program *program, struct lco_eval *state, const struct
          result = bits_of_float(float_of_bits(a) - float_of_bits(b));
          break;
       case LCO_OPCODE_V_MUL_F32:
-         result = bits_of_float(float_of_bits(a) * float_of_bits(b));
+         result = bits_of_float(eval_result_modifiers(
+            instr, float_of_bits(a) * float_of_bits(b)));
          break;
       case LCO_OPCODE_V_FMA_F32:
-         result = bits_of_float(fmaf(float_of_bits(a), float_of_bits(b),
-                                     float_of_bits(c)));
+         result = bits_of_float(eval_result_modifiers(
+            instr, fmaf(float_of_bits(a), float_of_bits(b),
+                        float_of_bits(c))));
          break;
       case LCO_OPCODE_V_MIN_F32:
          result = eval_minmax(a, b, true);
@@ -1013,13 +1022,6 @@ lco_eval_run(const struct lco_program *program, struct lco_eval *state)
       for (size_t i = 0; i < current->instruction_count; ++i) {
          const struct lco_instr *instr = current->instructions[i];
          ++state->executed_instructions;
-         for (unsigned src = 0; src < instr->num_srcs; ++src) {
-            if (instr->srcs[src].modifiers == (LCO_SRC_MOD_ABS | LCO_SRC_MOD_NEG)) {
-               state->unsupported = true;
-               state->unsupported_opcode = instr->opcode;
-               return false;
-            }
-         }
          state->lane_enable = instr->gate.kind == LCO_INDEX_UNDEF
                                  ? state->mask[0] : eval_read(state, instr->gate, 0);
          if (eval_is_parallel_copy(instr->opcode)) {
