@@ -272,13 +272,15 @@ loonggpu_physical_device_from_fd(struct loonggpu_instance *instance,
       .integerDotProduct4x8BitPackedUnsignedAccelerated = true,
       .integerDotProduct4x8BitPackedSignedAccelerated = true,
       .integerDotProduct4x8BitPackedMixedSignednessAccelerated = true,
-      /* DP4A computes the exact byte dot before the saturating addition. */
-      .integerDotProductAccumulatingSaturating8BitUnsignedAccelerated = true,
-      .integerDotProductAccumulatingSaturating8BitSignedAccelerated = true,
-      .integerDotProductAccumulatingSaturating8BitMixedSignednessAccelerated = true,
-      .integerDotProductAccumulatingSaturating4x8BitPackedUnsignedAccelerated = true,
-      .integerDotProductAccumulatingSaturating4x8BitPackedSignedAccelerated = true,
-      .integerDotProductAccumulatingSaturating4x8BitPackedMixedSignednessAccelerated = true,
+      /* v_dp4a accelerates the packed dot product, but does not saturate the
+       * accumulator. Integer clmp is inert on this instruction, so the
+       * saturating-accumulation properties must remain false. */
+      .integerDotProductAccumulatingSaturating8BitUnsignedAccelerated = false,
+      .integerDotProductAccumulatingSaturating8BitSignedAccelerated = false,
+      .integerDotProductAccumulatingSaturating8BitMixedSignednessAccelerated = false,
+      .integerDotProductAccumulatingSaturating4x8BitPackedUnsignedAccelerated = false,
+      .integerDotProductAccumulatingSaturating4x8BitPackedSignedAccelerated = false,
+      .integerDotProductAccumulatingSaturating4x8BitPackedMixedSignednessAccelerated = false,
       .maxSamplerAllocationCount = 4096,
       .maxImageArrayLayers = LOONGGPU_MAX_COLOR_ARRAY_LAYERS,
       .maxBoundDescriptorSets = 4,

@@ -779,6 +779,9 @@ eval_alu(const struct lco_program *program, struct lco_eval *state, const struct
             instr, fmaf(float_of_bits(a), float_of_bits(b),
                         float_of_bits(c))));
          break;
+      case LCO_OPCODE_V_LDEXP_F32:
+         result = bits_of_float(scalbnf(float_of_bits(a), (int32_t)b));
+         break;
       case LCO_OPCODE_V_MIN_F32:
          result = eval_minmax(a, b, true);
          break;

@@ -3701,6 +3701,13 @@ lco_select_program_blocks(struct lco_isel_context *ctx, nir_shader *nir,
       if (status != LCO_SUCCESS)
          return status;
 
+      if (cur_block->index == 0 && nir->info.stage == MESA_SHADER_VERTEX) {
+         status = lco_preload_vertex_input_descriptors(ctx, impl, error,
+                                                      error_size);
+         if (status != LCO_SUCCESS)
+            return status;
+      }
+
       if (cur_block->index == 0 && nir->info.stage == MESA_SHADER_VERTEX &&
           ctx->options && ctx->options->pipeline.count_vertex_invocations) {
          struct lco_index one = lco_temp(program, LCO_REG_VGPR);

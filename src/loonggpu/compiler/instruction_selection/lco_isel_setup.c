@@ -1413,6 +1413,76 @@ lco_select_fragment_front_face(struct lco_isel_context *ctx,
 
 
 enum lco_status
+lco_preload_vertex_input_descriptors(struct lco_isel_context *ctx,
+                                     nir_function_impl *impl, char *error,
+                                     size_t error_size)
+{
+   if (ctx->program->stage != MESA_SHADER_VERTEX || !impl ||
+       !ctx->builder.block)
+      return LCO_SUCCESS;
+
+   const bool vulkan =
+      ctx->options && ctx->options->frontend.vertex_input_ordinal_is_location;
+   const unsigned descriptor_slots = vulkan ? LCO_ABI_VK_VERTEX_ATTRIBUTE_SLOTS : 16;
+   unsigned slots[LCO_ISEL_VERTEX_DESCRIPTOR_PREFETCH];
+   unsigned slot_count = 0;
+   const unsigned available =
+      ARRAY_SIZE(ctx->vertex_descriptors) - ctx->vertex_descriptor_count;
+   if (available < 2)
+      return LCO_SUCCESS;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intrinsic = nir_instr_as_intrinsic(instr);
+         if (intrinsic->intrinsic != nir_intrinsic_load_input)
+            continue;
+
+         const unsigned base = nir_intrinsic_base(intrinsic);
+         const nir_io_semantics semantics =
+            nir_intrinsic_io_semantics(intrinsic);
+         const unsigned attribute =
+            semantics.location >= VERT_ATTRIB_GENERIC0
+               ? semantics.location - VERT_ATTRIB_GENERIC0
+               : semantics.location;
+         const unsigned slot = vulkan ? attribute : base;
+         if (slot >= descriptor_slots)
+            continue;
+
+         bool cached = false;
+         for (unsigned i = 0; i < ctx->vertex_descriptor_count; ++i)
+            cached |= ctx->vertex_descriptors[i].slot == slot;
+         for (unsigned i = 0; i < slot_count; ++i)
+            cached |= slots[i] == slot;
+         if (cached || slot_count == available)
+            continue;
+         slots[slot_count++] = slot;
+      }
+   }
+
+   /* Small input sets do not expose enough independent loads to pay for the
+    * longer SGPR live ranges. Keep eager preloading for broader vertex layouts. */
+   if (slot_count < 3)
+      return LCO_SUCCESS;
+
+   for (unsigned slot_index = 0; slot_index < slot_count; ++slot_index) {
+      struct lco_isel_vertex_descriptor_entry *entry =
+         &ctx->vertex_descriptors[ctx->vertex_descriptor_count];
+      entry->slot = slots[slot_index];
+      for (unsigned i = 0; i < ARRAY_SIZE(entry->descriptor); ++i)
+         entry->descriptor[i] = lco_temp(ctx->program, LCO_REG_SGPR);
+      if (!lco_load_root_record(
+             &ctx->builder, entry->descriptor, 8,
+             entry->slot * LCO_ABI_VK_VERTEX_ATTRIBUTE_STRIDE))
+         return lco_isel_error(error, error_size,
+                               lco_builder_failure(ctx),
+                               "failed to preload a vertex descriptor");
+      ++ctx->vertex_descriptor_count;
+   }
+   return LCO_SUCCESS;
+}
+
+enum lco_status
 lco_select_load_input(struct lco_isel_context *ctx,
                       nir_intrinsic_instr *intrinsic, char *error,
                       size_t error_size)
@@ -1518,17 +1588,27 @@ lco_select_load_input(struct lco_isel_context *ctx,
                                 descriptor_slot, frontend->vertex_attribute_count);
    }
 
-   /* The descriptor is a four-register temporary, not an ABI preload.
-    * Fixed s0-s3 overlap the lane-mask allocation window and can overwrite a
-    * comparison that remains live across a vertex input fetch.
-    */
+   /* Reuse an entry-block preload when available. Its distinct SGPR window
+    * lets other formatted fetches issue before this one completes. */
    struct lco_index descriptors[4];
-   for (unsigned i = 0; i < ARRAY_SIZE(descriptors); ++i)
-      descriptors[i] = lco_temp(ctx->program, LCO_REG_SGPR);
-   if (!lco_load_root_record(&ctx->builder, descriptors, 8,
-                             descriptor_slot * LCO_ABI_VK_VERTEX_ATTRIBUTE_STRIDE))
-      return lco_isel_error(error, error_size, lco_builder_failure(ctx),
-                            "failed to build vertex descriptor load");
+   bool descriptor_preloaded = false;
+   for (unsigned i = 0; i < ctx->vertex_descriptor_count; ++i) {
+      const struct lco_isel_vertex_descriptor_entry *entry =
+         &ctx->vertex_descriptors[i];
+      if (entry->slot != descriptor_slot)
+         continue;
+      memcpy(descriptors, entry->descriptor, sizeof(descriptors));
+      descriptor_preloaded = true;
+      break;
+   }
+   if (!descriptor_preloaded) {
+      for (unsigned i = 0; i < ARRAY_SIZE(descriptors); ++i)
+         descriptors[i] = lco_temp(ctx->program, LCO_REG_SGPR);
+      if (!lco_load_root_record(&ctx->builder, descriptors, 8,
+                                descriptor_slot * LCO_ABI_VK_VERTEX_ATTRIBUTE_STRIDE))
+         return lco_isel_error(error, error_size, lco_builder_failure(ctx),
+                               "failed to build vertex descriptor load");
+   }
 
    struct lco_isel_value value = {
       .num_components = components,

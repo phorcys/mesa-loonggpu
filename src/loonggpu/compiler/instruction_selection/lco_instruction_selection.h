@@ -175,10 +175,16 @@ struct lco_image_cache_entry {
  * uniform row: without reuse, fifteen back-to-back uniform accesses held 62
  * of the 63 live scalar registers. */
 #define LCO_ISEL_DESCRIPTOR_CACHE_SIZE 16
+#define LCO_ISEL_VERTEX_DESCRIPTOR_PREFETCH 4
 
 struct lco_isel_descriptor_cache_entry {
    const struct lco_block *block;
    uint32_t offset;
+   struct lco_index descriptor[4];
+};
+
+struct lco_isel_vertex_descriptor_entry {
+   unsigned slot;
    struct lco_index descriptor[4];
 };
 
@@ -194,6 +200,11 @@ struct lco_isel_context {
    struct lco_isel_descriptor_cache_entry
       descriptor_cache[LCO_ISEL_DESCRIPTOR_CACHE_SIZE];
    unsigned descriptor_cache_count;
+   /* A small vertex-input prologue keeps several descriptor windows live so
+    * independent formatted fetches can issue without reusing SGPRs in flight. */
+   struct lco_isel_vertex_descriptor_entry
+      vertex_descriptors[LCO_ISEL_VERTEX_DESCRIPTOR_PREFETCH];
+   unsigned vertex_descriptor_count;
    /* A dynamic handle can name several records in the same descriptor slot. */
    const struct lco_block *descriptor_pointer_block;
    struct lco_index descriptor_pointer_handle;
@@ -974,6 +985,10 @@ enum lco_status
 lco_select_load_input(struct lco_isel_context *ctx,
                       nir_intrinsic_instr *intrinsic, char *error,
                       size_t error_size);
+enum lco_status
+lco_preload_vertex_input_descriptors(struct lco_isel_context *ctx,
+                                     nir_function_impl *impl, char *error,
+                                     size_t error_size);
 
 
 enum lco_status

@@ -515,6 +515,50 @@ case_modified_add(struct lco_contract_run *run, unsigned scale, bool clamp)
 }
 
 static void
+case_native_ldexp(struct lco_contract_run *run)
+{
+   const char *name = "native_ldexp_f32";
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &lco_nir_options, "%s", name);
+   nir_def *value = shader_input(&b);
+   nir_def *exponent = nir_i2i32(&b, second_input(&b));
+   store_result(&b, nir_ldexp(&b, value, exponent));
+
+   struct lco_program program = {0};
+   char error[256] = {0};
+   bool ok = select_for_evaluation(b.shader, &program, error, sizeof(error));
+   unsigned native = 0;
+   for (size_t j = 0; j < program.block_count; ++j) {
+      for (size_t i = 0; i < program.blocks[j]->instruction_count; ++i)
+         native += program.blocks[j]->instructions[i]->opcode ==
+                   LCO_OPCODE_V_LDEXP_F32;
+   }
+   const struct {
+      float value;
+      int32_t exponent;
+   } cases[] = {{1.25f, 3}, {-0.75f, 4}, {0.5f, -2}, {-3.0f, -3}};
+   for (unsigned i = 0; i < ARRAY_SIZE(cases) && ok; ++i) {
+      struct lco_eval state;
+      lco_eval_init(&state, bits_of_float(cases[i].value));
+      state.memory[4] = (uint32_t)cases[i].exponent;
+      const bool evaluated = lco_eval_run(&program, &state);
+      const float expected = scalbnf(cases[i].value, cases[i].exponent);
+      ok = evaluated && state.stored_value[0] == bits_of_float(expected);
+      if (!evaluated)
+         snprintf(error, sizeof(error), "case %u: evaluator stopped at %s", i,
+                  lco_eval_unsupported_name(&state));
+      else if (!ok)
+         snprintf(error, sizeof(error),
+                  "case %u: got 0x%08x expected 0x%08x", i,
+                  state.stored_value[0], bits_of_float(expected));
+   }
+   lco_contract_check(run, name, ok && native == 1,
+                      native == 1 ? error : "native v_ldexp.f32 was not selected");
+   lco_program_finish(&program);
+   ralloc_free(b.shader);
+}
+
+static void
 case_fma_abs_neg_source_modifier(struct lco_contract_run *run)
 {
    const char *name = "fma_neg_abs_source_modifier";
@@ -841,6 +885,7 @@ main(void)
    lco_contract_init(&run, "lco_fp_semantics_tests");
    case_rtz_constants(&run);
    case_abs_source(&run);
+   case_native_ldexp(&run);
    case_fma_abs_neg_source_modifier(&run);
    for (unsigned scale = 0; scale < 4; ++scale) {
       case_modified_add(&run, scale, false);

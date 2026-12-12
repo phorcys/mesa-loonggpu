@@ -85,6 +85,7 @@ const nir_shader_compiler_options lco_nir_options = {
    .has_umul24 = true,
    .has_umad24 = true,
    .has_imad32 = true,
+   .has_ldexp = true,
    .has_bfe = true,
    /* v_bfi_b32 behaves as a bitfield select: it does not align the insert
     * with the mask's lowest set bit.  Declaring has_bfi selects the lowering
