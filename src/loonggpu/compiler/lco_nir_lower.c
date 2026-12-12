@@ -810,12 +810,11 @@ lco_anisotropic_footprint(nir_builder *b, nir_def *dx, nir_def *dy, nir_def *sca
 }
 
 static nir_def *
-lco_vulkan_sampler_max_taps(nir_builder *b, nir_def *handle)
+lco_vulkan_sampler_state(nir_builder *b, nir_def *handle)
 {
    nir_def *metadata = lco_vulkan_sampler_descriptor(b, handle);
    nir_def_as_tex(metadata)->backend_flags = LCO_TEX_BACKEND_SAMPLER_METADATA;
-   return nir_ubfe_imm(b, nir_channel(b, metadata, 1),
-                      LCO_ABI_VK_SAMPLER_ANISO_SHIFT, LCO_ABI_VK_SAMPLER_ANISO_BITS);
+   return nir_channel(b, metadata, 1);
 }
 
 static nir_def *
@@ -841,7 +840,9 @@ lco_vulkan_query_lod_footprint(nir_builder *b, const nir_tex_instr *tex,
    assert(sampler >= 0);
    /* Match sampling's footprint and rounded tap count. Derivatives are
     * taken before the sampler-dependent control flow. */
-   nir_def *max_taps = lco_vulkan_sampler_max_taps(b, tex->src[sampler].src.ssa);
+   nir_def *state = lco_vulkan_sampler_state(b, tex->src[sampler].src.ssa);
+   nir_def *max_taps = nir_ubfe_imm(b, state, LCO_ABI_VK_SAMPLER_ANISO_SHIFT,
+                                   LCO_ABI_VK_SAMPLER_ANISO_BITS);
    nir_if *enabled = nir_push_if(b, nir_ugt_imm(b, max_taps, 1));
    enabled->control = nir_selection_control_dont_flatten;
    nir_def *axis, *count;
@@ -942,7 +943,9 @@ lco_lower_anisotropic_sample(nir_builder *b, nir_tex_instr *tex, void *data)
    }
 
    nir_def *handle = nir_get_tex_src(tex, nir_tex_src_sampler_handle);
-   nir_def *max_taps = lco_vulkan_sampler_max_taps(b, handle);
+   nir_def *state = lco_vulkan_sampler_state(b, handle);
+   nir_def *max_taps = nir_ubfe_imm(b, state, LCO_ABI_VK_SAMPLER_ANISO_SHIFT,
+                                   LCO_ABI_VK_SAMPLER_ANISO_BITS);
    nir_def *texture_handle = nir_get_tex_src(tex, nir_tex_src_texture_handle);
    nir_def *sampler = NULL;
    nir_def *image = NULL;
@@ -961,6 +964,26 @@ lco_lower_anisotropic_sample(nir_builder *b, nir_tex_instr *tex, void *data)
       nir_builder_instr_insert(b, &query->instr);
       image = &query->def;
       sampler = lco_vulkan_sampler_descriptor(b, handle);
+   }
+   nir_if *fixed = NULL;
+   nir_def *base_sample = NULL;
+   if (image && nir_def_is_const(handle) && nir_def_is_const(texture_handle) &&
+       nir_src_as_uint(nir_src_for_ssa(handle)) == nir_src_as_uint(nir_src_for_ssa(texture_handle)) &&
+       tex->op == nir_texop_tex && tex->num_srcs == 3 &&
+       !*(const bool *)data && b->shader->info.stage == MESA_SHADER_FRAGMENT) {
+      /* Only a uniform combined slot can certify both halves of the pair.
+       * Keep gradient normalization and the tap loop in the other arm. */
+      nir_def *flag = nir_iand_imm(b, state, LCO_ABI_VK_SAMPLER_FIXED_LEVEL);
+      fixed = nir_push_if(b, nir_ine_imm(b, flag, 0));
+      fixed->control = nir_selection_control_dont_flatten;
+      base_sample = nir_build_tex(b, nir_texop_txl, .dim = GLSL_SAMPLER_DIM_2D,
+         .coord = coord, .lod = nir_imm_float(b, 0.0f), .dest_type = tex->dest_type,
+         .texture_handle = texture_handle, .sampler_handle = handle);
+      nir_tex_instr *base = nir_def_as_tex(base_sample);
+      base->backend_flags |= LCO_TEX_BACKEND_PREFETCHED_DESCRIPTORS;
+      nir_tex_instr_add_src(base, nir_tex_src_backend1, sampler);
+      nir_tex_instr_add_src(base, nir_tex_src_backend2, image);
+      nir_push_else(b, fixed);
    }
    nir_if *enabled = nir_push_if(b, nir_ugt_imm(b, max_taps, 1));
    nir_def *face = NULL;
@@ -1066,7 +1089,12 @@ lco_lower_anisotropic_sample(nir_builder *b, nir_tex_instr *tex, void *data)
       nir_tex_instr_add_src(native, nir_tex_src_backend2, image);
    }
    nir_pop_if(b, enabled);
-   nir_def_replace(&tex->def, nir_if_phi(b, filtered, &native->def));
+   nir_def *output = nir_if_phi(b, filtered, &native->def);
+   if (fixed) {
+      nir_pop_if(b, fixed);
+      output = nir_if_phi(b, base_sample, output);
+   }
+   nir_def_replace(&tex->def, output);
    return true;
 }
 

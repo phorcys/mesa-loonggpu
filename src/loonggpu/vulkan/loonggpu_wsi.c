@@ -73,8 +73,9 @@ loonggpu_wsi_init(struct loonggpu_physical_device *pdev)
       return result;
 
    pdev->wsi.supports_modifiers = true;
-   /* Prefer the native 32-bit SDR scanout format for clients that choose
-    * the first surface format. Leave all supported formats available. */
+   /* LG200 DC scans XRGB8888/ARGB8888. Wide SDR swapchains require
+    * compositor conversion and bypass the 32-bit BPIPE clear path. */
+   pdev->wsi.prefer_bgra8_sdr = true;
    pdev->wsi.force_bgra8_unorm_first = true;
    pdev->wsi.can_present_on_device = loonggpu_wsi_can_present;
    /* Mixed window and local presents share one ordered wait submission. */

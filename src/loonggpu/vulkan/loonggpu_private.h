@@ -108,6 +108,7 @@ struct loonggpu_layout_key {
 struct loonggpu_sampler_record {
    uint32_t words[4];
    uint32_t max_taps;
+   bool same_filter;
    bool non_seamless_cube;
 };
 
@@ -1552,10 +1553,8 @@ struct loonggpu_queue {
    uint32_t serial;
    uint64_t serial_point;
    struct loonggpu_job *last_submit;
-   /* Private transfer staging BO, kept across submissions: reusing it costs no
-    * GEM create and no VM_BIND.  Only touched while the queue submit lock is
-    * held; a still-busy BO is never replaced, the submit uses a temporary one. */
-   struct loonggpu_vk_bo *transfer_staging;
+   /* Queue-private IB storage for overlapping transfer submissions. */
+   struct loonggpu_vk_bo *transfer_staging[4];
    /* Keep mapped graphics batches available across outstanding submits. */
    struct loonggpu_vk_bo *gfx_arenas[LOONGGPU_GFX_ARENA_SLOTS];
    /* The compute arena (KD, root, descriptor tables, dispatch stream).  Only

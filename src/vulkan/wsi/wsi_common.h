@@ -97,6 +97,8 @@ struct wsi_device {
    uint32_t optimalBufferCopyRowPitchAlignment;
    VkPresentModeKHR override_present_mode;
    bool force_bgra8_unorm_first;
+   /* Restrict SDR window presentation to native BGRA8 when available. */
+   bool prefer_bgra8_sdr;
 
    /* Cached result for wsi_drm_check_dma_buf_sync_file_import_export(). */
    uint32_t cached_sync_file_import_export_result;

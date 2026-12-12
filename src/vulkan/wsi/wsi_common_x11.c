@@ -1005,6 +1005,14 @@ get_sorted_vk_formats(VkIcdSurfaceBase *surface, struct wsi_device *wsi_device,
 
    /* use the root window's visual to set the default */
    *count = 0;
+   if (wsi_device->prefer_bgra8_sdr &&
+       visual->red_mask == 0xff0000 && visual->green_mask == 0xff00 &&
+       visual->blue_mask == 0xff) {
+      sorted_formats[(*count)++] = VK_FORMAT_B8G8R8A8_UNORM;
+      sorted_formats[(*count)++] = VK_FORMAT_B8G8R8A8_SRGB;
+      return true;
+   }
+
    for (unsigned i = 0; i < ARRAY_SIZE(formats); i++) {
       if (rgb_component_bits_are_equal(formats[i], rootvis))
          sorted_formats[(*count)++] = formats[i];

@@ -583,8 +583,8 @@ loonggpu_DestroyDevice(VkDevice _device,
    for (uint32_t i = 0; i < device->queue_count; i++) {
       struct loonggpu_queue *queue = &device->queues[i];
       loonggpu_job_destroy(queue->last_submit);
-      loonggpu_vk_bo_destroy(device->core, queue->transfer_staging);
-      queue->transfer_staging = NULL;
+      for (unsigned a = 0; a < ARRAY_SIZE(queue->transfer_staging); a++)
+         loonggpu_vk_bo_destroy(device->core, queue->transfer_staging[a]);
       for (unsigned a = 0; a < LOONGGPU_GFX_ARENA_SLOTS; a++)
          loonggpu_vk_bo_destroy(device->core, queue->gfx_arenas[a]);
       for (unsigned a = 0; a < LOONGGPU_COMPUTE_ARENA_SLOTS; ++a) {
@@ -2896,18 +2896,21 @@ loonggpu_transfer_batch_prepare(struct loonggpu_vk_device *core,
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
    const uint64_t bytes = total_dw * sizeof(uint32_t);
-   /* Reuse the queue's staging BO when it is big enough and no submission or
-    * CPU lease still owns it: same mapping, same VA, no GEM create, no
-    * VM_BIND.  A busy pool BO is left alone and this submit uses a temporary
-    * one, so reusing never races an in-flight transfer. */
-   struct loonggpu_vk_bo *staging = queue->transfer_staging;
-   if (staging && staging->size >= bytes && loonggpu_vk_bo_idle(staging)) {
-      batch->storage = staging;
-   } else {
-      if (staging && loonggpu_vk_bo_idle(staging)) {
-         loonggpu_vk_bo_destroy(core, staging);
-         queue->transfer_staging = NULL;
+   /* Present can overlap the preceding transfer. Only recycle idle slots,
+    * and keep large one-off uploads out of the additional slots. */
+   struct loonggpu_vk_bo **replace = NULL;
+   for (unsigned i = 0; i < ARRAY_SIZE(queue->transfer_staging); i++) {
+      struct loonggpu_vk_bo **slot = &queue->transfer_staging[i];
+      if (*slot && !loonggpu_vk_bo_idle(*slot))
+         continue;
+      if (*slot && (*slot)->size >= bytes) {
+         batch->storage = *slot;
+         break;
       }
+      if (!replace && (!i || bytes <= 256 * 1024))
+         replace = slot;
+   }
+   if (!batch->storage) {
       VkResult created = loonggpu_vk_bo_create(core, bytes,
          DRM_LOONGGPU_GEM_CREATE_DEVICE_LOCAL, &batch->storage);
       if (created != VK_SUCCESS) {
@@ -2917,11 +2920,9 @@ loonggpu_transfer_batch_prepare(struct loonggpu_vk_device *core,
          batch->bpipe_ibs = NULL;
          return created;
       }
-      /* Adopting it into the pool transfers ownership; a submit that could not
-       * adopt (the pool still holds a busy BO) keeps its temporary one. */
-      if (!queue->transfer_staging) {
-         queue->transfer_staging = batch->storage;
-         batch->owns_storage = false;
+      if (replace) {
+         loonggpu_vk_bo_destroy(core, *replace);
+         *replace = batch->storage;
       } else {
          batch->owns_storage = true;
       }

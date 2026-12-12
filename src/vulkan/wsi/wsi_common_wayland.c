@@ -2108,6 +2108,33 @@ wsi_wl_surface_get_capabilities2(VkIcdSurfaceBase *surface,
    return result;
 }
 
+static bool
+wsi_wl_presentable_format(const struct wsi_wl_format *fmt)
+{
+   return fmt && (fmt->flags & WSI_WL_FMT_ALPHA) && (fmt->flags & WSI_WL_FMT_OPAQUE);
+}
+
+static bool
+wsi_wl_use_bgra8_sdr(struct wsi_wl_display *display)
+{
+   return display->wsi_wl->wsi->prefer_bgra8_sdr &&
+          wsi_wl_presentable_format(find_format(&display->formats, VK_FORMAT_B8G8R8A8_UNORM)) &&
+          wsi_wl_presentable_format(find_format(&display->formats, VK_FORMAT_B8G8R8A8_SRGB));
+}
+
+static bool
+wsi_wl_offer_format(const struct wsi_wl_format *fmt, VkColorSpaceKHR cs, bool bgra8_sdr)
+{
+   if (!wsi_wl_presentable_format(fmt))
+      return false;
+   if (!bgra8_sdr || (cs != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR &&
+                      cs != VK_COLOR_SPACE_PASS_THROUGH_EXT))
+      return true;
+
+   return fmt->vk_format == VK_FORMAT_B8G8R8A8_UNORM ||
+          fmt->vk_format == VK_FORMAT_B8G8R8A8_SRGB;
+}
+
 static VkResult
 wsi_wl_surface_get_formats(VkIcdSurfaceBase *icd_surface,
                            struct wsi_device *wsi_device,
@@ -2128,17 +2155,13 @@ wsi_wl_surface_get_formats(VkIcdSurfaceBase *icd_surface,
    VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormatKHR, out,
                           pSurfaceFormats, pSurfaceFormatCount);
 
+   const bool bgra8_sdr = wsi_wl_use_bgra8_sdr(&display);
    VkColorSpaceKHR *cs;
    u_vector_foreach(cs, &display.colorspaces) {
       struct wsi_wl_format *disp_fmt;
       u_vector_foreach(disp_fmt, &display.formats) {
-         /* Skip formats for which we can't support both alpha & opaque
-          * formats.
-          */
-         if (!(disp_fmt->flags & WSI_WL_FMT_ALPHA) ||
-            !(disp_fmt->flags & WSI_WL_FMT_OPAQUE)) {
+         if (!wsi_wl_offer_format(disp_fmt, *cs, bgra8_sdr))
             continue;
-         }
 
          vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt) {
             out_fmt->format = disp_fmt->vk_format;
@@ -2173,17 +2196,13 @@ wsi_wl_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
    VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormat2KHR, out,
                           pSurfaceFormats, pSurfaceFormatCount);
 
+   const bool bgra8_sdr = wsi_wl_use_bgra8_sdr(&display);
    VkColorSpaceKHR *cs;
    u_vector_foreach(cs, &display.colorspaces) {
       struct wsi_wl_format *disp_fmt;
       u_vector_foreach(disp_fmt, &display.formats) {
-         /* Skip formats for which we can't support both alpha & opaque
-          * formats.
-          */
-         if (!(disp_fmt->flags & WSI_WL_FMT_ALPHA) ||
-            !(disp_fmt->flags & WSI_WL_FMT_OPAQUE)) {
+         if (!wsi_wl_offer_format(disp_fmt, *cs, bgra8_sdr))
             continue;
-         }
 
          vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt) {
             out_fmt->surfaceFormat.format = disp_fmt->vk_format;

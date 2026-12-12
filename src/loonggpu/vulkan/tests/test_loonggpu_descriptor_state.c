@@ -905,6 +905,7 @@ static void sampler_arrays(bool border)
 {
    unsigned before = fd_count(); struct draw_fixture f; draw_init(&f);
    f.color.vk.layer_count = f.color.vk.level_count = 1;
+   f.color.image->vk.mip_levels = 1;
    const VkBorderColor colors[] = {VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
       VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK, VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE};
    const enum LG200_SAMPLER_BORDER_COLOR_TYPE fixed_colors[] = {
@@ -974,6 +975,9 @@ static void sampler_arrays(bool border)
       uint32_t image[8]; assert(loonggpu_image_pack_descriptor(&f.color, image));
       for (unsigned n = 0; n < 3; n++) {
          assert(!memcmp(table + (n + 1) * 64, image, sizeof(image)));
+         const uint32_t *metadata = (const uint32_t *)(table + (n + 1) * 64 +
+                                                      LOONGGPU_TEXTURE_MASK_OFFSET);
+         assert(!!(metadata[1] & LCO_ABI_VK_SAMPLER_FIXED_LEVEL) == (n == 0));
          uint32_t expected[4];
          memcpy(expected, words[n], sizeof(expected));
          if (border) {

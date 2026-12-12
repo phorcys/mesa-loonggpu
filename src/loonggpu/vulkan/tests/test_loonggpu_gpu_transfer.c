@@ -264,10 +264,8 @@ static void transfer_case(unsigned mode)
    drain_idle_retirement(core.ws);
    /* The queue pools its transfer staging BO across submissions; drop it so the
     * close count measures this submission's whole teardown. */
-   loonggpu_vk_bo_destroy(&core, queue.transfer_staging);
-   queue.transfer_staging = NULL;
-   loonggpu_vk_bo_destroy(&core, queue.transfer_staging);
-   queue.transfer_staging = NULL;
+   for (unsigned i = 0; i < ARRAY_SIZE(queue.transfer_staging); i++)
+      loonggpu_vk_bo_destroy(&core, queue.transfer_staging[i]);
    drain_idle_retirement(core.ws);
    if (mode != 4) {
       if (core.ws->resources || closes != (mode == 5 ? 2 : 3))

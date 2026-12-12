@@ -38,6 +38,7 @@ loonggpu_sampler_record_init(struct loonggpu_sampler_record *record,
                              struct loonggpu_sampler *sampler)
 {
    record->non_seamless_cube = sampler->info.flags & VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT;
+   record->same_filter = sampler->info.minFilter == sampler->info.magFilter;
    record->max_taps = sampler->info.anisotropyEnable ?
       (uint32_t)ceilf(CLAMP(sampler->info.maxAnisotropy, 1.0f, 16.0f)) : 1;
    return loonggpu_sampler_pack_descriptor(sampler, record->words);
@@ -1379,6 +1380,13 @@ sampler:;
       memcpy(sampler, record->sampler.words, sizeof(record->sampler.words));
       uint32_t *metadata = (uint32_t *)(slot + LOONGGPU_TEXTURE_MASK_OFFSET);
       metadata[1] |= record->sampler.max_taps << LCO_ABI_VK_SAMPLER_ANISO_SHIFT;
+      /* The sampled level and filter are independent of the gradients.
+       * Require the whole allocation to have one mip: a view alone need
+       * not constrain the hardware descriptor's last level. */
+      if (combined && record->view && record->view->image &&
+          record->view->image->vk.mip_levels == 1 &&
+          record->sampler.max_taps == 1 && record->sampler.same_filter)
+         metadata[1] |= LCO_ABI_VK_SAMPLER_FIXED_LEVEL;
       if (record->sampler.non_seamless_cube)
          metadata[1] |= LCO_ABI_VK_SAMPLER_NON_SEAMLESS_CUBE;
       bool opaque = false;
