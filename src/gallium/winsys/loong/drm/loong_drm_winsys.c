@@ -34,6 +34,9 @@ struct loong_bo {
    struct loong_bo *next;
    unsigned references; /* protected by ws->lock */
    bool external;
+   /* Scratch state for adapter_submit, protected by ws->lock. */
+   bool in_submit;
+   bool submit_mapped;
 };
 struct loong_va {
    struct loong_drm_winsys *ws;
@@ -528,11 +531,6 @@ static int adapter_context_reset(struct loong_cs_context *ctx, uint32_t *state, 
    /* v2 reports sticky loss, not guilty/innocent per-context reset counters. */
    return -EOPNOTSUPP;
 }
-static bool list_has_bo(struct loong_bo_list *list, struct loong_bo *bo)
-{
-   for (uint32_t i = 0; i < list->count; ++i) if (list->bos[i] == bo) return true;
-   return false;
-}
 static int adapter_submit(struct loong_cs_context *ctx,
                            const struct loong_cs_submit *s, struct loong_fence **out)
 {
@@ -558,7 +556,11 @@ static int adapter_submit(struct loong_cs_context *ctx,
    const bool implicit = info->features & DRM_LOONGGPU_FEATURE_EXEC_IMPLICIT_SYNC;
    uint32_t max_inputs = info->features & DRM_LOONGGPU_FEATURE_LARGE_SYNC_INPUTS ? DRM_LOONGGPU_MAX_SYNC_INPUTS : 16;
    if (capacity > max_inputs + 1) { ret = -E2BIG; goto finish; }
-   struct drm_loonggpu_sync *inputs = calloc(capacity, sizeof(*inputs));
+   /* The submit call consumes both arrays before returning. */
+   struct drm_loonggpu_sync local_inputs[4];
+   struct loonggpu_resource_view local_views[16];
+   struct drm_loonggpu_sync *inputs = capacity <= ARRAY_SIZE(local_inputs) ?
+      local_inputs : calloc(capacity, sizeof(*inputs));
    struct loonggpu_resource_view *views = NULL;
    struct loong_fence *f = NULL;
    if (!inputs) { ret = -ENOMEM; goto finish; }
@@ -570,23 +572,28 @@ static int adapter_submit(struct loong_cs_context *ctx,
    pthread_mutex_lock(&ctx->lock);
    pthread_mutex_lock(&ctx->ws->lock);
    for (uint32_t i = 0; i < s->resources->count; ++i) {
-      bool mapped = false;
       struct loong_bo *bo = s->resources->bos[i];
       if (bo->external && !implicit) { ret = -EOPNOTSUPP; goto unlock; }
-      for (struct loong_va *va = ctx->ws->vas; va; va = va->next)
-         mapped |= va->bo == bo;
-      if (!mapped) goto invalid;
+      bo->in_submit = true;
+      bo->submit_mapped = false;
    }
-   for (struct loong_va *va = ctx->ws->vas; va; va = va->next)
-      if (va->bo && list_has_bo(s->resources, va->bo)) nv++;
-   views = nv ? calloc(nv, sizeof(*views)) : NULL;
+   for (struct loong_va *va = ctx->ws->vas; va; va = va->next) {
+      if (!va->bo || !va->bo->in_submit) continue;
+      va->bo->submit_mapped = true;
+      nv++;
+   }
+   for (uint32_t i = 0; i < s->resources->count; ++i)
+      if (!s->resources->bos[i]->submit_mapped) goto invalid;
+   if (nv)
+      views = nv <= ARRAY_SIZE(local_views) ? local_views : calloc(nv, sizeof(*views));
    if (nv && !views) { ret = -ENOMEM; goto unlock; }
    nv = 0;
    for (struct loong_va *va = ctx->ws->vas; va; va = va->next) {
-      if (!va->bo || !list_has_bo(s->resources, va->bo)) continue;
-      if (va->bo->external && !implicit) { ret = -EOPNOTSUPP; goto unlock; }
-      views[nv++] = (struct loonggpu_resource_view){va->client, va->token,
-         LOONGGPU_RESOURCE_ACCESS_READ | LOONGGPU_RESOURCE_ACCESS_WRITE};
+      if (!va->bo || !va->bo->in_submit) continue;
+      views[nv++] = (struct loonggpu_resource_view){
+         .va = va->client, .token = va->token,
+         .access = LOONGGPU_RESOURCE_ACCESS_READ | LOONGGPU_RESOURCE_ACCESS_WRITE,
+      };
    }
    for (uint32_t i = 0; i < count; ++i) {
       struct loong_cs_ib ib = s->ib_count ? s->ibs[i] :
@@ -594,7 +601,7 @@ static int adapter_submit(struct loong_cs_context *ctx,
       bool found = false;
       if (!ib.size || ib.size % 4 || ib.size / 4 > 1048576 || ib.flags) goto invalid;
       for (struct loong_va *va = ctx->ws->vas; va; va = va->next) {
-         if (!va->bo || !(va->access & LOONG_VA_EXECUTE) || !list_has_bo(s->resources, va->bo) ||
+         if (!va->bo || !(va->access & LOONG_VA_EXECUTE) || !va->bo->in_submit ||
              ib.address < va->gpu || ib.address - va->gpu > va->size ||
              ib.size > va->size - (ib.address - va->gpu)) continue;
          uint64_t client = va->client + ib.address - va->gpu;
@@ -605,10 +612,18 @@ static int adapter_submit(struct loong_cs_context *ctx,
       if (!found) goto invalid;
    }
    if (ctx->last) inputs[ni++] = (struct drm_loonggpu_sync){.handle = ctx->last->sync};
+   uint32_t local_count = ni;
    for (uint32_t i = 0; i < s->dependency_count; ++i) {
       struct loong_fence *dep = s->dependencies[i];
       if (!dep || dep->ws != ctx->ws) goto invalid;
-      inputs[ni++] = (struct drm_loonggpu_sync){.handle = dep->sync};
+      if (dep == ctx->last) continue;
+      if (dep->job) {
+         if (local_count < ni) inputs[ni] = inputs[local_count];
+         inputs[local_count++] = (struct drm_loonggpu_sync){.handle = dep->sync};
+      } else {
+         inputs[ni] = (struct drm_loonggpu_sync){.handle = dep->sync};
+      }
+      ni++;
    }
    for (uint32_t i = 0; i < s->wait_syncobj_count; ++i)
       inputs[ni++] = (struct drm_loonggpu_sync){.handle = s->wait_syncobjs[i].handle,
@@ -631,7 +646,7 @@ static int adapter_submit(struct loong_cs_context *ctx,
          goto unlock;
    }
    uint32_t queue = bpipe ? ctx->bpipe_queue : ctx->queue;
-   ret = loonggpu_winsys_submit(ctx->ws->common, queue, LOONGGPU_SUBMIT_IMPLICIT,
+   ret = loonggpu_winsys_submit_ordered(ctx->ws->common, queue, local_count,
              ibs, count, inputs, ni, outputs, s->signal_syncobj_count + 1, views, nv, &f->job);
    if (!ret) {
       adapter_fence_reference(&ctx->last, f);
@@ -642,12 +657,16 @@ static int adapter_submit(struct loong_cs_context *ctx,
 invalid:
    ret = -EINVAL;
 unlock:
+   for (uint32_t i = 0; i < s->resources->count; ++i)
+      s->resources->bos[i]->in_submit = false;
    pthread_mutex_unlock(&ctx->ws->lock);
    pthread_mutex_unlock(&ctx->lock);
-   free(views);
+   if (views != local_views)
+      free(views);
    adapter_fence_reference(&f, NULL);
 free_inputs:
-   free(inputs);
+   if (inputs != local_inputs)
+      free(inputs);
 finish:
    if (s && s->receipt) s->receipt->error = ret;
    return ret;

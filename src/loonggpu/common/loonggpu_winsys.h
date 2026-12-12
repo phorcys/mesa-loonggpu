@@ -407,6 +407,14 @@ int loonggpu_winsys_submit(struct loonggpu_winsys *ws, uint32_t queue_id,
                           const struct drm_loonggpu_sync *outputs, uint32_t out_count,
                           const struct loonggpu_resource_view *views, uint32_t view_count,
                           struct loonggpu_job **job);
+/* Gallium puts private binary signals from accepted local jobs first. */
+int loonggpu_winsys_submit_ordered(struct loonggpu_winsys *ws, uint32_t queue,
+                          uint32_t local_count,
+                          const struct drm_loonggpu_exec_ib *ibs, uint32_t ib_count,
+                          const struct drm_loonggpu_sync *inputs, uint32_t in_count,
+                          const struct drm_loonggpu_sync *outputs, uint32_t out_count,
+                          const struct loonggpu_resource_view *views, uint32_t view_count,
+                          struct loonggpu_job **out);
 /* Vulkan's host fallback on another queue can hold a transient CPU lease.
  * Wait for conflicting local leases before capturing and submitting an EXEC.
  * Views must enumerate all mappings reachable by the IB (including indirect

@@ -75,6 +75,8 @@ struct loonggpu_winsys {
 	uint64_t va_start;
 	uint64_t next_va_token;
 	struct loonggpu_va *vas;
+	/* Non-owning hints, read and invalidated under ws->lock. */
+	struct loonggpu_va *address_cache[64];
 	pthread_mutex_t lock;
 	int error;
 	/* One sync contract per VM: explicit dependencies and whole-BO hazard
@@ -1895,6 +1897,9 @@ static int loonggpu_winsys_va_retire_locked(struct loonggpu_winsys *ws,
 	if (va->retire_syncobj)
 		loonggpu_drm_syncobj_destroy(ws->fd, va->retire_syncobj);
 	*link = va->next;
+	for (unsigned i = 0; i < ARRAY_SIZE(ws->address_cache); i++)
+		if (ws->address_cache[i] == va)
+			ws->address_cache[i] = NULL;
 	loonggpu_winsys_va_trace("free", va->addr, va->size);
 	pthread_cond_broadcast(&ws->changed);
 	free(va);
@@ -2702,17 +2707,21 @@ bool loonggpu_winsys_address_contains(struct loonggpu_winsys *ws,
        address < ws->va_gpu_base)
       return false;
    uint64_t client = address - ws->va_gpu_base;
-   bool found = false;
+   const unsigned slot = ((client >> 14) ^ (client >> 20)) % ARRAY_SIZE(ws->address_cache);
    pthread_mutex_lock(&ws->lock);
-   for (struct loonggpu_va *va = ws->vas; !ws->error && va; va = va->next) {
-      if (!va->bo || va->unmapped || va->release_requested || client < va->addr)
-         continue;
-      uint64_t offset = client - va->addr;
-      if (offset < va->size && size <= va->size - offset) {
-         found = true;
-         break;
+   struct loonggpu_va *va = ws->address_cache[slot];
+   if (!va || client < va->addr || client - va->addr >= va->size) {
+      for (va = ws->vas; va && va->addr <= client; va = va->next) {
+         if (client - va->addr < va->size) {
+            ws->address_cache[slot] = va;
+            break;
+         }
       }
+      if (va && va->addr > client)
+         va = NULL;
    }
+   bool found = !ws->error && va && va->bo && !va->unmapped &&
+                !va->release_requested && size <= va->size - (client - va->addr);
    pthread_mutex_unlock(&ws->lock);
    return found;
 }

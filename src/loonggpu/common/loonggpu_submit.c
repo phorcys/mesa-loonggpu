@@ -425,7 +425,7 @@ static int winsys_submit(struct loonggpu_winsys *ws, uint32_t queue,
                           const struct loonggpu_resource_view *views, uint32_t view_count,
                           struct loonggpu_job **out, int *publication_error,
                           bool internal_join, bool complete_views,
-                          uint64_t cpu_lease_timeout_ns);
+                          uint64_t cpu_lease_timeout_ns, uint32_t local_count);
 
 static int fold_resource_inputs(struct loonggpu_winsys *ws, uint32_t queue,
                                  struct drm_loonggpu_sync *inputs, uint32_t *count,
@@ -449,7 +449,7 @@ static int fold_resource_inputs(struct loonggpu_winsys *ws, uint32_t queue,
        * neither be refused by the latched policy nor latch one itself. */
       int ret = winsys_submit(ws, queue, LOONGGPU_SUBMIT_EXPLICIT,
          NULL, 0, inputs + *count - limit, limit, &output, 1, NULL, 0, &join,
-         NULL, true, false, 0);
+         NULL, true, false, 0, 0);
       if (ret) return ret;
       fan_in->accepted = true;
       loonggpu_job_destroy(join);
@@ -519,7 +519,7 @@ static int winsys_submit(struct loonggpu_winsys *ws, uint32_t queue,
                           const struct loonggpu_resource_view *views, uint32_t view_count,
                           struct loonggpu_job **out, int *publication_error,
                           bool internal_join, bool complete_views,
-                          uint64_t cpu_lease_timeout_ns)
+                          uint64_t cpu_lease_timeout_ns, uint32_t local_count)
 {
    struct loonggpu_dmabuf_batch external = {0};
    struct loonggpu_input_list input_list = {0};
@@ -547,8 +547,11 @@ static int winsys_submit(struct loonggpu_winsys *ws, uint32_t queue,
       return -EINVAL;
    /* IMPLICIT plus an external producer plus a write colliding with an
     * outstanding submission is the cycle shape (see the probe). */
-   if (policy == LOONGGPU_SUBMIT_IMPLICIT && in_count &&
-       loonggpu_winsys_implicit_cycle(ws, views, view_count, inputs, in_count))
+   /* The context predecessor also has a private completion handle.
+    * Its signal alias is internal but must still reach kernel capture. */
+   if (policy == LOONGGPU_SUBMIT_IMPLICIT && in_count > local_count &&
+       loonggpu_winsys_implicit_cycle(ws, views, view_count,
+                                     inputs + local_count, in_count - local_count))
       return -EDEADLK;
    struct loonggpu_submit *submit = loonggpu_winsys_submit_context(ws);
    if (!submit) return -ENOMEM;
@@ -691,7 +694,24 @@ int loonggpu_winsys_submit(struct loonggpu_winsys *ws, uint32_t queue,
                           struct loonggpu_job **out)
 {
    return winsys_submit(ws, queue, policy, ibs, ib_count, inputs, in_count,
-                        outputs, out_count, views, view_count, out, NULL, false, false, 0);
+                        outputs, out_count, views, view_count, out, NULL, false, false, 0, 0);
+}
+
+int loonggpu_winsys_submit_ordered(struct loonggpu_winsys *ws, uint32_t queue,
+                          uint32_t local_count,
+                          const struct drm_loonggpu_exec_ib *ibs, uint32_t ib_count,
+                          const struct drm_loonggpu_sync *inputs, uint32_t in_count,
+                          const struct drm_loonggpu_sync *outputs, uint32_t out_count,
+                          const struct loonggpu_resource_view *views, uint32_t view_count,
+                          struct loonggpu_job **out)
+{
+   if (local_count > in_count || (local_count && !inputs)) {
+      if (out) *out = NULL;
+      return -EINVAL;
+   }
+   return winsys_submit(ws, queue, LOONGGPU_SUBMIT_IMPLICIT, ibs, ib_count,
+                        inputs, in_count, outputs, out_count, views, view_count,
+                        out, NULL, false, false, 0, local_count);
 }
 
 int loonggpu_winsys_submit_explicit(struct loonggpu_winsys *ws, uint32_t queue,
@@ -703,7 +723,7 @@ int loonggpu_winsys_submit_explicit(struct loonggpu_winsys *ws, uint32_t queue,
 {
    return winsys_submit(ws, queue, LOONGGPU_SUBMIT_EXPLICIT, ibs, ib_count,
                         inputs, in_count, outputs, out_count, views, view_count,
-                        out, NULL, false, true, 1000000000ull);
+                        out, NULL, false, true, 1000000000ull, 0);
 }
 
 int loonggpu_winsys_submit_implicit(struct loonggpu_winsys *ws, uint32_t queue,
@@ -718,7 +738,7 @@ int loonggpu_winsys_submit_implicit(struct loonggpu_winsys *ws, uint32_t queue,
       return -EINVAL;
    }
    return winsys_submit(ws, queue, LOONGGPU_SUBMIT_IMPLICIT, ibs, ib_count, inputs, in_count,
-                        outputs, out_count, views, view_count, out, publication_error, false, false, 0);
+                        outputs, out_count, views, view_count, out, publication_error, false, false, 0, 0);
 }
 
 int loonggpu_winsys_bind_batch_submit(struct loonggpu_winsys *ws,
