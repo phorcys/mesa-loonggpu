@@ -251,6 +251,8 @@ lco_optimize_program(struct lco_program *program)
       }
       lco_program_invalidate_live_ranges(program);
       lco_stats_phase(program, "optimizer-round", round + 1, false, LCO_SUCCESS);
+      if (!fixpoint)
+         continue;
       const uint64_t current = program_fingerprint(program);
       if (round && current == previous)
          return LCO_SUCCESS;
