@@ -646,6 +646,8 @@ struct loong_context {
     * GenerateMipmap, and both are lowered to blitter draws here.  The API entry
     * points apply the condition themselves before they reach the blitter. */
    unsigned meta_draw_depth;
+   struct pipe_resource *mipmap_chain;
+   unsigned mipmap_levels;
    /* State generation: every pipe_context state setter bumps it, so any
     * product that depends only on the bound state can be reused while the
     * counter is unchanged.  The prepared shader

@@ -1241,7 +1241,11 @@ loong_batch_ib_begin(struct loong_context *ctx)
        * weaker than the writes the chunk holds. */
       struct loong_ib_chunk *chunk = pool->current;
 
-      if (chunk->capacity - chunk->used < LOONG_BATCH_SEGMENT_DWORDS) {
+      /* Keep the whole chain in this chunk when it fits one submission. */
+      unsigned pages = ctx->mipmap_levels;
+      if (!pages || pages > ctx->batch_segment_limit)
+         pages = 1;
+      if (chunk->capacity - chunk->used < pages * LOONG_BATCH_SEGMENT_DWORDS) {
          loong_ib_chunk_seal(ctx, chunk, ctx->arg_pool.sequence);
          pool->current = NULL;
       } else {

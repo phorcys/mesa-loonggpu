@@ -2578,6 +2578,37 @@ loong_rect_draw(struct loong_context *ctx, const struct pipe_draw_info *info,
                                 view->texture, 0, &box);
 }
 
+/* Restrict in-stream SYNC/CINV to distinct, single-sample color images. */
+static bool
+loong_can_chain_color_read(struct loong_context *ctx, struct pipe_resource *src)
+{
+   const struct pipe_framebuffer_state *fb = &ctx->framebuffer;
+   if (!ctx->batch_dwords || ctx->batch_bpipe || ctx->batch_shader_write_count ||
+       ctx->meta_draw_depth || ctx->so_target_count || fb->nr_cbufs != 1 ||
+       !fb->cbufs[0].texture || fb->cbufs[0].texture->target != PIPE_TEXTURE_2D ||
+       fb->cbufs[0].texture->nr_samples > 1 || fb->cbufs[0].texture->nr_storage_samples > 1 ||
+       src->target != PIPE_TEXTURE_2D ||
+       src->nr_samples > 1 || src->nr_storage_samples > 1 ||
+       !(src->bind & PIPE_BIND_RENDER_TARGET) ||
+       (src->bind & PIPE_BIND_DEPTH_STENCIL) || LOONG_DBG(LOONG_DBG_NO_TEXSIG_FLUSH))
+      return false;
+
+   struct loong_bo *bo = loong_resource(src)->bo;
+   if (!bo || loong_resource(fb->cbufs[0].texture)->bo == bo ||
+       (fb->zsbuf.texture && loong_resource(fb->zsbuf.texture)->bo == bo))
+      return false;
+   bool found = false;
+   for (unsigned i = 0; i < ctx->batch_render_target_count; ++i) {
+      struct pipe_resource *writer = ctx->batch_render_targets[i];
+      if (loong_resource(writer)->bo == bo) {
+         if (writer != src)
+            return false;
+         found = true;
+      }
+   }
+   return found;
+}
+
 void
 loong_draw_vbo(struct pipe_context *pctx,
                const struct pipe_draw_info *info, unsigned drawid_offset,
@@ -3930,9 +3961,9 @@ loong_draw_vbo(struct pipe_context *pctx,
     * per-draw resources (vertex buffers, textures, SSBOs, index buffer,
     * framebuffer attachments). */
 
-   /* Split queued attachment writes from reads of the same BO so the kernel
-    * can order the accesses. A descriptor reload alone cannot do so.
-    */
+   /* Force a new IB even when the sampled bindings match. A full segment
+    * list falls back to the normal flush and residency rebuild. */
+   bool chain_color_read = false;
    if (ctx->prepared_fs->binary.info.uses_texture) {
       for (unsigned slot = 0; slot < LOONG_MAX_TEXTURE_BINDINGS; ++slot) {
          const struct pipe_sampler_view *view;
@@ -3940,7 +3971,15 @@ loong_draw_vbo(struct pipe_context *pctx,
          if (!loong_program_get_texture_binding(ctx, MESA_SHADER_FRAGMENT,
                                                 slot, &view, &sampler))
             continue;
-         if (view && view->texture &&
+         /* util_gen_mipmap reads only the preceding level. Each level
+          * gets a separate IB below, preserving the producer's SYNC
+          * and the consumer's CINV plus full descriptor reload. */
+         if (!synchronous && view && view->texture &&
+             loong_can_chain_color_read(ctx, view->texture)) {
+            chain_color_read = true;
+            continue;
+         }
+         if (view && view->texture && view->texture != ctx->mipmap_chain &&
              !loong_batch_flush_render_dependency(
                 ctx, view->texture, LOONG_FLUSH_SITE_DRAW_SAMPLED_TEXTURE)) {
             loong_xfb_expansion_clear(ctx);
@@ -4305,7 +4344,7 @@ loong_draw_vbo(struct pipe_context *pctx,
        * whole batch.  LOONG_NO_TEXSIG_FLUSH=1 disables the preamble. */
       ctx->batch_texture_binding_matches =
          LOONG_DBG(LOONG_DBG_NO_TEXSIG_FLUSH) ||
-         loong_batch_texture_binding_matches(ctx);
+         (!chain_color_read && !ctx->mipmap_chain && loong_batch_texture_binding_matches(ctx));
       if (ctx->prepared_fs->binary.info.uses_texture ||
           ctx->prepared_vs->binary.info.uses_texture)
          loong_batch_record_texture_binding(ctx);

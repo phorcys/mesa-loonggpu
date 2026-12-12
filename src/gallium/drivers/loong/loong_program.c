@@ -42,7 +42,8 @@ struct loong_shader_state {
    struct lco_varying_masks varying_masks;
    bool varying_masks_valid;
    bool uses_dual_source_blend;
-   bool dual_source_valid;
+   bool fs_outputs_valid;
+   bool writes_color;
    /* Texture units the shader reads with an explicit LOD (textureLod).
     * The sampler-state LOD fold only keys these units, so state changes
     * on other units cannot force a variant recompile. */
@@ -2239,10 +2240,11 @@ loong_prepare_bound_shader_pair(struct pipe_context *pctx,
    }
    if (fs_key_arg->point_smooth)
       varying_masks.smooth |= UINT64_C(1) << VARYING_SLOT_PNTC;
-   if (!ctx->fs->dual_source_valid) {
+   if (!ctx->fs->fs_outputs_valid) {
       ctx->fs->uses_dual_source_blend =
          loong_nir_uses_dual_source_blend(ctx->fs->nir);
-      ctx->fs->dual_source_valid = true;
+      ctx->fs->writes_color = loong_nir_fs_writes_color(ctx->fs->nir);
+      ctx->fs->fs_outputs_valid = true;
    }
    const bool fs_dual_source = ctx->fs->uses_dual_source_blend;
    struct loong_shader_key vs_key = *vs_key_arg;
@@ -2264,7 +2266,7 @@ loong_prepare_bound_shader_pair(struct pipe_context *pctx,
    fs_key.fragment_output_count = ctx->framebuffer.nr_cbufs;
    fs_key.null_fragment_export =
       ctx->framebuffer.nr_cbufs == 0 || ctx->stipple_measure_pass ||
-      !loong_nir_fs_writes_color(ctx->fs->nir);
+      !ctx->fs->writes_color;
    const struct pipe_surface *fallback = NULL;
    for (unsigned i = 0; i < ctx->framebuffer.nr_cbufs; ++i) {
       if (ctx->framebuffer.cbufs[i].texture) {
