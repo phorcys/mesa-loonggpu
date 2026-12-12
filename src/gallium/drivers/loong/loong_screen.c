@@ -427,6 +427,7 @@ loong_init_screen_caps(struct pipe_screen *screen)
    /* NV_conditional_render: the predicate is evaluated CPU-side, so the query
     * bracket and the predicate draws are submitted separately. */
    caps->conditional_render = true;
+   caps->texture_barrier = true;
    /* Mixed-size and depth-only framebuffer sub-contracts are supported. */
    caps->mixed_framebuffer_sizes = true;
    caps->dithering = false;
@@ -832,7 +833,7 @@ loong_screen_destroy(struct pipe_screen *pscreen)
    }
    /* Nothing can reference the parked resources any more: the context that
     * could queue draws is gone by the time the screen is destroyed. */
-   loong_screen_drain_pending_destroy(screen);
+   loong_screen_release_parked(screen);
    loong_screen_bo_access_fini(screen);
    simple_mtx_destroy(&screen->bo_access_lock);
    simple_mtx_destroy(&screen->pending_destroy_lock);

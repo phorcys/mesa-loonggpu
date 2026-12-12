@@ -203,6 +203,14 @@ struct loong_shader_variant {
 };
 
 struct loong_shader_state;
+enum loong_rect_shader {
+   LOONG_RECT_NONE,
+   LOONG_RECT_FILL,
+   LOONG_RECT_COPY,
+};
+
+enum loong_rect_shader loong_rect_shader_pair(const struct loong_shader_state *vs,
+                                              const struct loong_shader_state *fs);
 
 enum loong_shader_status {
    LOONG_SHADER_SUCCESS,

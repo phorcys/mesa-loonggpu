@@ -57,6 +57,7 @@ struct loong_cs_context {
    struct loong_drm_winsys *ws;
    pthread_mutex_t lock; /* ordered publication on this queue */
    uint32_t queue;
+   uint32_t bpipe_queue;
    struct loong_fence *last;
 };
 struct loong_cpu_lease {
@@ -511,6 +512,11 @@ static int adapter_context_destroy(struct loong_cs_context *ctx)
 {
    if (!ctx) return -EINVAL;
    int ret = loonggpu_winsys_queue_destroy(ctx->ws->common, ctx->queue);
+   if (ctx->bpipe_queue) {
+      int err = loonggpu_winsys_queue_destroy(ctx->ws->common, ctx->bpipe_queue);
+      if (!ret)
+         ret = err;
+   }
    if (ret) loonggpu_winsys_set_error(ctx->ws->common, ret);
    adapter_fence_reference(&ctx->last, NULL);
    pthread_mutex_destroy(&ctx->lock); ws_put(ctx->ws); free(ctx); return ret;
@@ -538,7 +544,11 @@ static int adapter_submit(struct loong_cs_context *ctx,
        (s->wait_syncobj_count && !s->wait_syncobjs) ||
        (s->signal_syncobj_count && !s->signal_syncobjs) ||
        (s->ib_count && !s->ibs)) goto finish;
-   if (s->ip_type != LOONG_CS_IP_GFX || s->ip_instance || s->ring) { ret = -EOPNOTSUPP; goto finish; }
+   const bool bpipe = s->ip_type == LOONG_CS_IP_BPIPE;
+   if ((!bpipe && s->ip_type != LOONG_CS_IP_GFX) || s->ip_instance || s->ring) {
+      ret = -EOPNOTSUPP;
+      goto finish;
+   }
    uint32_t count = s->ib_count ? s->ib_count : s->ib_size ? 1 : 0;
    if (count > LOONG_CS_MAX_IB || s->signal_syncobj_count > 14) { ret = -E2BIG; goto finish; }
    uint32_t capacity;
@@ -609,7 +619,19 @@ static int adapter_submit(struct loong_cs_context *ctx,
          .point = s->signal_syncobjs[i].point,
          .flags = s->signal_syncobjs[i].point ? DRM_LOONGGPU_SYNC_TIMELINE : 0};
    if (ni > max_inputs) { ret = -E2BIG; goto unlock; }
-   ret = loonggpu_winsys_submit(ctx->ws->common, ctx->queue, LOONGGPU_SUBMIT_IMPLICIT,
+   /* Both queues consume ctx->last, including engine transitions. */
+   if (bpipe && !ctx->bpipe_queue) {
+      if (!(info->features & DRM_LOONGGPU_FEATURE_BPIPE_QUEUE)) {
+         ret = -EOPNOTSUPP;
+         goto unlock;
+      }
+      ret = loonggpu_winsys_queue_create(ctx->ws->common, DRM_LOONGGPU_QUEUE_BPIPE,
+                                          0, &ctx->bpipe_queue);
+      if (ret)
+         goto unlock;
+   }
+   uint32_t queue = bpipe ? ctx->bpipe_queue : ctx->queue;
+   ret = loonggpu_winsys_submit(ctx->ws->common, queue, LOONGGPU_SUBMIT_IMPLICIT,
              ibs, count, inputs, ni, outputs, s->signal_syncobj_count + 1, views, nv, &f->job);
    if (!ret) {
       adapter_fence_reference(&ctx->last, f);
@@ -649,6 +671,7 @@ struct loong_winsys *loong_drm_winsys_create(int fd)
       .vram_size = info->vram_size, .gtt_size = info->gtt_size,
       .min_alignment = info->gpu_page_size, .max_ibs = LOONG_CS_MAX_IB,
       .has_syncobj = true, .has_timeline_syncobj = true};
+   ws->info.has_bpipe_queue = (info->features & DRM_LOONGGPU_FEATURE_BPIPE_QUEUE) != 0;
    memcpy(ws->info.name, "LoongGPU v2", sizeof("LoongGPU v2"));
    ws->base = (struct loong_winsys){
       .address_space = {adapter_address_contains, ws},

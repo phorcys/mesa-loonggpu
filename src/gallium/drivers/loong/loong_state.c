@@ -809,6 +809,7 @@ loong_state_init(struct loong_context *ctx)
    pctx->set_constant_buffer = loong_set_constant_buffer;
    pctx->set_shader_buffers = loong_set_shader_buffers;
    pctx->memory_barrier = loong_memory_barrier;
+   pctx->texture_barrier = loong_memory_barrier;
    pctx->create_sampler_view = loong_create_sampler_view;
    pctx->sampler_view_destroy = loong_sampler_view_destroy;
    pctx->set_sampler_views = loong_set_sampler_views;

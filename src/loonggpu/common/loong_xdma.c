@@ -133,6 +133,17 @@ loong_xdma_submit(struct loong_winsys *ws, struct loong_cs_context *cs,
                   unsigned dwords, struct loong_bo *const *bos,
                   unsigned bo_count, uint64_t timeout_ns, int *error)
 {
+   return loong_transfer_submit(ws, cs, LOONG_CS_IP_DMA, ib_arg, packets, dwords,
+                                bos, bo_count, timeout_ns, error, NULL);
+}
+
+bool
+loong_transfer_submit(struct loong_winsys *ws, struct loong_cs_context *cs,
+                      enum loong_cs_ip_type engine, const struct loong_xdma_ib *ib_arg,
+                      const uint32_t *packets, unsigned dwords,
+                      struct loong_bo *const *bos, unsigned bo_count,
+                      uint64_t timeout_ns, int *error, struct loong_submit_receipt *receipt)
+{
    struct loong_xdma_ib temp = {0};
    const struct loong_xdma_ib *ib = ib_arg;
    struct loong_bo_list *resources = NULL;
@@ -194,7 +205,8 @@ loong_xdma_submit(struct loong_winsys *ws, struct loong_cs_context *cs,
    const struct loong_cs_submit submit = {
       .ib_address = ib->address,
       .ib_size = (uint32_t)need,
-      .ip_type = LOONG_CS_IP_DMA,
+      .ip_type = engine,
+      .receipt = receipt,
       .resources = resources,
    };
    /* The packets live in a write-combined mapping: order those stores before

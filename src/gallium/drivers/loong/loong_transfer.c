@@ -20,6 +20,7 @@
 #include "loong_transfer.h"
 
 #include "loong_batch.h"
+#include "loong_bpipe.h"
 #include "loong_context.h"
 #include "loong_context_error.h"
 #include "loong_debug.h"
@@ -1637,6 +1638,99 @@ loong_buffer_subdata(struct pipe_context *pctx, struct pipe_resource *pres,
 
 static const struct loong_xdma_ib *
 loong_xdma_copy_ib(struct loong_context *ctx);
+
+static bool
+loong_bpipe_available(struct loong_context *ctx)
+{
+   struct loong_winsys *ws = loong_screen(ctx->base.screen)->ws;
+   return ctx->cs && ws->get_info(ws)->has_bpipe_queue;
+}
+
+static bool
+loong_bpipe_layout(struct pipe_resource *res, unsigned level, unsigned layer,
+                   struct loong_bpipe_surface *surface)
+{
+   if (!res || res->target == PIPE_BUFFER || level > res->last_level ||
+       res->nr_samples > 1 || res->nr_storage_samples > 1 ||
+       (res->format != PIPE_FORMAT_B8G8R8A8_UNORM &&
+        res->format != PIPE_FORMAT_B8G8R8X8_UNORM &&
+        res->format != PIPE_FORMAT_R8G8B8A8_UNORM &&
+        res->format != PIPE_FORMAT_R8G8B8X8_UNORM))
+      return false;
+
+   struct loong_resource *r = loong_resource(res);
+   uint64_t offset;
+   unsigned stride = r->levels[level].stride;
+   if (!r->bo || !r->gpu_address || r->tiled || r->tiling_mode ||
+       stride < 256 || !util_is_power_of_two_nonzero(stride) ||
+       !loong_resource_layer_offset(r, level, layer, &offset) ||
+       r->offset >= r->alloc_size || offset >= r->alloc_size - r->offset)
+      return false;
+
+   offset += r->offset;
+   *surface = (struct loong_bpipe_surface) {
+      .addr = r->gpu_address + offset, .size = r->alloc_size - offset,
+      .width = u_minify(res->width0, level), .height = u_minify(res->height0, level),
+      .pitch = stride / 4,
+   };
+   return true;
+}
+
+static bool
+loong_bpipe_run(struct loong_context *ctx, struct pipe_resource *dst,
+                struct pipe_resource *src, const uint32_t *packet, unsigned dw)
+{
+   if (!dw || !ctx->cs)
+      return false;
+   struct loong_winsys *ws = loong_screen(ctx->base.screen)->ws;
+   struct loong_bo *bos[] = {loong_resource(dst)->bo, src ? loong_resource(src)->bo : NULL};
+   if (src && ws->bo_get_id(bos[0]) == ws->bo_get_id(bos[1]))
+      return false;
+
+   return loong_batch_bpipe(ctx, dst, src, packet, dw);
+}
+
+bool
+loong_bpipe_fill_rect(struct loong_context *ctx, struct pipe_resource *dst,
+                      unsigned level, const struct pipe_box *box, const void *pixel)
+{
+   struct loong_bpipe_fill fill;
+   if (!loong_bpipe_available(ctx) || !box || box->depth != 1 || !pixel ||
+       !loong_bpipe_layout(dst, level, box->z, &fill.dst))
+      return false;
+   fill.x = box->x;
+   fill.y = box->y;
+   fill.width = box->width;
+   fill.height = box->height;
+   memcpy(&fill.pixel, pixel, sizeof(fill.pixel));
+   uint32_t packet[LOON_BPIPE_FILL_DW];
+   unsigned dw = loong_bpipe_fill_pack(packet, ARRAY_SIZE(packet), &fill);
+   return loong_bpipe_run(ctx, dst, NULL, packet, dw);
+}
+
+bool
+loong_bpipe_copy_rect(struct loong_context *ctx, struct pipe_resource *dst,
+                      unsigned level, unsigned x, unsigned y, unsigned z,
+                      struct pipe_resource *src, unsigned src_level,
+                      const struct pipe_box *box)
+{
+   struct loong_bpipe_copy copy;
+   if (!loong_bpipe_available(ctx) || !src || !dst || src == dst ||
+       src->format != dst->format ||
+       !box || box->depth != 1 ||
+       !loong_bpipe_layout(src, src_level, box->z, &copy.src) ||
+       !loong_bpipe_layout(dst, level, z, &copy.dst))
+      return false;
+   copy.src_x = box->x;
+   copy.src_y = box->y;
+   copy.dst_x = x;
+   copy.dst_y = y;
+   copy.width = box->width;
+   copy.height = box->height;
+   uint32_t packet[LOON_BPIPE_FILL_DW];
+   unsigned dw = loong_bpipe_copy_pack(packet, ARRAY_SIZE(packet), &copy);
+   return loong_bpipe_run(ctx, dst, src, packet, dw);
+}
 
 /* Where the box origin of a linear image sits, and how its rows and layers
  * advance. */

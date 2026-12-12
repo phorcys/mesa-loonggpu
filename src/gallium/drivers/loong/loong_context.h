@@ -116,6 +116,7 @@ struct loong_batch_segment {
    uint32_t start;    /* dword offset inside the submission's IB BO */
    uint32_t dwords;   /* cursor length, before the restored tail */
    bool preamble;     /* the border-table preamble leads this buffer */
+   bool bpipe;        /* packet already includes SYNC and padding */
 };
 
 /* Submissions this context may have in flight.  It is a bound on how far the
@@ -455,6 +456,7 @@ struct loong_context {
    struct loong_ib_pool ib_pool;
    uint32_t batch_ib_base;
    uint64_t batch_dwords;
+   bool batch_bpipe;
    /* The indirect buffers the pending submission chains.  Segment k covers
     * [start, start + dwords) of the IB BO and is submitted as the k-th IB
     * chunk, in order; the segment being filled is

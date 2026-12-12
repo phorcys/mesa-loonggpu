@@ -83,6 +83,7 @@ enum loong_cs_ip_type {
    LOONG_CS_IP_GFX = 0,
    LOONG_CS_IP_COMPUTE = 1,
    LOONG_CS_IP_DMA = 2,
+   LOONG_CS_IP_BPIPE = 3,
 };
 
 enum loong_fence_fd_type {
@@ -238,6 +239,7 @@ struct loong_winsys_info {
    bool has_syncobj;
    bool has_timeline_syncobj;
    bool has_drm_compute_queue;
+   bool has_bpipe_queue;
 };
 
 struct loong_winsys {

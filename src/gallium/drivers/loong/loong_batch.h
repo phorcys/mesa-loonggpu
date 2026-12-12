@@ -151,6 +151,9 @@ bool loong_batch_bo_referenced(struct loong_context *ctx, struct loong_bo *bo);
 
 /* Submit the accumulated batch without waiting (async). */
 bool loong_batch_flush(struct loong_context *ctx);
+bool loong_batch_bpipe(struct loong_context *ctx, struct pipe_resource *dst,
+                       struct pipe_resource *src, const uint32_t *packet,
+                       unsigned dwords);
 /* Flush and record why, so loong_batch_stats can attribute every submission
  * to the call site that caused it. */
 bool loong_batch_flush_site(struct loong_context *ctx,

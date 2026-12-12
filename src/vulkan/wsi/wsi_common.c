@@ -2366,6 +2366,7 @@ wsi_queue_submit2_unordered(const struct wsi_device *wsi,
                             const VkFence *fences)
 {
    if (!wsi->disable_unordered_submits &&
+       (!wsi->order_present_without_waits || info->waitSemaphoreInfoCount) &&
        info->commandBufferInfoCount == 0 &&
        queue->base.device->copy_sync_payloads != NULL) {
       /* This helper is unordered so if there are no command buffers, we can

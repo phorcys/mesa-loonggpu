@@ -17,6 +17,13 @@ struct pipe_box;
 struct pipe_context;
 struct pipe_resource;
 
+bool loong_bpipe_fill_rect(struct loong_context *ctx, struct pipe_resource *dst,
+                           unsigned level, const struct pipe_box *box, const void *pixel);
+bool loong_bpipe_copy_rect(struct loong_context *ctx, struct pipe_resource *dst,
+                           unsigned level, unsigned x, unsigned y, unsigned z,
+                           struct pipe_resource *src, unsigned src_level,
+                           const struct pipe_box *box);
+
 /* Scoped CPU fallback access. Callers drain queued frontend work first and
  * must not submit while holding a map. The common lease owns exclusion/cache
  * maintenance; this stack object only pairs map/unmap and START/END. For two

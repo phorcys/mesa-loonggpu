@@ -512,6 +512,8 @@ loonggpu_CreateDevice(VkPhysicalDevice physicalDevice,
 
    device->vk.command_buffer_ops = &loonggpu_cmd_buffer_ops;
    vk_device_set_drm_fd(&device->vk, loonggpu_winsys_fd(ws));
+   /* Empty unordered WSI submits only forward semaphore payloads. */
+   device->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
    if (!device->vk.sync) {
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
       goto fail_device;
@@ -2683,6 +2685,21 @@ loonggpu_transfer_bpipe_fill(const struct loonggpu_transfer *t,
           t->height != image->vk.extent.height || !image->level_bytes ||
           !image->alloc_height)
          return false;
+      /* Each tile row stores four scanlines as consecutive 4x4 Morton
+       * blocks. Skip only whole padding tiles, retaining the edge tiles. */
+      if (image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
+          image->vk.format == VK_FORMAT_D32_SFLOAT &&
+          pitch <= UINT16_MAX / 4 && !(image->alloc_height & 3) &&
+          align(t->width, 4) < pitch) {
+         *fill = (struct loong_bpipe_fill) {
+            .dst = { .addr = image->gpu_va, .size = image->level_bytes,
+                     .width = pitch * 4, .height = image->alloc_height / 4,
+                     .pitch = pitch * 4 },
+            .width = align(t->width, 4) * 4, .height = image->alloc_height / 4,
+            .pixel = t->fill_words[0],
+         };
+         return true;
+      }
       *fill = (struct loong_bpipe_fill) {
          .dst = { .addr = image->gpu_va, .size = image->level_bytes,
                   .width = (uint32_t)pitch, .height = image->alloc_height,
@@ -3599,6 +3616,13 @@ loonggpu_queue_commands(struct loonggpu_queue *queue, struct vk_queue_submit *su
           node->kind == LOONGGPU_RECORDED_SET_EVENT ||
           node->kind == LOONGGPU_RECORDED_RESET_EVENT ||
           node->kind == LOONGGPU_RECORDED_WAIT_EVENT) {
+         /* A trailing barrier has no local consumer. Image layouts are fixed,
+          * and the queue join already waits for the serial and input fences
+          * before publishing signals. Keep host waits for events and copies. */
+         if (node->kind == LOONGGPU_RECORDED_BARRIER && !node->next &&
+             transfer_cursor == cmd->transfer_count &&
+             submit->command_buffers[submit->command_buffer_count - 1] == &cmd->vk)
+            break;
          /* Split the batch at the dependency. Wait for the incoming
           * semaphores and the completion sequence of every preceding engine
           * job on this queue before starting the consumer. */
@@ -3939,7 +3963,8 @@ loonggpu_queue_submit(struct vk_queue *vk, struct vk_queue_submit *submit)
    struct loonggpu_queue *queue = container_of(vk, struct loonggpu_queue, vk);
    struct loonggpu_device *device = loonggpu_device_from_vk_queue(vk);
    VkResult result;
-   struct drm_loonggpu_sync *inputs = NULL, *signals = NULL;
+   struct drm_loonggpu_sync local_inputs[8], local_signals[8];
+   struct drm_loonggpu_sync *inputs = local_inputs, *signals = local_signals;
    struct loonggpu_transfer_batch batch = {0};
    size_t transfer_offset = 0;
    uint32_t wait_count = 0;
@@ -3950,7 +3975,9 @@ loonggpu_queue_submit(struct vk_queue *vk, struct vk_queue_submit *submit)
       VkResult result_ = (r); \
       if (getenv("LOONGGPU_DEBUG") && result_ != VK_SUCCESS) \
          fprintf(stderr, "submit: fail result=%d line=%d\n", result_, __LINE__); \
-      free(inputs); free(signals); free(batch.ibs); free(batch.bpipe_ibs); \
+      if (inputs != local_inputs) free(inputs); \
+      if (signals != local_signals) free(signals); \
+      free(batch.ibs); free(batch.bpipe_ibs); \
       if (batch.owns_storage) \
          loonggpu_vk_bo_destroy(device->core, batch.storage); \
       if (result_ != VK_SUCCESS && (cpu_effects || queue->serial_point != call_start)) { \
@@ -3971,8 +3998,9 @@ loonggpu_queue_submit(struct vk_queue *vk, struct vk_queue_submit *submit)
       LOONGGPU_SUBMIT_RETURN(VK_ERROR_FEATURE_NOT_PRESENT);
    if ((uint64_t)submit->wait_count + 1 > SIZE_MAX / sizeof(*inputs))
       LOONGGPU_SUBMIT_RETURN(VK_ERROR_OUT_OF_HOST_MEMORY);
-   inputs = calloc((size_t)submit->wait_count + 1, sizeof(*inputs));
-   if (submit->signal_count)
+   if (submit->wait_count >= ARRAY_SIZE(local_inputs))
+      inputs = calloc((size_t)submit->wait_count + 1, sizeof(*inputs));
+   if (submit->signal_count > ARRAY_SIZE(local_signals))
       signals = calloc(submit->signal_count, sizeof(*signals));
    if (!inputs || (submit->signal_count && !signals))
       LOONGGPU_SUBMIT_RETURN(VK_ERROR_OUT_OF_HOST_MEMORY);

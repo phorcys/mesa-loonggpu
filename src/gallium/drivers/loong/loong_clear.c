@@ -390,6 +390,8 @@ loong_clear_texture(struct pipe_context *pctx, struct pipe_resource *resource,
       return;
 
    struct loong_context *ctx = loong_context(pctx);
+   if (loong_bpipe_fill_rect(ctx, resource, level, box, data))
+      return;
    /* The clear below writes the storage from the CPU, so the GPU must not be
     * reading or writing the same bytes while it does.  Without this a clear
     * silently loses to work that has been accumulated but not submitted yet:
@@ -600,6 +602,30 @@ loong_clear(struct pipe_context *pctx, unsigned buffers,
    if (!ctx->framebuffer_supported ||
        (buffers & ~(PIPE_CLEAR_COLOR | PIPE_CLEAR_DEPTHSTENCIL)))
       return;
+
+   const struct pipe_surface *rt = &ctx->framebuffer.cbufs[0];
+   if (buffers == PIPE_CLEAR_COLOR0 && color && rt->texture &&
+       (color_clear_mask & PIPE_MASK_RGBA) == PIPE_MASK_RGBA &&
+       rt->first_layer == rt->last_layer && rt->format == rt->texture->format) {
+      int x = scissor ? scissor->minx : 0;
+      int y = scissor ? scissor->miny : 0;
+      int right = ctx->framebuffer.width;
+      int bottom = ctx->framebuffer.height;
+      if (scissor) {
+         right = MIN2(right, scissor->maxx);
+         bottom = MIN2(bottom, scissor->maxy);
+      }
+      if (right <= x || bottom <= y)
+         return;
+      struct pipe_box box = {
+         .x = x, .y = y, .z = rt->first_layer,
+         .width = right - x, .height = bottom - y, .depth = 1,
+      };
+      union util_color packed;
+      util_pack_color_union(rt->format, &packed, color);
+      if (loong_bpipe_fill_rect(ctx, rt->texture, rt->level, &box, &packed))
+         return;
+   }
 
    /* Whole-surface, unmasked, unscissored color clear: run it on the GPU as a
     * fullscreen meta draw instead of the CPU per-pixel tile2 fill.  The state

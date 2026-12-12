@@ -372,6 +372,16 @@ loong_msaa_layout(const struct pipe_resource *tmpl,
    return true;
 }
 
+static bool
+loong_cacheable_image(const struct pipe_resource *res, uint64_t size)
+{
+   return res->target == PIPE_TEXTURE_2D && !res->last_level &&
+          res->nr_samples <= 1 && res->nr_storage_samples <= 1 &&
+          res->array_size == 1 && size <= 2 * 1024 * 1024 &&
+          res->bind == (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW) &&
+          !(res->flags & ~PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY);
+}
+
 static struct pipe_resource *
 loong_resource_allocate(struct pipe_screen *pscreen,
                         const struct pipe_resource *tmpl, uint32_t stride,
@@ -410,6 +420,30 @@ loong_resource_allocate(struct pipe_screen *pscreen,
    if (!loong_align_allocation(backing_size, allocation_alignment,
                                &alloc_size))
       return NULL;
+
+   if (info->has_bpipe_queue && loong_cacheable_image(tmpl, alloc_size)) {
+      simple_mtx_lock(&screen->pending_destroy_lock);
+      for (unsigned i = 0; i < ARRAY_SIZE(screen->image_cache); i++) {
+         struct loong_resource *cached = screen->image_cache[i];
+         if (!cached || cached->alloc_size != alloc_size ||
+             cached->alloc_alignment != allocation_alignment ||
+             cached->base.width0 != tmpl->width0 || cached->base.height0 != tmpl->height0 ||
+             cached->base.format != tmpl->format || cached->base.bind != tmpl->bind ||
+             cached->base.flags != tmpl->flags ||
+             cached->base.usage != tmpl->usage || cached->modifier != modifier ||
+             cached->stride != stride || cached->layout_size != layout_size)
+            continue;
+         screen->image_cache[i] = NULL;
+         simple_mtx_unlock(&screen->pending_destroy_lock);
+         cached->base = *tmpl;
+         cached->base.screen = pscreen;
+         pipe_reference_init(&cached->base.reference, 1);
+         cached->park_seq = 0;
+         cached->pending_destroy_next = NULL;
+         return &cached->base;
+      }
+      simple_mtx_unlock(&screen->pending_destroy_lock);
+   }
 
    struct loong_resource *resource = CALLOC_STRUCT(loong_resource);
    if (!resource)
@@ -1387,6 +1421,16 @@ loong_screen_release_locked(struct loong_screen *screen, bool force)
 
    simple_mtx_lock(&screen->pending_destroy_lock);
    struct loong_resource *resource = screen->pending_destroy;
+   if (force) {
+      for (unsigned i = 0; i < ARRAY_SIZE(screen->image_cache); i++) {
+         struct loong_resource *cached = screen->image_cache[i];
+         if (cached) {
+            screen->image_cache[i] = NULL;
+            cached->pending_destroy_next = resource;
+            resource = cached;
+         }
+      }
+   }
    screen->pending_destroy = NULL;
    simple_mtx_unlock(&screen->pending_destroy_lock);
    if (!resource)
@@ -1442,7 +1486,22 @@ loong_screen_release_locked(struct loong_screen *screen, bool force)
           * destroy waits for the GPU, and no context walk needs to see this
           * resource again. */
          simple_mtx_unlock(&screen->context_lock);
-         loong_resource_free(screen, resource);
+         if (!force && screen->ws->get_info(screen->ws)->has_bpipe_queue &&
+             !resource->imported && !resource->retired && !resource->map_count &&
+             loong_cacheable_image(&resource->base, resource->alloc_size)) {
+            loong_screen_bo_access_forget(screen, resource->bo);
+            simple_mtx_lock(&screen->pending_destroy_lock);
+            for (unsigned i = 0; i < ARRAY_SIZE(screen->image_cache); i++) {
+               if (!screen->image_cache[i]) {
+                  screen->image_cache[i] = resource;
+                  resource = NULL;
+                  break;
+               }
+            }
+            simple_mtx_unlock(&screen->pending_destroy_lock);
+         }
+         if (resource)
+            loong_resource_free(screen, resource);
          simple_mtx_lock(&screen->context_lock);
       }
       resource = next;

@@ -29,6 +29,7 @@
 #include "util/u_prim.h"
 #include "util/format/u_format.h"
 #include "util/u_math.h"
+#include "util/u_pack_color.h"
 #include "util/u_memory.h"
 #include "util/u_call_once.h"
 #include "util/u_upload_mgr.h"
@@ -2425,6 +2426,158 @@ cleanup:
    for (unsigned i = 0; i < count; ++i) pipe_resource_reference(&uploads[i], NULL);
 }
 
+static bool
+loong_rect_vertices(struct loong_context *ctx, unsigned attr, bool instance,
+                    unsigned count, void *data)
+{
+   const struct pipe_vertex_element *el = &ctx->vertex_elements->elements[attr];
+   if (el->src_format != (attr ? PIPE_FORMAT_R16G16_USCALED : PIPE_FORMAT_R16G16_SSCALED) ||
+       el->instance_divisor != instance || el->src_stride != (instance ? 8 : 4) ||
+       el->vertex_buffer_index >= ctx->vertex_buffer_count)
+      return false;
+
+   const struct pipe_vertex_buffer *vb = &ctx->vertex_buffers[el->vertex_buffer_index];
+   uint64_t offset = (uint64_t)vb->buffer_offset + el->src_offset;
+   if (vb->is_user_buffer || !vb->buffer.resource ||
+       offset + count * 4 > vb->buffer.resource->width0)
+      return false;
+   uint8_t *bytes = loong_vertex_buffer_snapshot(ctx, loong_resource(vb->buffer.resource),
+                                                offset, 4, 4, 4, count, NULL, 0);
+   if (!bytes)
+      return false;
+   memcpy(data, bytes, count * 4);
+   free(bytes);
+   return true;
+}
+
+static bool
+loong_rect_draw(struct loong_context *ctx, const struct pipe_draw_info *info,
+                const struct pipe_draw_start_count_bias *draw)
+{
+   if (ctx->meta_draw_depth || ctx->gs || ctx->so_target_count ||
+       ctx->active_query_count || ctx->pending_begin_count || ctx->pending_end_count ||
+       ctx->pending_partial_count || info->index_size || info->instance_count != 1 ||
+       info->start_instance || draw->start || draw->count != 4 ||
+       !ctx->framebuffer_supported || ctx->framebuffer.nr_cbufs != 1 ||
+       ctx->framebuffer.samples > 1 || !ctx->viewport_valid ||
+       !ctx->vertex_elements || !ctx->rasterizer || !ctx->blend ||
+       !loong_screen(ctx->base.screen)->ws->get_info(loong_screen(ctx->base.screen)->ws)->has_bpipe_queue)
+      return false;
+
+   enum loong_rect_shader kind = loong_rect_shader_pair(ctx->vs, ctx->fs);
+   if (kind == LOONG_RECT_NONE)
+      return false;
+   const bool copy = kind == LOONG_RECT_COPY;
+   const struct pipe_surface *rt = &ctx->framebuffer.cbufs[0];
+   const struct pipe_rasterizer_state *rs = ctx->rasterizer;
+   const struct pipe_depth_stencil_alpha_state *ds = ctx->depth_stencil;
+   if (!rt->texture || rt->format != rt->texture->format || rt->level ||
+       rt->texture->target != PIPE_TEXTURE_2D || rt->nr_samples > 1 ||
+       rs->cull_face || rs->rasterizer_discard || rs->poly_smooth ||
+       rs->poly_stipple_enable || rs->clip_plane_enable || !rs->half_pixel_center ||
+       rs->fill_front != PIPE_POLYGON_MODE_FILL || rs->fill_back != PIPE_POLYGON_MODE_FILL ||
+       ctx->blend->logicop_enable || ctx->blend->rt[0].blend_enable ||
+       ctx->blend->rt[0].colormask != PIPE_MASK_RGBA ||
+       ctx->blend->alpha_to_coverage || ctx->blend->alpha_to_one ||
+       (ds && (ds->depth_enabled || ds->alpha_enabled ||
+               ds->stencil[0].enabled || ds->stencil[1].enabled)) ||
+       info->mode != (copy ? MESA_PRIM_TRIANGLE_FAN : MESA_PRIM_TRIANGLE_STRIP) ||
+       ctx->vertex_elements->count != (copy ? 1 : 2) ||
+       ctx->constant_data_size[MESA_SHADER_VERTEX] != (copy ? 48 : 16) ||
+       ctx->constant_buffers[MESA_SHADER_VERTEX][0].buffer ||
+       ctx->constant_buffers[MESA_SHADER_FRAGMENT][0].buffer)
+      return false;
+
+   float constants[12] = {0};
+   memcpy(constants, ctx->constant_data[MESA_SHADER_VERTEX], copy ? 48 : 16);
+   const float *matrix = constants + (copy ? 8 : 0);
+   int16_t v[8];
+   int size[2];
+   if (!loong_rect_vertices(ctx, 0, !copy, copy ? 4 : 1, v))
+      return false;
+   if (copy) {
+      if (v[0] != v[2] || v[3] != v[5] || v[4] != v[6] || v[1] != v[7])
+         return false;
+      size[0] = v[4] - v[0];
+      size[1] = v[5] - v[1];
+   } else {
+      uint16_t extent[2];
+      if (!loong_rect_vertices(ctx, 1, true, 1, extent))
+         return false;
+      size[0] = extent[0];
+      size[1] = extent[1];
+   }
+   int origin[2], start[2], end[2];
+   for (unsigned i = 0; i < 2; i++) {
+      int length = i ? ctx->framebuffer.height : ctx->framebuffer.width;
+      float scale = ctx->viewport.scale[i];
+      float bias = matrix[2*i+1] * scale + ctx->viewport.translate[i];
+      if (size[i] <= 0 || length <= 0 || length > 16384 ||
+          scale != length * 0.5f || ctx->viewport.translate[i] != scale ||
+          matrix[2*i] != 2.0f / length || !(fabsf(bias) <= 32768) ||
+          fabsf(bias - roundf(bias)) > 0.01f)
+         return false;
+      origin[i] = v[i] + (int)roundf(bias);
+      start[i] = MAX2(origin[i], 0);
+      end[i] = MIN2(origin[i] + size[i], length);
+      if (rs->scissor) {
+         int low = i ? ctx->scissor.miny : ctx->scissor.minx;
+         int high = i ? ctx->scissor.maxy : ctx->scissor.maxx;
+         start[i] = MAX2(start[i], low);
+         end[i] = MIN2(end[i], high);
+      }
+      if (end[i] <= start[i])
+         return true;
+   }
+
+   struct pipe_box box = {
+      .x = start[0], .y = start[1], .width = end[0] - start[0],
+      .height = end[1] - start[1], .depth = 1,
+   };
+   if (!copy) {
+      if (ctx->constant_data_size[MESA_SHADER_FRAGMENT] != 16)
+         return false;
+      union pipe_color_union color;
+      memcpy(&color, ctx->constant_data[MESA_SHADER_FRAGMENT], sizeof(color));
+      for (unsigned i = 0; i < 4; i++) {
+         float value = color.f[i] * 255.0f;
+         if (!(value >= 0 && value <= 255) || fabsf(roundf(value) - value) > 0.001f)
+            return false;
+      }
+      union util_color pixel;
+      util_pack_color_union(rt->format, &pixel, &color);
+      return loong_bpipe_fill_rect(ctx, rt->texture, 0, &box, &pixel);
+   }
+
+   /* Large two-pass copies are bandwidth bound on the 2D ring. */
+   if ((uint64_t)box.width * box.height > 128 * 128)
+      return false;
+
+   const struct pipe_sampler_view *view = ctx->fs_sampler_views[0];
+   const struct pipe_sampler_state *sampler = ctx->fs_samplers[0];
+   if (!view || !sampler || !view->texture || view->target != PIPE_TEXTURE_2D ||
+       view->texture->target != PIPE_TEXTURE_2D || view->format != rt->format ||
+       view->texture->format != view->format || view->u.tex.first_level ||
+       view->u.tex.last_level || view->swizzle_r != PIPE_SWIZZLE_X ||
+       view->swizzle_g != PIPE_SWIZZLE_Y || view->swizzle_b != PIPE_SWIZZLE_Z ||
+       (view->swizzle_a != PIPE_SWIZZLE_W && util_format_has_alpha(rt->format)) ||
+       sampler->min_img_filter != PIPE_TEX_FILTER_NEAREST ||
+       sampler->mag_img_filter != PIPE_TEX_FILTER_NEAREST ||
+       sampler->compare_mode || sampler->unnormalized_coords || sampler->max_anisotropy > 1)
+      return false;
+
+   for (unsigned i = 0; i < 2; i++) {
+      unsigned length = i ? view->texture->height0 : view->texture->width0;
+      if (!length || constants[4+i] != 1.0f / length ||
+          !(fabsf(constants[i]) <= 65536) || constants[i] != roundf(constants[i]))
+         return false;
+   }
+   box.x += v[0] + (int)constants[0] - origin[0];
+   box.y += v[1] + (int)constants[1] - origin[1];
+   return loong_bpipe_copy_rect(ctx, rt->texture, 0, start[0], start[1], 0,
+                                view->texture, 0, &box);
+}
+
 void
 loong_draw_vbo(struct pipe_context *pctx,
                const struct pipe_draw_info *info, unsigned drawid_offset,
@@ -2450,6 +2603,11 @@ loong_draw_vbo(struct pipe_context *pctx,
     * the sample have to be submitted before this draw's own packets, or the
     * sample would ride the end of this submission and count this draw's
     * fragments into the bracket's start. */
+   if (info && draws && num_draws == 1 && !indirect && !drawid_offset &&
+       loong_rect_draw(ctx, info, draws))
+      return;
+   if (ctx->batch_bpipe && !loong_batch_flush(ctx))
+      return;
    loong_query_flush_pending_begin(ctx);
    /* LOONG_DUMP_FB's framebuffer sequence says which state was set; this says
     * which target each draw actually lands on.  A reference pattern drawn after

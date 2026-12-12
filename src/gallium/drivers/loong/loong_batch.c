@@ -1875,6 +1875,7 @@ loong_batch_fini(struct loong_context *ctx)
 void
 loong_batch_discard(struct loong_context *ctx)
 {
+   ctx->batch_bpipe = false;
    loong_cmd_state_unsync(&ctx->draw_state);
    ctx->batch_dwords = 0;
    ctx->batch_segment_count = 0;
@@ -2254,6 +2255,35 @@ loong_batch_append(struct loong_context *ctx, const uint32_t *ib,
    return true;
 }
 
+/* Keep each complete BPIPE packet in its own aligned IB. */
+bool
+loong_batch_bpipe(struct loong_context *ctx, struct pipe_resource *dst,
+                  struct pipe_resource *src, const uint32_t *packet,
+                  unsigned dwords)
+{
+   if (ctx->lost || ctx->acceptance_unknown || loong_context_failed(ctx) ||
+       dwords + loong_batch_reserve(ctx) > LOONG_BATCH_SEGMENT_DWORDS)
+      return false;
+
+   if (ctx->batch_dwords &&
+       (!ctx->batch_bpipe || ctx->batch_bo_count + 4 > LOONG_BATCH_MAX_BOS ||
+        ctx->batch_resource_count + 2 > LOONG_BATCH_MAX_BOS ||
+        !loong_batch_segment_begin(ctx)) && !loong_batch_flush(ctx))
+      return false;
+
+   if (!loong_batch_ib_begin(ctx) || !loong_batch_add_resource(ctx, dst) ||
+       (src && !loong_batch_add_resource(ctx, src)) ||
+       !loong_batch_add_shader_write(ctx, dst))
+      return false;
+
+   memcpy(loong_batch_ib_base_map(ctx) + ctx->batch_dwords, packet,
+          dwords * sizeof(*packet));
+   ctx->batch_dwords += dwords;
+   ctx->batch_draw_count++;
+   ctx->batch_bpipe = true;
+   return true;
+}
+
 /* Whether a record of @ib_dwords still fits in the buffer being filled.  The
  * caller asks before it builds the record, so a full buffer opens another one
  * (loong_batch_segment_begin) instead of ending the submission. */
@@ -2301,6 +2331,7 @@ loong_batch_segment_begin(struct loong_context *ctx)
    seg->start = ctx->batch_segment_start;
    seg->dwords = used;
    seg->preamble = ctx->batch_segment_preamble;
+   seg->bpipe = ctx->batch_bpipe;
    const uint32_t advanced = align(used + loong_batch_reserve(ctx),
                                    LOONG_BATCH_SEGMENT_DWORDS);
    /* A chunk holds a fixed number of pages.  A submission that would need one
@@ -2336,8 +2367,11 @@ loong_batch_finish_segments(struct loong_context *ctx)
       seg->start = ctx->batch_segment_start;
       seg->dwords = used;
       seg->preamble = ctx->batch_segment_preamble;
+      seg->bpipe = ctx->batch_bpipe;
       ctx->batch_segment_count++;
    }
+   if (ctx->batch_bpipe)
+      return;
    uint32_t *map = loong_batch_ib_base_map(ctx);
    if (!map)
       return;
@@ -2362,6 +2396,8 @@ loong_batch_finish_segments(struct loong_context *ctx)
 static uint32_t
 loong_batch_segment_length(const struct loong_batch_segment *seg)
 {
+   if (seg->bpipe)
+      return seg->dwords;
    return seg->dwords + loong_batch_tail_dwords() -
           (seg->preamble ? LOONG_BORDER_TABLE_PREAMBLE_DWORDS : 0);
 }
@@ -2989,7 +3025,7 @@ loong_batch_submit_current(struct loong_context *ctx, bool wait)
     *
     * Off unless LOONG_IB_TAIL_CHECK is set.
     */
-   if (loong_dbg.check_ib_tail) {
+   if (!ctx->batch_bpipe && loong_dbg.check_ib_tail) {
       const uint32_t *map = loong_batch_ib_base_map(ctx);
       static unsigned reported;
 
@@ -3140,7 +3176,7 @@ loong_batch_submit_current(struct loong_context *ctx, bool wait)
       .ib_size = ibs[0].size,
       .ibs = ibs,
       .ib_count = ctx->batch_segment_count,
-      .ip_type = LOONG_CS_IP_GFX,
+      .ip_type = ctx->batch_bpipe ? LOONG_CS_IP_BPIPE : LOONG_CS_IP_GFX,
       .resources = resources,
       .dependencies = dependency ? &dependency : NULL,
       .dependency_count = dependency ? 1 : 0,
@@ -3560,6 +3596,7 @@ loong_batch_submit_current(struct loong_context *ctx, bool wait)
     * cannot be a delta: nothing in the command processor is known any more
     * (loong_cmd.h, "synced"). */
    loong_cmd_state_unsync(&ctx->draw_state);
+   ctx->batch_bpipe = false;
    ctx->batch_dwords = 0;
    ctx->batch_segment_count = 0;
    ctx->batch_segment_start = 0;

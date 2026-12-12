@@ -78,6 +78,13 @@ void loong_xdma_ib_destroy(struct loong_winsys *ws, struct loong_xdma_ib *ib);
  * a temporary indirect buffer is created and destroyed for this submission.
  * Shared by the Gallium and Vulkan drivers; *error receives the failing errno
  * on false. */
+bool loong_transfer_submit(struct loong_winsys *ws, struct loong_cs_context *cs,
+                           enum loong_cs_ip_type engine, const struct loong_xdma_ib *ib,
+                           const uint32_t *packets, unsigned dwords,
+                           struct loong_bo *const *bos, unsigned bo_count,
+                           uint64_t timeout_ns, int *error,
+                           struct loong_submit_receipt *receipt);
+
 bool loong_xdma_submit(struct loong_winsys *ws, struct loong_cs_context *cs,
                        const struct loong_xdma_ib *ib, const uint32_t *packets,
                        unsigned dwords, struct loong_bo *const *bos,

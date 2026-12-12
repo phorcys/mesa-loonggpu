@@ -33,6 +33,7 @@ struct loong_shader_state {
    struct loong_screen *screen;
    mesa_shader_stage stage;
    nir_shader *nir;
+   enum loong_rect_shader rect;
    struct loong_shader_variant *variants;
    /* Cached per-shader NIR walk results: the draw loop recomputed the
     * varying-IO mask (a full instruction walk) and the dual-source-blend
@@ -685,6 +686,188 @@ loong_emulate_cube_shadow(nir_shader *nir,
                                false);
 }
 
+/* Recognize the complete SSA graph, independently of shader names or hashes.
+ * A single block and a whitelist of operations exclude extra side effects. */
+static bool
+rect_const(nir_def *def, unsigned value)
+{
+   return def->num_components == 1 && def->bit_size == 32 &&
+          nir_def_is_const(def) && nir_scalar_as_uint(nir_get_scalar(def, 0)) == value;
+}
+
+static bool
+rect_op(nir_def *def, nir_op op)
+{
+   nir_scalar s = nir_get_scalar(def, 0);
+   return nir_scalar_is_alu(s) && nir_scalar_as_alu(s)->op == op;
+}
+
+static nir_scalar
+rect_src(nir_def *def, unsigned i)
+{
+   return nir_scalar_chase_alu_src(nir_get_scalar(def, 0), i);
+}
+
+static bool
+rect_component(nir_def *def, unsigned i, nir_def *src, unsigned component)
+{
+   nir_scalar s = rect_src(def, i);
+   return s.def == src && s.comp == component;
+}
+
+static bool
+rect_axis(nir_def *pos, nir_def *uv, nir_def **input, nir_def **ubo,
+          nir_def *id, unsigned axis)
+{
+   nir_def *p = rect_src(pos, axis).def;
+   if (!rect_op(p, nir_op_ffma) ||
+       !rect_component(p, 1, ubo[uv ? 2 : 0], 2 * axis) ||
+       !rect_component(p, 2, ubo[uv ? 2 : 0], 2 * axis + 1))
+      return false;
+
+   if (uv) {
+      nir_def *tex = rect_src(uv, axis).def;
+      if (!rect_component(p, 0, input[0], axis) ||
+          !rect_op(tex, nir_op_fmul) || !rect_component(tex, 1, ubo[1], axis))
+         return false;
+      nir_def *sum = rect_src(tex, 0).def;
+      return rect_op(sum, nir_op_fadd) && rect_component(sum, 0, ubo[0], axis) &&
+             rect_component(sum, 1, input[0], axis);
+   }
+
+   nir_def *corner = rect_src(p, 0).def;
+   if (!rect_op(corner, nir_op_ffma) || !rect_component(corner, 0, input[1], axis) ||
+       !rect_component(corner, 2, input[0], axis))
+      return false;
+   nir_def *bit = rect_src(corner, 1).def;
+   if (!rect_op(bit, nir_op_i2f32))
+      return false;
+   bit = rect_src(bit, 0).def;
+   if (axis) {
+      if (!rect_op(bit, nir_op_ishr) || !rect_const(rect_src(bit, 1).def, 1))
+         return false;
+      bit = rect_src(bit, 0).def;
+   }
+   return rect_op(bit, nir_op_iand) && rect_component(bit, 0, id, 0) &&
+          rect_const(rect_src(bit, 1).def, 1u << axis);
+}
+
+static enum loong_rect_shader
+loong_classify_rect(nir_shader *nir)
+{
+   bool vs = nir->info.stage == MESA_SHADER_VERTEX;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if ((!vs && nir->info.stage != MESA_SHADER_FRAGMENT) ||
+       !impl || !exec_list_is_singular(&impl->body) || nir->xfb_info)
+      return LOONG_RECT_NONE;
+
+   nir_def *input[2] = {0}, *ubo[3] = {0}, *pos = NULL, *uv = NULL;
+   nir_def *id = NULL, *color = NULL, *bary = NULL, *sample = NULL;
+   nir_foreach_instr(instr, nir_start_block(impl)) {
+      if (instr->type == nir_instr_type_load_const)
+         continue;
+      if (instr->type == nir_instr_type_alu) {
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (!vs || alu->def.bit_size != 32 ||
+             (alu->def.num_components != 1 && alu->op != nir_op_vec4))
+            return LOONG_RECT_NONE;
+         continue;
+      }
+      if (instr->type == nir_instr_type_tex) {
+         nir_tex_instr *tex = nir_instr_as_tex(instr);
+         if (vs || sample || !uv || tex->op != nir_texop_tex ||
+             tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array ||
+             tex->is_shadow || tex->texture_index || tex->sampler_index ||
+             tex->num_srcs != 1 || tex->src[0].src_type != nir_tex_src_coord ||
+             tex->src[0].src.ssa != uv || tex->dest_type != nir_type_float32)
+            return LOONG_RECT_NONE;
+         sample = &tex->def;
+         continue;
+      }
+      if (instr->type != nir_instr_type_intrinsic)
+         return LOONG_RECT_NONE;
+      nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+      if (nir_intrinsic_infos[in->intrinsic].has_dest && in->def.bit_size != 32)
+         return LOONG_RECT_NONE;
+      switch (in->intrinsic) {
+      case nir_intrinsic_load_input: {
+         unsigned base = nir_intrinsic_base(in);
+         if (!vs || base > 1 || input[base] || nir_intrinsic_component(in) ||
+             !rect_const(in->src[0].ssa, 0) || nir_intrinsic_dest_type(in) != nir_type_float32 ||
+             nir_intrinsic_io_semantics(in).location != VERT_ATTRIB_GENERIC0 + base)
+            return LOONG_RECT_NONE;
+         input[base] = &in->def;
+         break;
+      }
+      case nir_intrinsic_load_vertex_id:
+         id = &in->def;
+         break;
+      case nir_intrinsic_load_ubo: {
+         if (!nir->info.first_ubo_is_default_ubo || !rect_const(in->src[0].ssa, 0) ||
+             !nir_src_is_const(in->src[1]))
+            return LOONG_RECT_NONE;
+         unsigned off = nir_src_as_uint(in->src[1]);
+         if (off % 16 || off > 32 || ubo[off / 16])
+            return LOONG_RECT_NONE;
+         ubo[off / 16] = &in->def;
+         break;
+      }
+      case nir_intrinsic_load_barycentric_pixel:
+         if (vs || nir_intrinsic_interp_mode(in) != INTERP_MODE_SMOOTH)
+            return LOONG_RECT_NONE;
+         bary = &in->def;
+         break;
+      case nir_intrinsic_load_interpolated_input:
+         if (vs || in->src[0].ssa != bary || !rect_const(in->src[1].ssa, 0) ||
+             nir_intrinsic_component(in) || in->def.num_components != 2 ||
+             nir_intrinsic_io_semantics(in).location != VARYING_SLOT_VAR0)
+            return LOONG_RECT_NONE;
+         uv = &in->def;
+         break;
+      case nir_intrinsic_store_output: {
+         unsigned loc = nir_intrinsic_io_semantics(in).location;
+         if (nir_intrinsic_component(in) || nir_intrinsic_write_mask(in) != 15 ||
+             !rect_const(in->src[1].ssa, 0) || in->src[0].ssa->num_components != 4 ||
+             nir_intrinsic_src_type(in) != nir_type_float32)
+            return LOONG_RECT_NONE;
+         nir_def *value = in->src[0].ssa;
+         if (vs && loc == VARYING_SLOT_POS && !pos)
+            pos = value;
+         else if (vs && loc == VARYING_SLOT_VAR0 && !uv)
+            uv = value;
+         else if (!vs && (loc == FRAG_RESULT_COLOR || loc == FRAG_RESULT_DATA0) && !color)
+            color = value;
+         else
+            return LOONG_RECT_NONE;
+         break;
+      }
+      default:
+         return LOONG_RECT_NONE;
+      }
+   }
+   if (!vs) {
+      if (color && color == sample)
+         return LOONG_RECT_COPY;
+      return color && color == ubo[0] && !sample ? LOONG_RECT_FILL : LOONG_RECT_NONE;
+   }
+   if (!input[0] || !ubo[0] || !pos || !rect_op(pos, nir_op_vec4) ||
+       !rect_const(rect_src(pos, 2).def, 0) || !rect_const(rect_src(pos, 3).def, 0x3f800000) ||
+       (uv ? (!rect_op(uv, nir_op_vec4) || !ubo[1] || !ubo[2] || input[1] || id) :
+             (!input[1] || !id)))
+      return LOONG_RECT_NONE;
+   for (unsigned axis = 0; axis < 2; axis++)
+      if (!rect_axis(pos, uv, input, ubo, id, axis))
+         return LOONG_RECT_NONE;
+   return uv ? LOONG_RECT_COPY : LOONG_RECT_FILL;
+}
+
+enum loong_rect_shader
+loong_rect_shader_pair(const struct loong_shader_state *vs,
+                       const struct loong_shader_state *fs)
+{
+   return vs && fs && vs->rect == fs->rect ? vs->rect : LOONG_RECT_NONE;
+}
+
 static void *
 loong_create_shader_state(struct pipe_context *pctx,
                           const struct pipe_shader_state *cso,
@@ -724,6 +907,7 @@ loong_create_shader_state(struct pipe_context *pctx,
       FREE(shader);
       return NULL;
    }
+   shader->rect = loong_classify_rect(nir);
    return shader;
 }
 

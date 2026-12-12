@@ -30,6 +30,7 @@ struct loonggpu_submit {
    pthread_mutex_t lock;
    pthread_cond_t changed;
    pthread_t observer, reaper;
+   atomic_uint_fast64_t scans;
    bool stop;
    struct loonggpu_job *pending, *retained;
    struct loonggpu_job *retire_head, **retire_tail;
@@ -180,6 +181,7 @@ static void *observe_jobs(void *arg)
          pthread_mutex_unlock(&submit->lock);
          break;
       }
+      atomic_fetch_add_explicit(&submit->scans, 1, memory_order_relaxed);
       struct loonggpu_job **link = &submit->pending;
       while (*link) {
          struct loonggpu_job *job = *link;
@@ -252,6 +254,7 @@ struct loonggpu_submit *loonggpu_submit_create(struct loonggpu_winsys *ws)
    if (!submit) return NULL;
    submit->ws = ws;
    submit->fd = loonggpu_winsys_fd(ws);
+   atomic_init(&submit->scans, 0);
    submit->event = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
    if (submit->event < 0) goto free_submit;
    if (pthread_mutex_init(&submit->lock, NULL)) goto close_event;
@@ -312,12 +315,14 @@ void loonggpu_submit_destroy(struct loonggpu_submit *submit)
 }
 
 static void job_enqueue(struct loonggpu_submit *submit, struct loonggpu_job *job,
-                        struct loonggpu_job **out)
+                        uint_fast64_t scans, struct loonggpu_job **out)
 {
    atomic_fetch_add_explicit(&job->references, 1, memory_order_relaxed);
    pthread_mutex_lock(&submit->lock);
-   /* A notification may arrive before publication. The explicit wake below
-    * makes that race harmless, without post-admission allocation. */
+   /* Only a scan between registration and publication could have consumed
+    * this job's notification without seeing it. A reader still waiting
+    * for this lock will see the job on its normal scan. */
+   bool rescan = scans != atomic_load_explicit(&submit->scans, memory_order_relaxed);
    if (submit->stop) {
       int error = loonggpu_winsys_error(submit->ws);
       /* Submission service already stopped: no completion will be observed,
@@ -331,7 +336,8 @@ static void job_enqueue(struct loonggpu_submit *submit, struct loonggpu_job *job
    }
    pthread_mutex_unlock(&submit->lock);
    *out = job;
-   submit_wake(submit);
+   if (rescan)
+      submit_wake(submit);
 }
 
 /* The advertised limit applies to exact descriptors, never a lossy fence merge.
@@ -581,6 +587,7 @@ static int winsys_submit(struct loonggpu_winsys *ws, uint32_t queue,
       if (ret) goto destroy_sync;
    }
    /* All essential ownership and completion records precede kernel admission. */
+   uint_fast64_t scans = atomic_load_explicit(&submit->scans, memory_order_relaxed);
    ret = loonggpu_drm_syncobj_eventfd(submit->fd, job->done, submit->event);
    if (ret) goto destroy_sync;
    /* Canonical external BOs cannot outnumber the captured input views. */
@@ -645,7 +652,7 @@ static int winsys_submit(struct loonggpu_winsys *ws, uint32_t queue,
    input_list_finish(&input_list);
    if (!internal_join)
       loonggpu_winsys_policy_commit(ws, policy);
-   job_enqueue(submit, job, out);
+   job_enqueue(submit, job, scans, out);
    return 0;
 destroy_sync:
    /* Once any join is accepted, do not report a recoverable rejection for
@@ -757,6 +764,7 @@ int loonggpu_winsys_bind_batch_submit(struct loonggpu_winsys *ws,
    if (ret) goto reject_bind;
    ret = loonggpu_winsys_resources_wait_published(job->resources);
    if (ret) goto reject_bind;
+   uint_fast64_t scans = atomic_load_explicit(&submit->scans, memory_order_relaxed);
    ret = loonggpu_drm_syncobj_eventfd(submit->fd, job->done, submit->event);
    if (ret) goto reject_bind;
    ret = loonggpu_drm_syncs_validate(merged_inputs, merged_count,
@@ -800,7 +808,7 @@ int loonggpu_winsys_bind_batch_submit(struct loonggpu_winsys *ws,
    free(ops);
    loonggpu_winsys_completion_resolve(ws, job->completion, 0);
    input_list_finish(&input_list);
-   job_enqueue(submit, job, out);
+   job_enqueue(submit, job, scans, out);
    return 0;
 destroy_sync:
    input_list_finish(&input_list);

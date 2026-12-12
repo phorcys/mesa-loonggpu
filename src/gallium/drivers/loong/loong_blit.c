@@ -580,6 +580,9 @@ loong_resource_copy_region(struct pipe_context *pctx,
       loong_buffer_copy_region(pctx, dst, dstx, src, src_box);
       return;
    }
+   if (loong_bpipe_copy_rect(loong_context(pctx), dst, dst_level, dstx, dsty,
+                             dstz, src, src_level, src_box))
+      return;
    if (loong_cpu_copy_supported(dst, dst_level, dstx, dsty, dstz, src,
                                 src_level, src_box) &&
        loong_cpu_copy_region(pctx, dst, dst_level, dstx, dsty, dstz, src,
@@ -1699,6 +1702,18 @@ loong_blit_inner(struct pipe_context *pctx, const struct pipe_blit_info *info)
    }
    if (info && info->render_condition_enable &&
        !loong_render_condition_active(pctx))
+      return;
+   if (info && info->src.resource && info->dst.resource &&
+       info->src.format == info->src.resource->format &&
+       info->dst.format == info->dst.resource->format &&
+       !info->alpha_blend && !info->scissor_enable && !info->swizzle_enable &&
+       !info->num_window_rectangles && info->mask == PIPE_MASK_RGBA &&
+       info->filter == PIPE_TEX_FILTER_NEAREST &&
+       info->src.box.width == info->dst.box.width &&
+       info->src.box.height == info->dst.box.height && info->dst.box.depth == 1 &&
+       loong_bpipe_copy_rect(ctx, info->dst.resource, info->dst.level,
+                             info->dst.box.x, info->dst.box.y, info->dst.box.z,
+                             info->src.resource, info->src.level, &info->src.box))
       return;
    if (loong_compressed_blit(pctx, info))
       return;

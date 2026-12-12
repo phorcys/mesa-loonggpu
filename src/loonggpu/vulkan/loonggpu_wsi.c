@@ -79,7 +79,7 @@ loonggpu_wsi_init(struct loonggpu_physical_device *pdev)
    pdev->wsi.force_bgra8_unorm_first = true;
    pdev->wsi.can_present_on_device = loonggpu_wsi_can_present;
    /* Mixed window and local presents share one ordered wait submission. */
-   pdev->wsi.disable_unordered_submits = true;
+   pdev->wsi.order_present_without_waits = true;
    pdev->vk.wsi_device = &pdev->wsi;
    return VK_SUCCESS;
 }
