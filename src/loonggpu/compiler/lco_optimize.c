@@ -147,9 +147,9 @@ lco_optimize_program(struct lco_program *program)
    const bool fixpoint = lco_flag_value(LCO_FLAG_OPTIMIZE_FIXPOINT) != NULL;
 
    /* The opt-in fixpoint runs the pass group until the program stops
-    * changing, capped at 64 rounds.  The default path runs exactly one
-    * round. */
-   const unsigned max_rounds = fixpoint ? 64 : 1;
+    * changing, capped at 64 rounds. The default path allows one follow-up
+    * round to catch expressions exposed by copy propagation and DCE. */
+   const unsigned max_rounds = fixpoint ? 64 : 2;
    /* LCO_TIME_STAGES prints one line per pass; this breaks the optimizer's
     * line down so a slow sub-pass can be attributed. */
    const bool time_sub = lco_debug_enabled(LCO_DEBUG_TIME);
@@ -251,13 +251,13 @@ lco_optimize_program(struct lco_program *program)
       }
       lco_program_invalidate_live_ranges(program);
       lco_stats_phase(program, "optimizer-round", round + 1, false, LCO_SUCCESS);
-      if (!fixpoint)
-         return LCO_SUCCESS;
       const uint64_t current = program_fingerprint(program);
       if (round && current == previous)
          return LCO_SUCCESS;
       previous = current;
    }
+   if (!fixpoint)
+      return LCO_SUCCESS;
    program->failure = LCO_FAILURE_OPTIMIZE_FIXPOINT;
    return LCO_ERROR_INVALID_IR;
 }

@@ -2286,7 +2286,7 @@ test_optimizer_rounds(void)
       unsigned xors = 0;
       for (size_t i = 0; i < b.block->instruction_count; ++i)
          xors += b.block->instructions[i]->opcode == LCO_OPCODE_V_XOR_IMM_B32;
-      expect(xors == (fixpoint ? 1 : 2), "the second round shares the exposed expression");
+      expect(xors == 1, "the second round shares the exposed expression");
       struct lco_eval state;
       lco_eval_init(&state, 0);
       for (unsigned lane = 0; lane < LCO_EVAL_LANES; ++lane)
