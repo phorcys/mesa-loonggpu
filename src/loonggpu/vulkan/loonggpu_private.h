@@ -929,6 +929,12 @@ struct loonggpu_cmd_buffer {
     * clears and uploads between scopes without modifying these snapshots. */
    bool rendering_active;
    bool rendering_suspending;
+   /* Record boundaries around discardable load-op clears. */
+   struct {
+      bool eligible;
+      struct loonggpu_recorded_command *before, *after;
+      uint32_t draws_before, transfers_before, transfers_after;
+   } load_clears;
    bool inherits_rendering;
    bool inherits_render_pass;
    uint32_t inherited_subpass;
@@ -1489,6 +1495,7 @@ struct loonggpu_image_view {
    /* Driver pointer to the same image as vk.image; no additional ownership. */
    struct loonggpu_image *image;
    bool block_texel;
+   bool packed_depth_clear;
    VkImageView plane_views[3];
 };
 
@@ -1516,6 +1523,9 @@ loonggpu_color_view_offset(const struct loonggpu_image_view *view, unsigned laye
 static inline bool
 loonggpu_color_view_tiled(const struct loonggpu_image_view *view)
 {
+   /* Even a single-level depth attachment uses Morton tiles. */
+   if (view->packed_depth_clear)
+      return true;
    return view->block_texel ? loonggpu_raw_blocks_tiled(view->image) :
                              loonggpu_color_layout_tiled(view->image);
 }
@@ -1581,7 +1591,7 @@ VkResult loonggpu_device_check_status(struct vk_device *vk);
 /* One compiled depth/stencil clear pipeline per attachment format and sample
  * count.  A clear is recorded many times per frame, so the pipeline (and the
  * program behind it) is built once per device instead of once per clear. */
-#define LOONGGPU_DEPTH_CLEAR_PIPELINES 8
+#define LOONGGPU_DEPTH_CLEAR_PIPELINES 9
 struct loonggpu_depth_clear_pipeline {
    VkFormat format;
    VkSampleCountFlagBits samples;

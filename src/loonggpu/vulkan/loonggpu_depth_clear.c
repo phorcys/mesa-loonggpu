@@ -27,6 +27,7 @@
 #include "vk_alloc.h"
 #include "vk_format.h"
 #include "vk_pipeline_cache.h"
+#include "util/u_pack_color.h"
 
 /* Views live until the recording is reset, like the resolve views: the
  * recorded draw addresses the surface through them. */
@@ -120,30 +121,28 @@ create_depth_clear_pipeline(struct loonggpu_device *device, VkFormat format,
 
    if (result != VK_SUCCESS)
       goto out;
-   shader.codeSize = sizeof(depth_clear_fs);
-   shader.pCode = depth_clear_fs;
+   const bool packed = format == VK_FORMAT_R8G8B8A8_UNORM;
+   shader.codeSize = packed ? sizeof(packed_clear_fs) : sizeof(depth_clear_fs);
+   shader.pCode = packed ? packed_clear_fs : depth_clear_fs;
    result = loonggpu_CreateShaderModule(dev, &shader, NULL, &fs);
    if (result != VK_SUCCESS)
       goto out;
 
-   /* The pipeline needs the attachment format for its depth/stencil state,
-    * but the recorded draw supplies the per-clear state itself, so a render
-    * pass with no colour attachment and a single depth/stencil attachment is
-    * enough and avoids depending on dynamic rendering being enabled. */
+   const VkImageLayout layout = packed ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL :
+                                         VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
    const VkAttachmentDescription attachment = {
       .format = format, .samples = samples,
       .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
       .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
       .stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE,
-      .initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-      .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      .initialLayout = layout, .finalLayout = layout,
    };
-   const VkAttachmentReference depth_reference = {
-      0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-   };
+   const VkAttachmentReference ref = {0, layout};
    const VkSubpassDescription subpass = {
       .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
-      .pDepthStencilAttachment = &depth_reference,
+      .pDepthStencilAttachment = packed ? NULL : &ref,
+      .colorAttachmentCount = packed,
+      .pColorAttachments = packed ? &ref : NULL,
    };
    const VkRenderPassCreateInfo pass_info = {
       .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
@@ -197,8 +196,10 @@ create_depth_clear_pipeline(struct loonggpu_device *device, VkFormat format,
       .depthCompareOp = VK_COMPARE_OP_ALWAYS,
       .stencilTestEnable = VK_TRUE, .front = stencil, .back = stencil,
    };
+   const VkPipelineColorBlendAttachmentState rt = {.colorWriteMask = 0xf};
    const VkPipelineColorBlendStateCreateInfo blend = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+      .attachmentCount = packed, .pAttachments = packed ? &rt : NULL,
    };
    const VkDynamicState states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
    const VkPipelineDynamicStateCreateInfo dynamic = {
@@ -210,7 +211,7 @@ create_depth_clear_pipeline(struct loonggpu_device *device, VkFormat format,
       .stageCount = ARRAY_SIZE(stages), .pStages = stages,
       .pVertexInputState = &vertex, .pInputAssemblyState = &assembly,
       .pViewportState = &viewport, .pRasterizationState = &raster,
-      .pMultisampleState = &multisample, .pDepthStencilState = &depth_stencil,
+      .pMultisampleState = &multisample, .pDepthStencilState = packed ? NULL : &depth_stencil,
       .pColorBlendState = &blend, .pDynamicState = &dynamic,
       .layout = device->depth_clear_layout, .renderPass = pass, .subpass = 0,
    };
@@ -251,8 +252,10 @@ loonggpu_depth_clear_pipeline(struct loonggpu_device *device, VkFormat format,
    VkDevice dev = vk_device_to_handle(&device->vk);
    VkResult result = VK_SUCCESS;
    if (!device->depth_clear_layout) {
+      const VkPushConstantRange range = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4 * sizeof(float)};
       const VkPipelineLayoutCreateInfo layout_info = {
          .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .pushConstantRangeCount = 1, .pPushConstantRanges = &range,
       };
       result = loonggpu_CreatePipelineLayout(dev, &layout_info, NULL,
                                              &device->depth_clear_layout);
@@ -292,6 +295,28 @@ record_depth_clear_draw(struct loonggpu_cmd_buffer *cmd, VkImageView view, uint3
 
    VK_FROM_HANDLE(loonggpu_image_view, depth_view, view);
    VK_FROM_HANDLE(loonggpu_pipeline, recorded_pipeline, pipeline);
+   if (depth_view->packed_depth_clear) {
+      struct loonggpu_recorded_draw *draw = &cmd->draws[cmd->draw_count++];
+      *draw = (struct loonggpu_recorded_draw){
+         .pipeline = recorded_pipeline, .topology = recorded_pipeline->topology,
+         .colors = {depth_view}, .color_count = 1,
+         .color_write_mask = {0xf}, .color_layouts = {VK_IMAGE_LAYOUT_GENERAL},
+         .internal_draw = true, .clear_draw = conditional,
+         .layer = layer, .layer_count = 1,
+         .render_area = rect, .scissor = rect,
+         .viewport = {rect.offset.x, rect.offset.y, rect.extent.width, rect.extent.height, 0, 1},
+         .vertex_count = 3, .instance_count = 1, .line_width = 1.0f,
+         .fill_mode = LG200_FILL_MODE_FILL,
+      };
+      const uint32_t word = util_pack_z_stencil(PIPE_FORMAT_S8_UINT_Z24_UNORM,
+                                                 value.depth, value.stencil);
+      float rgba[4];
+      for (unsigned i = 0; i < 4; i++)
+         rgba[i] = ubyte_to_float((word >> (8 * i)) & 0xff);
+      memcpy(draw->push[LOONGGPU_PUSH_FRAGMENT].data, rgba, sizeof(rgba));
+      draw->push[LOONGGPU_PUSH_FRAGMENT].size = sizeof(rgba);
+      return true;
+   }
    const bool writes_depth = aspects & VK_IMAGE_ASPECT_DEPTH_BIT;
    const bool writes_stencil = aspects & VK_IMAGE_ASPECT_STENCIL_BIT;
    struct vk_stencil_test_face_state face = {
@@ -328,10 +353,10 @@ record_depth_clear_draw(struct loonggpu_cmd_buffer *cmd, VkImageView view, uint3
       .vertex_count = 3, .instance_count = 1, .line_width = 1.0f,
       .fill_mode = LG200_FILL_MODE_FILL,
       .depth_clamp_enable = true,
-      /* A depth clear writes depth and holds stencil; a stencil clear holds
-       * depth and writes stencil.  ALWAYS on both tests keeps the fragment
-       * alive without making the held aspect's result depend on its bytes. */
-      .depth_test_enable = true,
+      /* HW-observed on LG200: a 4x D24S8 stencil-only draw with ALWAYS and writes disabled
+       * zeroed the depth of every covered sample. Bypass that test. */
+      .depth_test_enable = writes_depth ||
+                           depth_view->image->vk.samples == VK_SAMPLE_COUNT_1_BIT,
       .depth_write_enable = writes_depth,
       .depth_compare_op = VK_COMPARE_OP_ALWAYS,
       .stencil_test_enable = has_stencil,
@@ -383,10 +408,10 @@ loonggpu_cmd_try_depth_stencil_clear_gpu(struct loonggpu_cmd_buffer *cmd,
    if (!((image->vk.usage | image->vk.stencil_usage) &
          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
       return false;
-   /* Multisampled surfaces stay on the host fill: the transfer path refuses to
-    * read a 4x depth surface back, so the draw cannot be shown bitexact and an
-    * unverified multisample clear is not worth the speed. */
-   if (image->vk.samples != VK_SAMPLE_COUNT_1_BIT)
+   if (image->vk.samples != VK_SAMPLE_COUNT_1_BIT &&
+       !(image->vk.samples == VK_SAMPLE_COUNT_4_BIT && image->vk.array_layers == 1 &&
+         (image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT ||
+          image->vk.format == VK_FORMAT_D32_SFLOAT)))
       return false;
 
    if (!loonggpu_format_depth_info(image->vk.format, &(uint8_t){0}, &(uint32_t){0}))
@@ -413,13 +438,25 @@ loonggpu_cmd_try_depth_stencil_clear_gpu(struct loonggpu_cmd_buffer *cmd,
 
    struct loonggpu_device *device =
       container_of(cmd->vk.base.device, struct loonggpu_device, vk);
-   /* A whole-level clear of every aspect of one layer is already a single
-    * 2D-ring packet; recording a draw for it would make that shape slower. */
-   if (loonggpu_transfer_depth_fill_supported(device, image, aspects, level,
+   /* At one megapixel and above the depth unit also wins when the next
+    * draw consumes the clear. Keep smaller whole levels on the 2D ring. */
+   const bool large_d32 = image->vk.format == VK_FORMAT_D32_SFLOAT &&
+                          image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
+                          (uint64_t)width * height >= 1024 * 1024;
+   const bool packed = image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT &&
+                       aspects == supported && image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
+                       image->vk.tiling == VK_IMAGE_TILING_OPTIMAL &&
+                       image->vk.mip_levels == 1 && image->vk.array_layers == 1 &&
+                       image->row_pitch && image->row_pitch / 4 < (1u << 14) &&
+                       util_is_power_of_two_nonzero(image->row_pitch) &&
+                       (uint64_t)width * height >= 1024 * 1024;
+   if (!large_d32 && !packed &&
+       loonggpu_transfer_depth_fill_supported(device, image, aspects, level,
                                               x, y, width, height))
       return false;
 
-   VkPipeline pipeline = loonggpu_depth_clear_pipeline(device, image->vk.format,
+   const VkFormat format = packed ? VK_FORMAT_R8G8B8A8_UNORM : image->vk.format;
+   VkPipeline pipeline = loonggpu_depth_clear_pipeline(device, format,
                                                        image->vk.samples);
    if (!pipeline)
       return false;
@@ -428,12 +465,39 @@ loonggpu_cmd_try_depth_stencil_clear_gpu(struct loonggpu_cmd_buffer *cmd,
    const VkRect2D rect = {
       .offset = {(int32_t)x, (int32_t)y}, .extent = {width, height},
    };
+   /* A consecutive full D32 clear only changes the collapsed viewport.
+    * Require this exact internal pipeline and no newer transfer or node. */
+   const struct loonggpu_recorded_command *tail = cmd->commands_tail;
+   if (large_d32 && !conditional && !cmd->rendering_active && layer_count == 1 &&
+       !x && !y && width == extent.width && height == extent.height &&
+       tail && tail->kind == LOONGGPU_RECORDED_DRAW &&
+       tail->transfers_before == cmd->transfer_count) {
+      struct loonggpu_recorded_draw *prev = &cmd->draws[tail->draw_index];
+      if (prev->internal_draw && !prev->clear_draw && prev->depth &&
+          prev->pipeline == loonggpu_pipeline_from_handle(pipeline) &&
+          prev->depth->image == image && prev->depth->vk.base_mip_level == level &&
+          prev->depth->vk.base_array_layer + prev->layer == base_layer &&
+          prev->depth_write_enable && prev->layer_count == 1 &&
+          !prev->scissor.offset.x && !prev->scissor.offset.y &&
+          prev->scissor.extent.width == width && prev->scissor.extent.height == height) {
+         prev->viewport.minDepth = prev->viewport.maxDepth = value.depth;
+         return true;
+      }
+   }
    VkImageView view = VK_NULL_HANDLE;
    VkResult result = create_depth_clear_view(cmd->vk.base.device, cmd, image, supported,
                                              level, base_layer, layer_count, &view);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return true;
+   }
+   if (packed) {
+      /* Private render target only. Retain the original image's tile-2
+       * addressing, ownership and allocation for the lifetime of the draw. */
+      VK_FROM_HANDLE(loonggpu_image_view, rt, view);
+      rt->packed_depth_clear = true;
+      rt->vk.format = format;
+      rt->vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
    }
    for (uint32_t layer = 0; layer < layer_count; layer++) {
       if (!record_depth_clear_draw(cmd, view, layer, rect, value, aspects, pipeline,

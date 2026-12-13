@@ -7,12 +7,13 @@
 #define LOONGGPU_TEST_MAPPED_MEMORY
 #include "test_loonggpu_cpu_access.c"
 
-static VkImage depth_image(VkDevice dev, VkDeviceMemory memory, uint32_t layers)
+static VkImage depth_image(VkDevice dev, VkDeviceMemory memory, uint32_t layers,
+                           VkSampleCountFlagBits samples)
 {
    VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
       .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_D24_UNORM_S8_UINT,
       .extent = {8, 8, 1}, .mipLevels = 1, .arrayLayers = layers,
-      .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .samples = samples, .tiling = VK_IMAGE_TILING_OPTIMAL,
       .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
                VK_IMAGE_USAGE_TRANSFER_DST_BIT};
    VkImage image;
@@ -63,6 +64,9 @@ static void run_clear(struct runtime_fixture *f, VkCommandPool pool,
    }
    if (check->draws) {
       const struct loonggpu_recorded_draw *depth_draw = &cmd->draws[0];
+      if (depth_draw->depth->image->vk.samples == VK_SAMPLE_COUNT_4_BIT)
+         assert(depth_draw->depth_test_enable ==
+                !!(check->aspects & VK_IMAGE_ASPECT_DEPTH_BIT));
       if (!(check->aspects & VK_IMAGE_ASPECT_STENCIL_BIT)) {
          assert(depth_draw->depth_write_enable);
          assert(depth_draw->stencil_front.write_mask == 0);
@@ -190,6 +194,117 @@ static void conditional_clear(struct runtime_fixture *f, VkImage image)
    loonggpu_FreeMemory(dev, fill_mem, NULL);
 }
 
+static void
+test_clear_elision(struct runtime_fixture *f, VkCommandPool pool, VkImage packed)
+{
+   VkDevice dev = loonggpu_device_to_handle(f->device);
+   VkCommandBufferAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool, .commandBufferCount = 1};
+   VkCommandBuffer cb;
+   assert(f->device->vk.dispatch_table.AllocateCommandBuffers(dev, &ai, &cb) == VK_SUCCESS);
+   VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+   assert(loonggpu_BeginCommandBuffer(cb, &begin) == VK_SUCCESS);
+   struct loonggpu_cmd_buffer *cmd = loonggpu_cmd_buffer_from_handle(cb);
+   VkImageSubresourceRange range = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+   VkClearDepthStencilValue value = {.depth = 0.25f};
+   setenv("LOONVK_DEPTH_CLEAR_GPU", "0", 1);
+   loonggpu_CmdClearDepthStencilImage(cb, packed, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
+   value.depth = 1.0f;
+   loonggpu_CmdClearDepthStencilImage(cb, packed, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
+   assert(cmd->transfer_count == 1 && cmd->transfers[0].fill_words[0] == 0xffffff00u);
+   range.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+   loonggpu_CmdClearDepthStencilImage(cb, packed, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
+   assert(cmd->transfer_count == 2);
+   VkDependencyInfo dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+   loonggpu_CmdPipelineBarrier2(cb, &dep);
+   loonggpu_CmdClearDepthStencilImage(cb, packed, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
+   assert(cmd->transfer_count == 3);
+
+   setenv("LOONVK_DEPTH_CLEAR_GPU", "1", 1);
+   VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_D32_SFLOAT,
+      .extent = {1024, 1024, 1}, .mipLevels = 1, .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+   VkDeviceMemory mem;
+   assert(allocate(f, 4194304, 1, 0, 0, -1, NULL, &mem) == VK_SUCCESS);
+   VkImage image;
+   assert(loonggpu_CreateImage(dev, &ci, NULL, &image) == VK_SUCCESS);
+   assert(loonggpu_BindImageMemory(dev, image, mem, 0) == VK_SUCCESS);
+   range.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+   loonggpu_CmdClearDepthStencilImage(cb, image, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
+   value.depth = 0.75f;
+   loonggpu_CmdClearDepthStencilImage(cb, image, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
+   assert(cmd->draw_count == 1 && cmd->draws[0].viewport.minDepth == 0.75f);
+   loonggpu_CmdPipelineBarrier2(cb, &dep);
+   loonggpu_CmdClearDepthStencilImage(cb, image, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
+   assert(cmd->draw_count == 2);
+   VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = ci.format,
+      .subresourceRange = range};
+   VkImageView view;
+   assert(loonggpu_CreateImageView(dev, &vi, NULL, &view) == VK_SUCCESS);
+   VkRenderingAttachmentInfo depth = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE};
+   VkRenderingInfo info = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea.extent = {1024, 1024}, .layerCount = 1, .pDepthAttachment = &depth};
+   struct loonggpu_recorded_command *tail = cmd->commands_tail;
+   loonggpu_CmdBeginRendering(cb, &info);
+   assert(cmd->draw_count == 3);
+   loonggpu_CmdEndRendering(cb);
+   assert(cmd->draw_count == 2 && cmd->commands_tail == tail && !tail->next);
+   depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+   loonggpu_CmdBeginRendering(cb, &info);
+   loonggpu_CmdEndRendering(cb);
+   assert(cmd->draw_count == 3 && tail->next);
+   assert(loonggpu_EndCommandBuffer(cb) == VK_SUCCESS);
+   VkFence fence = runtime_fence(f);
+   const VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1, .pCommandBuffers = &cb};
+   assert(loonggpu_QueueSubmit(loonggpu_queue_to_handle(&f->queues[0]),
+                              1, &submit, fence) == VK_SUCCESS);
+   assert(loonggpu_WaitForFences(dev, 1, &fence, true, 3000000000) == VK_SUCCESS);
+   loonggpu_DestroyFence(dev, fence, NULL);
+   /* Begin implicitly resets the executable recording, including the last
+    * draw considered for consecutive clear elimination. */
+   assert(loonggpu_BeginCommandBuffer(cb, &begin) == VK_SUCCESS);
+   assert(!cmd->commands && !cmd->commands_tail && !cmd->draw_count &&
+          !cmd->transfer_count);
+   value.depth = 0.125f;
+   loonggpu_CmdClearDepthStencilImage(cb, image, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
+   assert(cmd->draw_count == 1 && cmd->commands && cmd->commands_tail == cmd->commands &&
+          cmd->draws[0].viewport.minDepth == value.depth);
+   ci.format = VK_FORMAT_D24_UNORM_S8_UINT;
+   VkImage packed_large;
+   assert(loonggpu_CreateImage(dev, &ci, NULL, &packed_large) == VK_SUCCESS);
+   assert(loonggpu_BindImageMemory(dev, packed_large, mem, 0) == VK_SUCCESS);
+   range.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+   value = (VkClearDepthStencilValue){0.5f, 0x15a};
+   loonggpu_CmdClearDepthStencilImage(cb, packed_large, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
+   assert(cmd->draw_count == 2 && !cmd->transfer_count);
+   const struct loonggpu_recorded_draw *draw = &cmd->draws[1];
+   assert(draw->internal_draw && !draw->depth && draw->color_count == 1 &&
+          draw->colors[0]->image == loonggpu_image_from_handle(packed_large) &&
+          draw->colors[0]->vk.format == VK_FORMAT_R8G8B8A8_UNORM &&
+          loonggpu_color_view_tiled(draw->colors[0]) && draw->color_write_mask[0] == 15);
+   float channels[4];
+   assert(draw->push[LOONGGPU_PUSH_FRAGMENT].size == sizeof(channels));
+   memcpy(channels, draw->push[LOONGGPU_PUSH_FRAGMENT].data, sizeof(channels));
+   assert(lrintf(channels[0] * 255) == 0x5a && !channels[1] && !channels[2] &&
+          lrintf(channels[3] * 255) == 0x80);
+   range.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+   loonggpu_CmdClearDepthStencilImage(cb, packed_large, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
+   assert(cmd->draw_count == 3 && cmd->draws[2].depth && !cmd->draws[2].color_count);
+   assert(loonggpu_EndCommandBuffer(cb) == VK_SUCCESS);
+   f->device->vk.dispatch_table.FreeCommandBuffers(dev, pool, 1, &cb);
+   loonggpu_DestroyImage(dev, packed_large, NULL);
+   loonggpu_DestroyImageView(dev, view, NULL);
+   loonggpu_DestroyImage(dev, image, NULL);
+   loonggpu_FreeMemory(dev, mem, NULL);
+   puts("PASS adjacent clears, barrier, packed aspects and empty rendering scopes");
+}
+
 int main(void)
 {
    alarm(45); setbuf(stdout, NULL);
@@ -207,14 +322,21 @@ int main(void)
    VkDeviceMemory one_mem, two_mem;
    assert(allocate(&f, 16384, 1, 0, 0, -1, NULL, &one_mem) == VK_SUCCESS);
    assert(allocate(&f, 16384, 1, 0, 0, -1, NULL, &two_mem) == VK_SUCCESS);
-   VkImage one = depth_image(dev, one_mem, 1);
-   VkImage two = depth_image(dev, two_mem, 2);
+   VkImage one = depth_image(dev, one_mem, 1, VK_SAMPLE_COUNT_1_BIT);
+   VkImage two = depth_image(dev, two_mem, 2, VK_SAMPLE_COUNT_1_BIT);
+   VkDeviceMemory ms_mem;
+   assert(allocate(&f, 16384, 1, 0, 0, -1, NULL, &ms_mem) == VK_SUCCESS);
+   VkImage ms = depth_image(dev, ms_mem, 1, VK_SAMPLE_COUNT_4_BIT);
    VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
       .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT};
    VkCommandPool pool;
    assert(f.device->vk.dispatch_table.CreateCommandPool(dev, &pci, NULL, &pool) == VK_SUCCESS);
 
    const struct clear_check checks[] = {
+      {"4x depth", ms, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, true, 1, 0},
+      {"4x stencil", ms, VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, true, 1, 0},
+      {"4x both", ms, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+       0, 1, true, 1, 0},
       {"knob off, depth aspect", one, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, false, 0, 1},
       {"knob on, depth aspect", one, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, true, 1, 0},
       {"knob on, stencil aspect", one, VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, true, 1, 0},
@@ -229,11 +351,14 @@ int main(void)
    for (unsigned i = 0; i < ARRAY_SIZE(checks); i++)
       run_clear(&f, pool, &checks[i]);
    conditional_clear(&f, one);
+   test_clear_elision(&f, pool, one);
    bind_accepted_hook = NULL;
 
    f.device->vk.dispatch_table.DestroyCommandPool(dev, pool, NULL);
    loonggpu_DestroyImage(dev, one, NULL);
    loonggpu_DestroyImage(dev, two, NULL);
+   loonggpu_DestroyImage(dev, ms, NULL);
+   loonggpu_FreeMemory(dev, ms_mem, NULL);
    loonggpu_FreeMemory(dev, one_mem, NULL);
    loonggpu_FreeMemory(dev, two_mem, NULL);
    memory_finish(&f, before);

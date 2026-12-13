@@ -1453,6 +1453,11 @@ loonggpu_CmdBeginRendering(VkCommandBuffer _buffer,
    buffer->render_layer_count = pRenderingInfo->layerCount;
    buffer->render_view_mask = pRenderingInfo->viewMask;
    buffer->color_attachment_count = 0;
+   buffer->load_clears.eligible = !resuming && !buffer->rendering_suspending &&
+      buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   buffer->load_clears.before = buffer->commands_tail;
+   buffer->load_clears.draws_before = buffer->draw_count;
+   buffer->load_clears.transfers_before = buffer->transfer_count;
 
    for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount && i < 8; i++) {
       const VkRenderingAttachmentInfo *attachment =
@@ -1480,6 +1485,9 @@ loonggpu_CmdBeginRendering(VkCommandBuffer _buffer,
       if (resuming || attachment->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR || !view)
          continue;
 
+      if (attachment->storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE ||
+          attachment->resolveMode != VK_RESOLVE_MODE_NONE)
+         buffer->load_clears.eligible = false;
       image = view->image;
 
       /*
@@ -1531,6 +1539,9 @@ loonggpu_CmdBeginRendering(VkCommandBuffer _buffer,
          buffer->depth_stencil_resolves[i].mode = attachment->resolveMode;
       }
       if (attachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+         if (attachment->storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE ||
+             attachment->resolveMode != VK_RESOLVE_MODE_NONE)
+            buffer->load_clears.eligible = false;
          clear_aspects |= aspect;
          if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT)
             clear.depth = attachment->clearValue.depthStencil.depth;
@@ -1542,8 +1553,11 @@ loonggpu_CmdBeginRendering(VkCommandBuffer _buffer,
    }
 
    struct loonggpu_image_view *view = buffer->depth_attachment;
-   if (resuming || !clear_aspects)
+   if (resuming || !clear_aspects) {
+      buffer->load_clears.after = buffer->commands_tail;
+      buffer->load_clears.transfers_after = buffer->transfer_count;
       return;
+   }
 
    /* Clearing both packed aspects together lets the transfer path fill a
     * whole depth surface without preserving any bytes from the old one; the
@@ -1568,6 +1582,8 @@ loonggpu_CmdBeginRendering(VkCommandBuffer _buffer,
              clear_aspects | discard_aspects, clear))
          buffer->draw_conflict = true;
    }
+   buffer->load_clears.after = buffer->commands_tail;
+   buffer->load_clears.transfers_after = buffer->transfer_count;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1575,6 +1591,23 @@ loonggpu_CmdEndRendering(VkCommandBuffer _buffer)
 {
    VK_FROM_HANDLE(loonggpu_cmd_buffer, buffer, _buffer);
 
+   /* With no intervening command, the only writes here are the initial
+    * clears. Their views remain owned by the command buffer until reset. */
+   if (buffer->load_clears.eligible &&
+       buffer->commands_tail == buffer->load_clears.after &&
+       buffer->transfer_count == buffer->load_clears.transfers_after) {
+      struct loonggpu_recorded_command *tail = buffer->load_clears.before;
+      struct loonggpu_recorded_command **link = tail ? &tail->next : &buffer->commands;
+      while (*link) {
+         struct loonggpu_recorded_command *record = *link;
+         *link = record->next;
+         vk_free(&buffer->vk.pool->alloc, record);
+      }
+      buffer->commands_tail = tail;
+      buffer->draw_count = buffer->load_clears.draws_before;
+      buffer->transfer_count = buffer->load_clears.transfers_before;
+   }
+   buffer->load_clears.eligible = false;
    /*
     * Each draw snapshots the scope's state when it is recorded, so closing the
     * scope may clear it; a following begin starts a new one.

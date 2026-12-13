@@ -1357,6 +1357,29 @@ loonggpu_transfer_clear_pattern(const struct loonggpu_image *image, VkFormat for
    return true;
 }
 
+/* Only replace a clear in the open transfer run. Each command (including
+ * barriers and predicate changes) pins all transfers preceding it. Do not
+ * fold into a rendering scope whose load ops can be discarded at End. */
+static void
+fold_previous_clear(struct loonggpu_cmd_buffer *buffer)
+{
+   const unsigned n = buffer->transfer_count;
+   if (buffer->rendering_active || n < 2 ||
+       (buffer->commands_tail && buffer->commands_tail->transfers_before >= n - 1))
+      return;
+   struct loonggpu_transfer *prev = &buffer->transfers[n - 2];
+   const struct loonggpu_transfer *next = &buffer->transfers[n - 1];
+   if (prev->kind != next->kind || prev->image != next->image ||
+       prev->dst_level != next->dst_level || prev->dst_layer != next->dst_layer ||
+       prev->aspect != next->aspect || prev->texel_bytes != next->texel_bytes ||
+       prev->image_x < next->image_x || prev->image_y < next->image_y ||
+       (uint64_t)prev->image_x + prev->width > (uint64_t)next->image_x + next->width ||
+       (uint64_t)prev->image_y + prev->height > (uint64_t)next->image_y + next->height)
+      return;
+   *prev = *next;
+   buffer->transfer_count--;
+}
+
 bool loonggpu_cmd_record_clear(struct loonggpu_cmd_buffer *buffer,
                                const struct loonggpu_image_view *view,
                                uint32_t base_layer, uint32_t layer_count,
@@ -1477,6 +1500,7 @@ loonggpu_cmd_record_depth_stencil_clear(struct loonggpu_cmd_buffer *buffer,
          .aspect = aspects,
       };
       memcpy(transfer->fill_words, words, sizeof(words));
+      fold_previous_clear(buffer);
    }
    return true;
 }
@@ -1529,6 +1553,7 @@ loonggpu_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage image,
 					.texel_bytes = texel_bytes,
 				};
 				memcpy(transfer->fill_words, words, sizeof(words));
+				fold_previous_clear(buffer);
 			}
 		}
 	}
