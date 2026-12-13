@@ -76,7 +76,7 @@ static int job_wait(struct loonggpu_job *job, uint64_t timeout, bool retired, in
    if (!job || !status)
       return -EINVAL;
    int ret = 0;
-   int64_t ns = loonggpu_drm_timeout_to_abs(timeout);
+   int64_t ns = timeout ? loonggpu_drm_timeout_to_abs(timeout) : 0;
    pthread_mutex_lock(&job->lock);
    while (retired ? !job->retired : !job->completed) {
       ret = atomic_load_explicit(&job->loss->error, memory_order_acquire);
@@ -186,6 +186,14 @@ static void *observe_jobs(void *arg)
       while (*link) {
          struct loonggpu_job *job = *link;
          int status = 0;
+         /* A notification wakes the entire list. Poll private completions
+          * before exporting sync files. Inspect every terminal payload
+          * (including errors) and fall back to inspection on poll failure. */
+         if (!error && job->next &&
+             loonggpu_drm_syncobj_wait(submit->fd, job->done, 0, false) == -ETIME) {
+            link = &job->next;
+            continue;
+         }
          int inspection = error ? error : loonggpu_drm_syncobj_status(submit->fd, job->done, &status);
          if (!inspection && !status) { link = &job->next; continue; }
          *link = job->next;

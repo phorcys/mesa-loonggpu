@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: MIT
  *
  * Gallium metadata only. Common owns GEM, VM_BIND, accepted jobs and failed
- * DMA retention. No kernel handle caches, completion threads or BO backend.
+ * DMA retention. Only private binary output syncobjs are recycled here.
  */
 #include "loong_drm_public.h"
 #include "loonggpu/common/loong_winsys.h"
@@ -25,6 +25,7 @@ struct loong_drm_winsys {
    struct loong_winsys_info info;
    atomic_uint references;
    pthread_mutex_t lock; /* frontend BO/VA/list metadata; not a GPUVM lock */
+   atomic_uint spare_output;
    struct loong_bo *bos;
    struct loong_va *vas;
 };
@@ -76,6 +77,9 @@ static void ws_put(struct loong_drm_winsys *ws)
 {
    if (atomic_fetch_sub_explicit(&ws->references, 1, memory_order_acq_rel) != 1)
       return;
+   unsigned spare = atomic_load_explicit(&ws->spare_output, memory_order_relaxed);
+   if (spare)
+      loonggpu_winsys_syncobj_destroy(ws->common, spare);
    loonggpu_winsys_destroy(ws->common);
    pthread_mutex_destroy(&ws->lock);
    free(ws);
@@ -404,15 +408,22 @@ static void adapter_fence_reference(struct loong_fence **dst, struct loong_fence
    struct loong_fence *old = *dst; *dst = src;
    if (!old || atomic_fetch_sub_explicit(&old->references, 1, memory_order_acq_rel) != 1)
       return;
+   /* EXEC replaces a binary output atomically. Inputs and exported
+    * sync_files hold snapshots. Never recycle imports or exported handles. */
+   unsigned empty = 0;
+   if (!old->job ||
+       !atomic_compare_exchange_strong(&old->ws->spare_output, &empty, old->sync))
+      loonggpu_winsys_syncobj_destroy(old->ws->common, old->sync);
    loonggpu_job_destroy(old->job);
-   loonggpu_winsys_syncobj_destroy(old->ws->common, old->sync);
    ws_put(old->ws); free(old);
 }
-static struct loong_fence *new_fence(struct loong_drm_winsys *ws)
+static struct loong_fence *new_fence(struct loong_drm_winsys *ws, bool output)
 {
    struct loong_fence *f = calloc(1, sizeof(*f));
    if (!f) return NULL;
-   int ret = loonggpu_winsys_syncobj_create(ws->common, &f->sync);
+   if (output)
+      f->sync = atomic_exchange(&ws->spare_output, 0);
+   int ret = f->sync ? 0 : loonggpu_winsys_syncobj_create(ws->common, &f->sync);
    if (ret) { free(f); errno = -ret; return NULL; }
    f->ws = ws; ws_ref(ws); atomic_init(&f->references, 1); return f;
 }
@@ -464,7 +475,7 @@ static int adapter_fence_export(struct loong_fence *f, enum loong_fence_fd_type 
    if (type == LOONG_FENCE_FD_SYNC_FILE) { *out = fd; return 0; }
    if (type != LOONG_FENCE_FD_SYNCOBJ) { close(fd); return -EINVAL; }
    /* Export a snapshot object: the receiver must not reset our queue-order fence. */
-   struct loong_fence *snapshot = new_fence(f->ws);
+   struct loong_fence *snapshot = new_fence(f->ws, false);
    if (!snapshot) { close(fd); return -errno; }
    sync.handle = snapshot->sync;
    ret = loonggpu_sync_import_sync_file(f->ws->common, &sync, 0, fd);
@@ -487,7 +498,7 @@ static int adapter_fence_import(struct loong_winsys *base, int fd,
       loonggpu_winsys_syncobj_destroy(ws->common, handle);
       if (ret) return ret;
    } else if (type != LOONG_FENCE_FD_SYNC_FILE) return -EINVAL;
-   struct loong_fence *f = new_fence(ws);
+   struct loong_fence *f = new_fence(ws, false);
    if (!f) ret = -errno;
    else {
       struct loonggpu_sync sync = {.handle = f->sync};
@@ -564,7 +575,7 @@ static int adapter_submit(struct loong_cs_context *ctx,
    struct loonggpu_resource_view *views = NULL;
    struct loong_fence *f = NULL;
    if (!inputs) { ret = -ENOMEM; goto finish; }
-   f = new_fence(ctx->ws);
+   f = new_fence(ctx->ws, true);
    if (!f) { ret = -errno; goto free_inputs; }
    struct drm_loonggpu_exec_ib ibs[LOONG_CS_MAX_IB] = {0};
    struct drm_loonggpu_sync outputs[15] = {{.handle = f->sync}};
@@ -685,6 +696,7 @@ struct loong_winsys *loong_drm_winsys_create(int fd)
    if (!ws) { loonggpu_winsys_destroy(common); return NULL; }
    int ret = pthread_mutex_init(&ws->lock, NULL);
    if (ret) { free(ws); loonggpu_winsys_destroy(common); errno = ret; return NULL; }
+   atomic_init(&ws->spare_output, 0);
    ws->common = common; atomic_init(&ws->references, 1);
    ws->info = (struct loong_winsys_info){.family_id = info->family,
       .vram_size = info->vram_size, .gtt_size = info->gtt_size,

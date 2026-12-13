@@ -149,10 +149,30 @@ static void reject_and_alias(void)
    assert(!ws->cs_context_destroy(ctx)); ws->destroy(ws);
    inline_complete = false;
 }
+/* Model the two FD conversions, leaving snapshot ownership to the adapter. */
+static uint32_t exported_snapshot;
+int drmSyncobjExportSyncFile(int fd, uint32_t handle, int *out)
+{
+   assert(syncs[handle].alive);
+   *out = dup(fd);
+   return *out < 0 ? -1 : 0;
+}
+int drmSyncobjImportSyncFile(int fd, uint32_t handle, int file)
+{
+   assert(syncs[handle].alive && file >= 0);
+   exported_snapshot = handle;
+   return 0;
+}
+int drmSyncobjHandleToFD(int fd, uint32_t handle, int *out)
+{
+   assert(handle == exported_snapshot && syncs[handle].alive);
+   *out = dup(fd);
+   return *out < 0 ? -1 : 0;
+}
 static void external_completion(void)
 {
    struct loong_winsys *ws = make_adapter();
-   struct loong_fence *f = new_fence(drm_ws(ws));
+   struct loong_fence *f = new_fence(drm_ws(ws), false);
    assert(f);
    struct loong_result r;
    assert(!ws->fence_query(f, 0, &r) && r.state == LOONG_RESULT_PENDING);
@@ -160,6 +180,14 @@ static void external_completion(void)
    syncs[f->sync].payload = 1;
    pthread_mutex_unlock(&sync_lock);
    assert(!ws->fence_query(f, 0, &r) && r.state == LOONG_RESULT_EXTERNAL_DONE && !r.reclaim_safe);
+   int exported;
+   assert(!ws->fence_export_fd(f, LOONG_FENCE_FD_SYNCOBJ, &exported));
+   assert(exported >= 0 && exported_snapshot && exported_snapshot != f->sync);
+   assert(!syncs[exported_snapshot].alive && !atomic_load(&drm_ws(ws)->spare_output));
+   struct loong_fence *next = new_fence(drm_ws(ws), true);
+   assert(next && next->sync != exported_snapshot);
+   ws->fence_reference(&next, NULL);
+   close(exported);
    pthread_mutex_lock(&sync_lock);
    syncs[f->sync].payload = -ETIME;
    pthread_mutex_unlock(&sync_lock);
