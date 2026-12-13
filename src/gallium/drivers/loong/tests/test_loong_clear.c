@@ -131,6 +131,74 @@ test_cpu_fill_tile2(struct clear_fixture *fx, struct mock_winsys *mock)
          "the CPU clear leaves the level's row padding untouched");
 }
 
+static void
+test_cpu_clear_spans(struct loong_test_env *env)
+{
+   struct pipe_resource tmpl = {
+      .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .width0 = 303, .height0 = 4, .depth0 = 1, .array_size = 1,
+      .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_LINEAR,
+   };
+   struct pipe_resource *target = env->screen->resource_create(env->screen, &tmpl);
+   CHECK(target, "create padded colour target");
+   if (!target)
+      return;
+   struct pipe_framebuffer_state fb = {
+      .width = tmpl.width0, .height = tmpl.height0, .nr_cbufs = 1,
+      .cbufs[0] = {.texture = target, .format = tmpl.format},
+   };
+   env->ctx->set_framebuffer_state(env->ctx, &fb);
+   struct loong_resource *r = loong_resource(target);
+   uint32_t *data = (uint32_t *)clear_bo_bytes(r);
+   memset(data, 0x55, r->alloc_size);
+   const struct pipe_scissor_state scissor = {
+      .minx = 3, .miny = 1, .maxx = 302, .maxy = 3,
+   };
+   const union pipe_color_union color = {.f = {1, 0, 1, 1}};
+   loong_clear_cpu(loong_context(env->ctx), PIPE_CLEAR_COLOR0, PIPE_MASK_RGBA,
+                   0, &scissor, &color, 0, 0);
+   const unsigned pitch = r->levels[0].stride / 4;
+   bool ok = true;
+   for (unsigned i = 0; i < r->alloc_size / 4; ++i) {
+      bool inside = i / pitch >= 1 && i / pitch < 3 &&
+                    i % pitch >= 3 && i % pitch < 302;
+      ok &= data[i] == (inside ? 0xffff00ffu : 0x55555555u);
+   }
+   CHECK(ok, "pattern tail and scissor preserve row padding and neighbours");
+   env->ctx->set_framebuffer_state(env->ctx, NULL);
+   pipe_resource_reference(&target, NULL);
+
+   tmpl.format = PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
+   tmpl.bind = PIPE_BIND_DEPTH_STENCIL;
+   tmpl.width0 = tmpl.height0 = 64;
+   target = env->screen->resource_create(env->screen, &tmpl);
+   CHECK(target, "create Z32F_S8 target");
+   if (!target)
+      return;
+   fb = (struct pipe_framebuffer_state) {
+      .width = 64, .height = 64,
+      .zsbuf = {.texture = target, .format = tmpl.format},
+   };
+   env->ctx->set_framebuffer_state(env->ctx, &fb);
+   r = loong_resource(target);
+   data = (uint32_t *)clear_bo_bytes(r);
+   memset(data, 0x55, r->alloc_size);
+   loong_clear_cpu(loong_context(env->ctx), PIPE_CLEAR_DEPTH, 0, 0,
+                   NULL, NULL, 0.5, 0);
+   ok = true;
+   for (unsigned y = 0; y < 64; ++y) {
+      for (unsigned x = 0; x < 64; ++x) {
+         uint64_t offset;
+         ok &= loong_resource_tile2_offset(r, 0, x, y, &offset) &&
+               data[offset / 4] == 0x3f000000u &&
+               data[offset / 4 + 1] == 0x55555555u;
+      }
+   }
+   CHECK(ok, "Z32F_S8 depth clear preserves every stencil word");
+   env->ctx->set_framebuffer_state(env->ctx, NULL);
+   pipe_resource_reference(&target, NULL);
+}
+
 bool loong_transfer_box_valid(const struct pipe_resource *resource,
                              unsigned level, unsigned usage,
                              const struct pipe_box *box);
@@ -142,6 +210,34 @@ ib_has_pair(const struct mock_winsys *mock, uint32_t a, uint32_t b)
       if (mock->last_ib[d] == a && mock->last_ib[d + 1] == b)
          return true;
    return false;
+}
+
+static void
+test_packed_depth_stencil(struct clear_fixture *fx)
+{
+   const struct pipe_resource tmpl = {
+      .target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_S8_UINT_Z24_UNORM,
+      .width0 = CLEAR_W, .height0 = CLEAR_H, .depth0 = 1, .array_size = 1,
+      .bind = PIPE_BIND_DEPTH_STENCIL,
+   };
+   struct pipe_resource *zs = fx->screen->resource_create(fx->screen, &tmpl);
+   CHECK(zs && loong_resource(zs)->tiling_mode == 2, "create tiled D24S8");
+   if (!zs)
+      return;
+   struct pipe_framebuffer_state fb = fx->fb;
+   fb.zsbuf = (struct pipe_surface){.texture = zs, .format = tmpl.format};
+   fx->ctx->set_framebuffer_state(fx->ctx, &fb);
+   struct loong_context *ctx = fx->lctx;
+   const unsigned failures = ctx->draw_failures;
+   fx->ctx->clear(fx->ctx, PIPE_CLEAR_DEPTHSTENCIL, 0, 0xff, NULL, NULL, 0.5, 0xab);
+   CHECK(ctx->batch_render_target_count == 1 && ctx->batch_render_targets[0] == zs &&
+         ctx->draw_failures == failures, "packed clear targets only the depth BO");
+   CHECK(ctx->framebuffer.nr_cbufs == 1 && ctx->framebuffer.cbufs[0].texture == fx->target &&
+         ctx->framebuffer.zsbuf.texture == zs && ctx->framebuffer.zsbuf.format == tmpl.format,
+         "packed clear restores color and depth attachments");
+   loong_test_flush_batch(fx->ctx);
+   fx->ctx->set_framebuffer_state(fx->ctx, &fx->fb);
+   pipe_resource_reference(&zs, NULL);
 }
 
 static void
@@ -464,6 +560,33 @@ test_cpu_fallback_leases(void)
    loong_test_env_fini(&env);
 }
 
+static void
+test_depth_tile_batch(struct loong_test_env *env)
+{
+   const struct pipe_resource tmpl = {
+      .target = PIPE_TEXTURE_2D_ARRAY, .format = PIPE_FORMAT_Z32_FLOAT,
+      .width0 = 128, .height0 = 64, .depth0 = 1, .array_size = 4,
+      .bind = PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW,
+   };
+   struct pipe_resource *res = env->screen->resource_create(env->screen, &tmpl);
+   CHECK(res, "create layered D32 clear target");
+   if (!res)
+      return;
+   struct loong_context *ctx = loong_context(env->ctx);
+   const bool saved = env->mock.info.has_bpipe_queue;
+   env->mock.info.has_bpipe_queue = true;
+   const struct pipe_box box = {
+      .x = 4, .y = 8, .z = 1, .width = 120, .height = 52, .depth = 2,
+   };
+   const float value = 0.5f;
+   env->ctx->clear_texture(env->ctx, res, 0, &box, &value);
+   CHECK(ctx->batch_bpipe && ctx->batch_draw_count == 2,
+         "two tile-aligned depth slices share a BPIPE batch");
+   CHECK(loong_batch_flush_sync(ctx), "retire the layered fill");
+   env->mock.info.has_bpipe_queue = saved;
+   pipe_resource_reference(&res, NULL);
+}
+
 int
 main(void)
 {
@@ -482,6 +605,7 @@ main(void)
 
    test_cpu_fill_tile2(&fx, &env.mock);
    test_scissored_clear(&fx, &env.mock);
+   test_packed_depth_stencil(&fx);
    test_clear_texture(&fx, &env.mock);
 
    clear_fixture_fini(&fx);
@@ -497,6 +621,8 @@ main(void)
    }
    test_cpu_fill_tile2(&tiled_fx, &env.mock);
    clear_fixture_fini(&tiled_fx);
+   test_cpu_clear_spans(&env);
+   test_depth_tile_batch(&env);
    loong_test_env_fini(&env);
    if (loong_test_failures) {
       fprintf(stderr, "%u loong clear checks failed\n", loong_test_failures);

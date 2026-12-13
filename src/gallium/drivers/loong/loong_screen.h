@@ -81,8 +81,8 @@ struct loong_screen {
     * pipe stopped reading: the same fact the arena pool encodes as
     * LOONG_ARG_GRACE (loong_screen_drain_pending_destroy). */
    struct loong_resource *pending_destroy;
-   /* Retired private render targets, protected by pending_destroy_lock. */
-   struct loong_resource *image_cache[16];
+   /* Retired private render targets and upload buffers, protected by pending_destroy_lock. */
+   struct loong_resource *resource_cache[16];
    simple_mtx_t pending_destroy_lock;
    _Atomic uint64_t submit_seq;
    _Atomic uint64_t retired_seq;

@@ -14,22 +14,6 @@ struct loong_context;
 
 /* Occlusion query selector: the counter reports a covered-sample count. */
 #define LOONG_QUERY_SELECTOR_OCCLUSION UINT32_C(0x400000)
-/* PRIMITIVES_GENERATED selector; same 0x0c/0x0d begin/end packet form as
- * the occlusion counter. */
-#define LOONG_QUERY_SELECTOR_PRIMITIVES_GENERATED UINT32_C(0x2000)
-/* PRIMITIVES_EMITTED (streamout end) selector: the packet carries
- * selector 0x20000. */
-#define LOONG_QUERY_SELECTOR_PRIMITIVES_EMITTED UINT32_C(0x20000)
-/* The query selector for a counter query type. */
-static inline uint32_t
-loong_query_selector(enum pipe_query_type type)
-{
-   if (type == PIPE_QUERY_PRIMITIVES_GENERATED)
-      return LOONG_QUERY_SELECTOR_PRIMITIVES_GENERATED;
-   if (type == PIPE_QUERY_PRIMITIVES_EMITTED)
-      return LOONG_QUERY_SELECTOR_PRIMITIVES_EMITTED;
-   return LOONG_QUERY_SELECTOR_OCCLUSION;
-}
 /* Time elapsed: the begin packet is [selector 1<<8 | 0x13, va_lo, va_hi],
  * the end packet is [0x3, selector 0x200<<8 | 0x13, va_lo, va_hi] and
  * writes its timestamp at va + 8. */
@@ -45,11 +29,7 @@ loong_ticks_to_ns(uint64_t ticks)
    return (ticks / 3) * 4 + ((ticks % 3) * 4) / 3;
 }
 
-/* One hardware query object: a 16-byte GPU-writable result buffer at a
- * fixed VA.  A query packet writes an 8-byte value at the address it
- * carries.  When the blitter suspends active queries, the pre-suspension
- * count is sampled into the second 8-byte slot (va + 8) and summed back
- * in. */
+/* Each measured draw writes two 64-bit samples to one resident BO. */
 struct loong_query {
    struct loong_context *ctx;
    struct loong_bo *bo;
@@ -63,24 +43,9 @@ struct loong_query {
    bool ended;
    bool complete;
    bool suspended;
-   /* An occlusion bracket is measured as the difference of two samples of the
-    * monotonic hardware counter instead of being opened with a reset.  The
-    * reset (0x0d) is applied when the packet is parsed, so fragments of an
-    * earlier submission that are still in flight at the counter's pipeline
-    * stage are added to the bracket that was just opened.  A *sample* (0x0c)
-    * placed after a real draw in the same buffer is drained, which is what
-    * makes the end packet exact; taking the same sample at the start and
-    * subtracting it needs no reset and can neither lose nor gain fragments.
-    * begin_sample_pending: the start sample is still queued.
-    * sample_base: the counter value every later sample is measured against -
-    * the start sample while the bracket runs unbroken, and 0 after a blitter
-    * suspension re-opened it with a reset.  partial accumulates the
-    * pre-suspension counts, each already measured against its own base, so the
-    * final result is (end - sample_base) + partial for every mixture. */
-   bool begin_sample_pending;
-   uint64_t begin_sample;
-   uint64_t sample_base;
-   uint64_t partial;
+   unsigned pending_pairs;
+   struct loong_fence *last_write;
+   /* Occlusion accumulates completed, context-local draw deltas. */
    uint64_t result;
    /* draw_count at glBeginQuery; used to complete empty brackets on the
     * CPU instead of submitting a bare query IB. */
@@ -92,8 +57,10 @@ struct loong_query {
 bool loong_query_readback(struct loong_context *ctx);
 void loong_query_flush(struct loong_context *ctx);
 
-/* Issue the deferred occlusion start sample before the first draw. */
-void loong_query_flush_pending_begin(struct loong_context *ctx);
+struct loong_query *loong_query_draw_counter(struct loong_context *ctx);
+bool loong_query_collect(struct loong_context *ctx, struct loong_query *query, bool wait);
+void loong_query_queue_pair(struct loong_context *ctx, struct loong_query *query);
+bool loong_query_finish_draw(struct loong_context *ctx, struct loong_query *counter);
 void loong_render_condition(struct pipe_context *pctx,
                             struct pipe_query *query, bool condition,
                             enum pipe_render_cond_flag mode);
@@ -111,8 +78,6 @@ bool loong_get_query_result(struct pipe_context *pctx,
                             struct pipe_query *query, bool wait,
                             union pipe_query_result *result);
 /* Query accounting shared with the draw path (loong_query.c). */
-bool loong_query_begin_in_submission(const struct loong_context *ctx,
-                                     const struct loong_query *query);
 bool loong_primitives_query_active(struct loong_context *ctx);
 
 void loong_query_init(struct loong_context *ctx);

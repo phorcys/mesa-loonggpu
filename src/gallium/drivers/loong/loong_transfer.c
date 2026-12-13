@@ -957,7 +957,21 @@ loong_transfer_sync_for_cpu(struct pipe_context *pctx,
                             struct pipe_resource *pres, unsigned usage)
 {
    if (usage & PIPE_MAP_UNSYNCHRONIZED) {
-      loong_context(pctx)->stats.cpu_map_unsynchronized++;
+      struct loong_context *ctx = loong_context(pctx);
+      ctx->stats.cpu_map_unsynchronized++;
+      /* A later map of another BO can submit this batch while the CPU
+       * still owns the write lease. Publish pending readers first, since
+       * the winsys tracks leases at BO granularity even for disjoint ranges. */
+      const bool uploader = pres->usage == PIPE_USAGE_STREAM &&
+                            (pres->flags & PIPE_RESOURCE_FLAG_SINGLE_THREAD_USE) &&
+                            (usage & PIPE_MAP_FLUSH_EXPLICIT);
+      if (!uploader && (usage & PIPE_MAP_WRITE) && pres->target == PIPE_BUFFER &&
+          loong_batch_has_pending(ctx) &&
+          loong_batch_pending_references_bo(ctx, loong_resource(pres)->bo)) {
+         if (usage & PIPE_MAP_DONTBLOCK)
+            return false;
+         return loong_batch_flush_site(ctx, LOONG_FLUSH_SITE_TRANSFER_UNMAP);
+      }
       return true;
    }
    /* Even a fresh discard allocation follows an explicit server wait. */
@@ -992,9 +1006,13 @@ loong_transfer_sync_for_cpu(struct pipe_context *pctx,
       if (loong_resource_rename_bo(ctx, resource))
          return true;
    }
-   (void)discard_write;
-   return loong_batch_sync_bo_for_cpu_access(
-      loong_context(pctx), loong_resource(pres)->bo, access);
+   struct loong_context *ctx = loong_context(pctx);
+   const uint64_t waits = ctx->stats.cpu_map_waits;
+   bool ready = loong_batch_sync_bo_for_cpu_access(ctx, loong_resource(pres)->bo, access);
+   if (ready && access == LOONG_CPU_ACCESS_WRITE && pres->target == PIPE_BUFFER &&
+       (pres->bind & PIPE_BIND_VERTEX_BUFFER) && ctx->stats.cpu_map_waits != waits)
+      ctx->vertex_map_waited = true;
+   return ready;
 }
 
 static void *
@@ -1303,6 +1321,8 @@ loong_transfer_map_inner(struct pipe_context *pctx,
    const bool drained = loong_transfer_sync_for_cpu(pctx, pres, usage);
    loong_context(pctx)->stats.map_drain_ns +=
       (uint64_t)(os_time_get_nano() - drain_start);
+   if (!drained && (usage & PIPE_MAP_DONTBLOCK))
+      return NULL;
    if (!drained)
       LOONG_MAP_REFUSE("cpu drain");
    if (LOONG_DBG(LOONG_DBG_DUMP_XFER))

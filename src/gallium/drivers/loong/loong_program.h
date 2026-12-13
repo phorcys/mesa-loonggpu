@@ -227,6 +227,8 @@ enum loong_shader_status {
 };
 
 void loong_program_init(struct pipe_context *pctx);
+bool loong_program_can_follow_clear(const struct loong_shader_state *shader);
+bool loong_fragment_can_skip(const struct loong_shader_state *shader);
 
 enum loong_shader_status
 loong_shader_get_variant(void *shader_state,

@@ -23,9 +23,7 @@
 #include <stdio.h>
 #include <string.h>
 
-/* The kernel VA map requires 16K GPU-page granularity; the result occupies
- * the first 8 bytes of a 16K CPU-accessible BO.  Created and unmapped with
- * the same size. */
+/* Kernel VA map granularity. The first two words hold 64-bit samples. */
 #define LOONG_QUERY_VA_SIZE 16384
 
 static struct loong_query *
@@ -42,10 +40,7 @@ loong_query_dump(void)
    return LOONG_DBG(LOONG_DBG_DUMP_QUERY) || getenv("LOONG_DUMP_QUERY") != NULL;
 }
 
-/* The begin/end/partial packet lists are sized for the reachable state:
- * timestamp queries never join them, end_query flushes immediately and query
- * suspend flushes before resuming.  A change that breaks that invariant fails
- * this check instead of dropping a query from its submission. */
+/* Elapsed-time queries carry timestamp packets on the next draw. */
 static bool
 loong_query_list_push(struct loong_query **list, unsigned *count, unsigned cap,
                       struct loong_query *query)
@@ -67,10 +62,6 @@ loong_create_query(struct pipe_context *pctx, unsigned query_type,
    struct loong_screen *screen = loong_screen(pctx->screen);
    struct loong_winsys *ws = screen->ws;
 
-   /* The occlusion counter and the time-elapsed timestamps share one packet
-    * form.  The ARB_occlusion_query2 predicate variants use the same hardware
-    * selector: the frontend reduces the returned sample count to a boolean.
-    * TIMESTAMP is a single end sample of the timestamp packet. */
    if (query_type != PIPE_QUERY_OCCLUSION_COUNTER &&
        query_type != PIPE_QUERY_OCCLUSION_PREDICATE &&
        query_type != PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE &&
@@ -89,8 +80,6 @@ loong_create_query(struct pipe_context *pctx, unsigned query_type,
       return NULL;
    query->type = query_type;
 
-   /* The kernel VA map requires 16K GPU-page granularity; the result
-    * occupies the first 8 bytes of a 16K CPU-accessible BO. */
    const uint64_t size = LOONG_QUERY_VA_SIZE;
    const uint64_t alignment = ws->get_info(ws)->min_alignment;
    int ret = ws->bo_create(ws, size, alignment, LOONG_BO_DOMAIN_GTT,
@@ -158,10 +147,10 @@ loong_destroy_query(struct pipe_context *pctx, struct pipe_query *pquery)
    loong_query_list_remove(ctx->pending_begin, &ctx->pending_begin_count,
                            query);
    loong_query_list_remove(ctx->pending_end, &ctx->pending_end_count, query);
-   loong_query_list_remove(ctx->pending_partial, &ctx->pending_partial_count,
-                           query);
    if (ctx->cond_query == query)
       ctx->cond_query = NULL;
+   if (query->last_write)
+      screen->ws->fence_reference(&query->last_write, NULL);
    /* The packets that name this VA can still be in the pending batch's IB or in
     * flight, and the BO is in that batch's residency list by raw pointer
     * (loong_draw_add_residency), so freeing either here would leave the GPU
@@ -174,57 +163,25 @@ loong_destroy_query(struct pipe_context *pctx, struct pipe_query *pquery)
    FREE(query);
 }
 
-/* Submit one raster-discarded point draw on its own.  The occlusion counter is
- * an asynchronous accumulator whose increments for a draw are posted when a
- * later draw completes, not when the sample packet executes, so a sample that
- * rides the same buffer as the draw that drains the pipeline still misses the
- * fragments of everything submitted before it.  The start sample is therefore
- * taken in the submission after the drain draw; the end sample stays on its
- * drain draw's buffer. */
-static void
-loong_query_drain_draw(struct loong_context *ctx)
+static bool
+is_occlusion(enum pipe_query_type type)
 {
-   if (ctx->lost || ctx->acceptance_unknown)
-      return;
-   if (!ctx->vs || !ctx->fs || !ctx->framebuffer.nr_cbufs ||
-       !ctx->framebuffer.cbufs[0].texture)
-      return;
-   struct pipe_draw_info info = {0};
-   info.mode = MESA_PRIM_POINTS;
-   info.instance_count = 1;
-   struct pipe_draw_start_count_bias draw = {.count = 1};
-   /* Same transform-feedback hazard as the flush draw in loong_query_flush():
-    * the drain must not emit a stray streamout record. */
-   const unsigned so_saved = ctx->so_target_count;
-   ctx->query_flush = true;
-   ctx->so_target_count = 0;
-   loong_draw_vbo(&ctx->base, &info, 0, NULL, &draw, 1);
-   ctx->so_target_count = so_saved;
-   ctx->query_flush = false;
+   return type == PIPE_QUERY_OCCLUSION_COUNTER ||
+          type == PIPE_QUERY_OCCLUSION_PREDICATE ||
+          type == PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE;
 }
 
-/* Issue the deferred start sample for any begun occlusion bracket, right
- * before the first draw that reaches the pipeline.  The pair matters: the
- * drain draw posts the increments of everything submitted before the bracket,
- * and the following submission carries the sample itself, so an increment can
- * never land after the sample it belongs before.  Deferring it here instead of
- * issuing it in begin_query is what lets an empty bracket complete without
- * submitting. */
-void
-loong_query_flush_pending_begin(struct loong_context *ctx)
+struct loong_query *
+loong_query_draw_counter(struct loong_context *ctx)
 {
-   if (!ctx || ctx->lost || ctx->acceptance_unknown || ctx->query_flush)
-      return;
-   bool pending = false;
-   for (unsigned i = 0; i < ctx->pending_begin_count; ++i)
-      if (ctx->pending_begin[i]->begin_sample_pending) {
-         pending = true;
-         break;
+   if (!ctx->query_flush && !ctx->query_suspended) {
+      for (unsigned i = 0; i < ctx->active_query_count; ++i) {
+         struct loong_query *q = ctx->active_queries[i];
+         if (is_occlusion(q->type) && !q->suspended)
+            return q;
       }
-   if (!pending)
-      return;
-   loong_query_drain_draw(ctx);
-   loong_query_flush(ctx);
+   }
+   return NULL;
 }
 
 bool
@@ -235,13 +192,21 @@ loong_begin_query(struct pipe_context *pctx, struct pipe_query *pquery)
    if (!query || query->begun || ctx->lost || loong_context_failed(ctx))
       return false;
 
-   /* The counter-based query types share the device-global counters, so two
-    * contexts cannot isolate their brackets; only a single client's bracket is
-    * exact, which is what the hardware can offer this driver. */
+   if (query->type != PIPE_QUERY_TIMESTAMP &&
+       ctx->active_query_count == ARRAY_SIZE(ctx->active_queries))
+      return false;
+   if (is_occlusion(query->type)) {
+      /* Old deltas belong exclusively to the original query. Overlapping
+       * brackets share only draws recorded after this point. */
+      for (unsigned i = 0; i < ctx->active_query_count; i++)
+         if (!loong_query_collect(ctx, ctx->active_queries[i], true))
+            return false;
+      if (!loong_query_collect(ctx, query, true))
+         return false;
+   }
    query->begun = true;
    query->ended = false;
    query->result = 0;
-   query->partial = 0;
    query->suspended = false;
    query->complete = false;
    query->begin_draw_count = ctx->draw_count;
@@ -250,20 +215,10 @@ loong_begin_query(struct pipe_context *pctx, struct pipe_query *pquery)
    if (query->type == PIPE_QUERY_TIMESTAMP)
       return true;
    const unsigned begin_slot = ctx->pending_begin_count;
-   const bool counter_type =
-      query->type == PIPE_QUERY_OCCLUSION_COUNTER ||
-      query->type == PIPE_QUERY_OCCLUSION_PREDICATE ||
-      query->type == PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE;
-   /* The start sample is deferred to the first draw that reaches the pipeline
-    * (loong_query_flush_pending_begin): an empty bracket must not submit
-    * anything, and the same drain-then-sample pair is issued just before that
-    * first draw instead of inside begin_query. */
-   if (counter_type)
-      query->begin_sample_pending = true;
-   loong_query_list_push(ctx->pending_begin, &ctx->pending_begin_count,
-                         ARRAY_SIZE(ctx->pending_begin), query);
-   if (ctx->active_query_count < ARRAY_SIZE(ctx->active_queries))
-      ctx->active_queries[ctx->active_query_count++] = query;
+   if (query->type == PIPE_QUERY_TIME_ELAPSED)
+      loong_query_list_push(ctx->pending_begin, &ctx->pending_begin_count,
+                            ARRAY_SIZE(ctx->pending_begin), query);
+   ctx->active_queries[ctx->active_query_count++] = query;
    if (loong_query_dump())
       fprintf(stderr,
               "loong: begin_query %p type=%u slot=%u draws=%llu va=%llx\n",
@@ -305,27 +260,10 @@ loong_end_query(struct pipe_context *pctx, struct pipe_query *pquery)
       return false;
 
    query->ended = true;
-   if (ctx->draw_count == query->begin_draw_count && query->partial == 0) {
-      /* No application draw happened inside the bracket: the hardware
-       * counter is untouched, so the result is zero.  Completing here avoids
-       * a bare query IB, which faults on the GPU when no shader state is
-       * bound. */
-      for (unsigned i = 0; i < ctx->pending_begin_count; ++i) {
-         if (ctx->pending_begin[i] == query) {
-            ctx->pending_begin[i] =
-               ctx->pending_begin[--ctx->pending_begin_count];
-            break;
-         }
-      }
-      for (unsigned i = 0; i < ctx->active_query_count; ++i) {
-         if (ctx->active_queries[i] == query) {
-            ctx->active_queries[i] =
-               ctx->active_queries[--ctx->active_query_count];
-            break;
-         }
-      }
-      query->result = 0;
-      query->complete = true;
+   if (is_occlusion(query->type) || ctx->draw_count == query->begin_draw_count) {
+      loong_query_list_remove(ctx->pending_begin, &ctx->pending_begin_count, query);
+      loong_query_list_remove(ctx->active_queries, &ctx->active_query_count, query);
+      query->complete = !query->pending_pairs;
       query->begun = false;
       return true;
    }
@@ -342,8 +280,6 @@ loong_end_query(struct pipe_context *pctx, struct pipe_query *pquery)
                               query);
       loong_query_list_remove(ctx->active_queries, &ctx->active_query_count,
                               query);
-      query->result += query->partial;
-      query->partial = 0;
       query->complete = true;
       query->begun = false;
       return true;
@@ -381,6 +317,11 @@ loong_get_query_result(struct pipe_context *pctx, struct pipe_query *pquery,
        loong_context_failed(qctx))
       return false;
 
+   if (query->pending_pairs) {
+      if (!loong_query_collect(qctx, query, wait))
+         return false;
+      query->complete = true;
+   }
    if (!query->complete)
       loong_query_flush(loong_context(pctx));
    if (!query->complete) {
@@ -439,12 +380,8 @@ loong_get_query_result(struct pipe_context *pctx, struct pipe_query *pquery,
 
    if (loong_query_dump())
       fprintf(stderr,
-              "loong: get_query_result %p type=%u result=%llu begin=%llu"
-              " partial=%llu complete=%d\n",
-              (void *)query, (unsigned)query->type,
-              (unsigned long long)query->result,
-              (unsigned long long)query->begin_sample,
-              (unsigned long long)query->partial, (int)query->complete);
+              "loong: get_query_result %p type=%u result=%llu\n",
+              (void *)query, (unsigned)query->type, (unsigned long long)value);
    if (query->type == PIPE_QUERY_OCCLUSION_PREDICATE ||
        query->type == PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE)
       result->b = value != 0;
@@ -455,192 +392,151 @@ loong_get_query_result(struct pipe_context *pctx, struct pipe_query *pquery,
 
 static bool
 loong_query_snapshot(struct loong_context *ctx, struct loong_query *query,
-                      uint64_t values[3])
+                      uint64_t values[2])
 {
    struct loong_winsys *ws = loong_screen(ctx->base.screen)->ws;
-   if (!query || !query->bo || ws->bo_get_size(query->bo) < 3 * sizeof(uint64_t)) {
+   if (!query || !query->bo || ws->bo_get_size(query->bo) < 2 * sizeof(uint64_t)) {
       loong_context_latch_error(ctx, -EINVAL, "query snapshot range");
       return false;
    }
    struct loong_cpu_map map;
    if (!loong_cpu_bo_map_begin(ctx, query->bo, LOONG_CPU_READ,
                                UINT64_C(5000000000), &map)) return false;
-   memcpy(values, map.ptr, 3 * sizeof(uint64_t));
+   memcpy(values, map.ptr, 2 * sizeof(uint64_t));
    return loong_cpu_map_end(ctx, &map);
+}
+
+bool
+loong_query_collect(struct loong_context *ctx, struct loong_query *q, bool wait)
+{
+   if (!q->pending_pairs)
+      return true;
+   struct loong_winsys *ws = loong_screen(ctx->base.screen)->ws;
+   const uint64_t timeout = wait ? UINT64_C(5000000000) : 0;
+   if (!q->last_write || q->pending_pairs > ws->bo_get_size(q->bo) / 16) {
+      loong_context_latch_error(ctx, -EINVAL, "occlusion result range");
+      return false;
+   }
+   bool signaled = false;
+   int ret = ws->fence_wait(q->last_write, timeout, &signaled);
+   if (ret || !signaled) {
+      if (ret || wait)
+         loong_context_latch_error(ctx, ret ? ret : -ETIME, "occlusion write fence");
+      return false;
+   }
+   struct loong_cpu_map map;
+   if (!loong_cpu_bo_map_begin(ctx, q->bo, LOONG_CPU_READ, timeout, &map))
+      return false;
+   uint64_t total = 0;
+   for (unsigned i = 0; i < q->pending_pairs; i++) {
+      uint64_t pair[2];
+      memcpy(pair, (const uint8_t *)map.ptr + i * sizeof(pair), sizeof(pair));
+      total += pair[1] - pair[0];
+   }
+   if (!loong_cpu_map_end(ctx, &map))
+      return false;
+   q->result += total;
+   q->pending_pairs = 0;
+   ws->fence_reference(&q->last_write, NULL);
+   return true;
+}
+
+void
+loong_query_queue_pair(struct loong_context *ctx, struct loong_query *q)
+{
+   /* Each EXEC depends on the preceding fence, so the newest covers all
+    * earlier slots. The query BO stays parked on destruction as usual. */
+   loong_screen(ctx->base.screen)->ws->fence_reference(&q->last_write, ctx->last_fence);
+   q->pending_pairs++;
+}
+
+bool
+loong_query_finish_draw(struct loong_context *ctx, struct loong_query *counter)
+{
+   uint64_t values[2];
+   if (!loong_query_snapshot(ctx, counter, values))
+      return false;
+   if (loong_query_dump())
+      fprintf(stderr, "loong: occlusion start=%llu end=%llu delta=%llu\n",
+              (unsigned long long)values[0], (unsigned long long)values[1],
+              (unsigned long long)(values[1] - values[0]));
+   for (unsigned i = 0; i < ctx->active_query_count; ++i) {
+      struct loong_query *q = ctx->active_queries[i];
+      if (is_occlusion(q->type) && !q->suspended)
+         q->result += values[1] - values[0];
+   }
+   return true;
 }
 
 bool
 loong_query_readback(struct loong_context *ctx)
 {
    if (ctx->lost || ctx->acceptance_unknown || loong_context_failed(ctx)) return false;
-   const unsigned nb = ctx->pending_begin_count, ne = ctx->pending_end_count,
-                  np = ctx->pending_partial_count;
-   if (nb > LOONG_QUERY_LIST_MAX || ne > LOONG_QUERY_LIST_MAX || np > LOONG_QUERY_LIST_MAX) {
+   const unsigned ne = ctx->pending_end_count;
+   if (ctx->pending_begin_count > LOONG_QUERY_LIST_MAX || ne > LOONG_QUERY_LIST_MAX) {
       loong_context_latch_error(ctx, -EINVAL, "query readback list bounds");
       return false;
    }
-   uint64_t begin[LOONG_QUERY_LIST_MAX][3], end[LOONG_QUERY_LIST_MAX][3],
-            partial[LOONG_QUERY_LIST_MAX][3];
-   for (unsigned i = 0; i < nb; i++)
-      if (ctx->pending_begin[i]->begin_sample_pending &&
-          !loong_query_snapshot(ctx, ctx->pending_begin[i], begin[i])) return false;
+   uint64_t end[LOONG_QUERY_LIST_MAX][2];
    for (unsigned i = 0; i < ne; i++)
-      if (!loong_query_snapshot(ctx, ctx->pending_end[i], end[i])) return false;
-   for (unsigned i = 0; i < np; i++)
-      if (!loong_query_snapshot(ctx, ctx->pending_partial[i], partial[i])) return false;
+      if (!loong_query_snapshot(ctx, ctx->pending_end[i], end[i]))
+         return false;
 
-   /* A query may carry its first and last sample in the same submission.
-    * Install the new base and partial contribution before calculating end. */
-   for (unsigned i = 0; i < nb; i++) {
-      struct loong_query *q = ctx->pending_begin[i];
-      if (!q->begin_sample_pending) continue;
-      q->begin_sample = q->sample_base = begin[i][2];
-      q->begin_sample_pending = false;
-   }
-   for (unsigned i = 0; i < np; i++) {
-      struct loong_query *q = ctx->pending_partial[i];
-      q->partial += partial[i][1] - q->sample_base;
-   }
    for (unsigned i = 0; i < ne; i++) {
       struct loong_query *q = ctx->pending_end[i];
-      if (q->type == PIPE_QUERY_TIME_ELAPSED)
-         q->result = loong_ticks_to_ns(end[i][1] - end[i][0]);
-      else if (q->type == PIPE_QUERY_TIMESTAMP)
-         q->result = loong_ticks_to_ns(end[i][0]);
-      else if (q->type == PIPE_QUERY_PRIMITIVES_EMITTED ||
-               q->type == PIPE_QUERY_PRIMITIVES_GENERATED)
-         q->result += q->partial;
-      else
-         q->result = end[i][0] - q->sample_base + q->partial;
+      q->result = loong_ticks_to_ns(end[i][1] - end[i][0]);
       q->complete = true;
       q->begun = false;
    }
-   ctx->pending_begin_count = ctx->pending_end_count = ctx->pending_partial_count = 0;
+   ctx->pending_begin_count = ctx->pending_end_count = 0;
    return true;
 }
 
-/* Emit the pending query packets as a tiny standalone IB holding just the
- * reset (0x0d) and sample (0x0c) packets -- no state block, no draw.  Used for
- * empty brackets and as the fallback when no valid draw can carry the end. */
+/* Timestamp-only fallback when a draw cannot carry the samples. */
 static void
 loong_query_flush_bare(struct loong_context *ctx)
 {
-      if (ctx->lost || ctx->acceptance_unknown || loong_context_failed(ctx)) return;
-      if (loong_batch_has_pending(ctx) && !loong_batch_flush(ctx)) return;
-      const unsigned begin_count = ctx->pending_begin_count;
-      const unsigned end_count = ctx->pending_end_count;
-      const unsigned partial_count = ctx->pending_partial_count;
-      if (begin_count > LOONG_QUERY_LIST_MAX || end_count > LOONG_QUERY_LIST_MAX ||
-          partial_count > LOONG_QUERY_LIST_MAX) {
-         ctx->lost = true;
-         return;
-      }
-      if (!begin_count && !end_count && !partial_count) return;
-      unsigned begin_dwords = 0;
-      for (unsigned i = 0; i < begin_count; i++)
-         begin_dwords +=
-            (ctx->pending_begin[i]->type == PIPE_QUERY_TIME_ELAPSED ||
-             ctx->pending_begin[i]->type == PIPE_QUERY_TIMESTAMP) ? 3
-            : ctx->pending_begin[i]->begin_sample_pending ? 0
-                                                          : 1;
-      /* A start sample is a sample packet (3 dwords) written into the third
-       * slot; it travels with the end packets so both are read the same way. */
-      unsigned begin_sample_dwords = 0;
-      for (unsigned i = 0; i < begin_count; i++)
-         if (ctx->pending_begin[i]->begin_sample_pending)
-            begin_sample_dwords += 3;
-      /* A standalone query submission is exactly
-       * [begin][end][va_lo][va_hi][0xf05]: the packets carry no state header
-       * (a leading 0x3 belongs to the 528-dword state block, not to the query
-       * command) and the stream must end with one bare 0xf05 terminator - a
-       * misaligned parser runs the following draws off into unmapped VAs. */
-      const unsigned ib_dwords =
-         begin_dwords + begin_sample_dwords + (end_count + partial_count) * 3 + 1;
-      uint32_t ib[3 * LOONG_QUERY_LIST_MAX * 3 + 1];
-      unsigned d = 0;
-      for (unsigned i = 0; i < begin_count; i++) {
-         const struct loong_query *query = ctx->pending_begin[i];
-         if (query->type == PIPE_QUERY_TIME_ELAPSED ||
-             query->type == PIPE_QUERY_TIMESTAMP) {
-            ib[d++] = (LOONG_QUERY_SELECTOR_TIMESTAMP_BEGIN << 8) |
-                      LOONG_QUERY_TIMESTAMP_OPCODE;
-            ib[d++] = (uint32_t)query->va;
-            ib[d++] = (uint32_t)(query->va >> 32);
-         } else if (!query->begin_sample_pending) {
-            ib[d++] =
-               (loong_query_selector(query->type) << 8) | UINT32_C(0x0d);
-         }
-      }
-      for (unsigned i = 0; i < begin_count; i++) {
-         const struct loong_query *query = ctx->pending_begin[i];
-         if (!query->begin_sample_pending)
-            continue;
-         ib[d++] = (loong_query_selector(query->type) << 8) | UINT32_C(0x0c);
-         ib[d++] = (uint32_t)(query->va + 16);
-         ib[d++] = (uint32_t)((query->va + 16) >> 32);
-      }
-      for (unsigned i = 0; i < end_count; i++) {
-         const struct loong_query *query = ctx->pending_end[i];
-         if (query->type == PIPE_QUERY_TIME_ELAPSED) {
-            ib[d++] = (LOONG_QUERY_SELECTOR_TIMESTAMP_END << 8) |
-                      LOONG_QUERY_TIMESTAMP_OPCODE;
-            ib[d++] = (uint32_t)(query->va + 8);
-            ib[d++] = (uint32_t)((query->va + 8) >> 32);
-         } else if (query->type == PIPE_QUERY_TIMESTAMP) {
-            ib[d++] = (LOONG_QUERY_SELECTOR_TIMESTAMP_END << 8) |
-                      LOONG_QUERY_TIMESTAMP_OPCODE;
-            ib[d++] = (uint32_t)(query->va + 8);
-            ib[d++] = (uint32_t)((query->va + 8) >> 32);
-         } else {
-            ib[d++] = (loong_query_selector(query->type) << 8) | UINT32_C(0x0c);
-            ib[d++] = (uint32_t)query->va;
-            ib[d++] = (uint32_t)(query->va >> 32);
-         }
-      }
-      for (unsigned i = 0; i < partial_count; i++) {
-         const struct loong_query *query = ctx->pending_partial[i];
-         ib[d++] = (loong_query_selector(query->type) << 8) | UINT32_C(0x0c);
-         ib[d++] = (uint32_t)(query->va + 8);
-         ib[d++] = (uint32_t)((query->va + 8) >> 32);
-      }
-      /* Bare terminator: without it the packets never retire and the fence
-       * never signals. */
-      ib[d++] = UINT32_C(0xf05);
-      if (d != ib_dwords || d > ARRAY_SIZE(ib)) {
-         ctx->lost = true;
-         return;
-      }
-      /* All query writes participate in the same owned residency/acceptance
-       * path as ordinary standalone work, including begin-only timestamps. */
-      for (unsigned i = 0; i < begin_count; ++i)
-         if (!loong_batch_add_bo(ctx, ctx->pending_begin[i]->bo)) return;
-      for (unsigned i = 0; i < end_count; ++i)
-         if (!loong_batch_add_bo(ctx, ctx->pending_end[i]->bo)) return;
-      for (unsigned i = 0; i < partial_count; ++i)
-         if (!loong_batch_add_bo(ctx, ctx->pending_partial[i]->bo)) return;
-      if (!(begin_count ? loong_batch_sync_submit_reset(ctx, ib, ib_dwords)
-                        : loong_batch_sync_submit(ctx, ib, ib_dwords)))
-         return;
-
-      loong_query_readback(ctx);
-
+   if (ctx->lost || ctx->acceptance_unknown || loong_context_failed(ctx))
       return;
+   if (loong_batch_has_pending(ctx) && !loong_batch_flush(ctx))
+      return;
+   if (ctx->pending_begin_count > LOONG_QUERY_LIST_MAX ||
+       ctx->pending_end_count > LOONG_QUERY_LIST_MAX) {
+      ctx->lost = true;
+      return;
+   }
+
+   uint32_t ib[6 * LOONG_QUERY_LIST_MAX + 1];
+   unsigned d = 0;
+   for (unsigned end = 0; end < 2; end++) {
+      unsigned count = end ? ctx->pending_end_count : ctx->pending_begin_count;
+      unsigned selector = end ? LOONG_QUERY_SELECTOR_TIMESTAMP_END
+                              : LOONG_QUERY_SELECTOR_TIMESTAMP_BEGIN;
+      for (unsigned i = 0; i < count; i++) {
+         struct loong_query *q = end ? ctx->pending_end[i] : ctx->pending_begin[i];
+         if (!loong_batch_add_bo(ctx, q->bo))
+            return;
+         uint64_t va = q->va + end * 8;
+         ib[d++] = (selector << 8) | LOONG_QUERY_TIMESTAMP_OPCODE;
+         ib[d++] = (uint32_t)va;
+         ib[d++] = (uint32_t)(va >> 32);
+      }
+   }
+   if (!d)
+      return;
+   ib[d++] = UINT32_C(0xf05);
+   if (ctx->pending_begin_count ? loong_batch_sync_submit_reset(ctx, ib, d)
+                                : loong_batch_sync_submit(ctx, ib, d))
+      loong_query_readback(ctx);
 }
 
 void
 loong_query_flush(struct loong_context *ctx)
 {
    if (ctx->lost || ctx->acceptance_unknown || loong_context_failed(ctx)) return;
-   if (!ctx->pending_begin_count && !ctx->pending_end_count &&
-       !ctx->pending_partial_count)
+   if (!ctx->pending_begin_count && !ctx->pending_end_count)
       return;
 
-   /* Prefer the raster-discarded point draw: the begin (0x0d) and end (0x0c)
-    * packets ride one IB around a real draw, whose pipeline drain orders the
-    * async counter reset before the sample.  A bare [0x0d][0x0c] IB races -
-    * the sample can read the pre-reset value - so it is only the fallback
-    * when no valid draw can carry the packets (no shaders/framebuffer, or
-    * every draw fails resource validation). */
    if (ctx->vs && ctx->fs && ctx->framebuffer.nr_cbufs &&
        ctx->framebuffer.cbufs[0].texture) {
       const unsigned failures_before = ctx->draw_failures;
@@ -669,18 +565,6 @@ loong_query_flush(struct loong_context *ctx)
    loong_query_flush_bare(ctx);
 }
 
-/* Whether a pending-end query's begin (0x0d reset) is also riding this
- * submission; decides if its 0x0c sample must go before or after the draw. */
-bool
-loong_query_begin_in_submission(const struct loong_context *ctx,
-                                const struct loong_query *query)
-{
-   for (unsigned j = 0; j < ctx->pending_begin_count; j++)
-      if (ctx->pending_begin[j] == query)
-         return true;
-   return false;
-}
-
 bool
 loong_primitives_query_active(struct loong_context *ctx)
 {
@@ -706,73 +590,20 @@ loong_query_init(struct loong_context *ctx)
    ctx->base.set_active_query_state = loong_set_active_query_state;
 }
 
-/* The blitter suspends active queries around its internal draws
- * (util_blitter_set_running_flag).  With the device-global counter the
- * only way to exclude the meta draws is to close the bracket around
- * them: sample the accumulated count into the query's second slot, and
- * re-open the bracket (0x0d reset) when the queries resume.  The final
- * result sums the pre-suspension partial and the post-resume count. */
+/* Meta draws contribute to elapsed time, but not to application counters. */
 void
 loong_set_active_query_state(struct pipe_context *pctx, bool enable)
 {
    struct loong_context *ctx = loong_context(pctx);
+   if (ctx->query_suspended == !enable)
+      return;
    loong_state_generation_bump(ctx);
-
-   if (!enable) {
-      if (ctx->query_suspended)
-         return;
-      ctx->query_suspended = true;
-      for (unsigned i = 0; i < ctx->active_query_count; ++i) {
-         struct loong_query *query = ctx->active_queries[i];
-         /* The sample-count split applies to the occlusion counter only;
-          * the blitter's wall-clock time legitimately belongs inside a
-          * TIME_ELAPSED bracket.  CPU-accumulated primitive queries just
-          * stop accumulating while suspended. */
-         const bool suspend =
-            query->type == PIPE_QUERY_OCCLUSION_COUNTER ||
-            query->type == PIPE_QUERY_OCCLUSION_PREDICATE ||
-            query->type == PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE ||
-            query->type == PIPE_QUERY_PRIMITIVES_GENERATED ||
-            query->type == PIPE_QUERY_PRIMITIVES_EMITTED;
-         if (!suspend || query->suspended)
-            continue;
-         query->suspended = true;
-         if ((query->type == PIPE_QUERY_OCCLUSION_COUNTER ||
-              query->type == PIPE_QUERY_OCCLUSION_PREDICATE ||
-              query->type == PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE))
-            loong_query_list_push(ctx->pending_partial,
-                                  &ctx->pending_partial_count,
-                                  ARRAY_SIZE(ctx->pending_partial), query);
-      }
-      /* The partial sample has to see the increments of the last application
-       * draw, and the counter posts them when a *later* draw completes: without
-       * a drain draw in between, those increments land in the post-resume
-       * bracket instead of the pre-suspension partial.  The blitter clears that
-       * follow an occluded draw are exactly that shape. */
-      if (ctx->pending_partial_count)
-         loong_query_drain_draw(ctx);
-      loong_query_flush(ctx);
-      return;
-   }
-
-   if (!ctx->query_suspended)
-      return;
-   ctx->query_suspended = false;
+   ctx->query_suspended = !enable;
    for (unsigned i = 0; i < ctx->active_query_count; ++i) {
-      struct loong_query *query = ctx->active_queries[i];
-      if (!query->suspended)
-         continue;
-      query->suspended = false;
-      if ((query->type == PIPE_QUERY_OCCLUSION_COUNTER ||
-           query->type == PIPE_QUERY_OCCLUSION_PREDICATE ||
-           query->type == PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE) &&
-          ctx->pending_begin_count < ARRAY_SIZE(ctx->pending_begin)) {
-         /* The re-opened bracket restarts the counter (0x0d), so later
-          * samples are measured from zero (loong_query.h sample_base). */
-         query->sample_base = 0;
-         query->begin_sample_pending = false;
-         ctx->pending_begin[ctx->pending_begin_count++] = query;
-      }
+      struct loong_query *q = ctx->active_queries[i];
+      if (is_occlusion(q->type) || q->type == PIPE_QUERY_PRIMITIVES_GENERATED ||
+          q->type == PIPE_QUERY_PRIMITIVES_EMITTED)
+         q->suspended = !enable;
    }
 }
 
@@ -781,15 +612,12 @@ loong_render_condition(struct pipe_context *pctx, struct pipe_query *query,
                        bool condition, enum pipe_render_cond_flag mode)
 {
    struct loong_context *ctx = loong_context(pctx);
-
-   /* The state tracker owns the reference; it clears the condition
-    * (query=NULL) before the query object can be destroyed. */
    ctx->cond_query = query;
    ctx->cond_invert = condition;
    ctx->cond_mode = mode;
    if (LOONG_DBG(LOONG_DBG_DUMP_QUERY))
-      fprintf(stderr, "loong: render_condition query=%p invert=%d mode=%u\n",
-              (void *)query, condition, mode);
+      fprintf(stderr, "loong: render_condition query=%p invert=%d\n",
+              (void *)query, condition);
 }
 
 /* True when the active render condition is satisfied.  Every query result is

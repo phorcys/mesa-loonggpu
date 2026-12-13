@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <xf86drm.h>
 
 #define WIDTH 64
 #define HEIGHT 64
@@ -277,7 +278,40 @@ int main(int argc, char **argv)
    };
    const struct pipe_draw_start_count_bias draw = {.count = 3};
    ctx->draw_vbo(ctx, &info, 0, NULL, &draw, 1);
-   ctx->flush(ctx, NULL, 0);
+   struct pipe_fence_handle *fence = NULL;
+   ctx->flush(ctx, &fence, 0);
+   struct loong_winsys *ws = loong_screen(screen)->ws;
+   int peer = open(render_node, O_RDWR | O_CLOEXEC);
+   int snapshot = -1;
+   uint32_t handle = 0;
+   bool isolated = fence && peer >= 0 &&
+      !ws->fence_export_fd((struct loong_fence *)fence, LOONG_FENCE_FD_SYNCOBJ,
+                           &snapshot) &&
+      !drmSyncobjFDToHandle(peer, snapshot, &handle) &&
+      screen->fence_finish(screen, ctx, fence, 2000000000ull) &&
+      !drmSyncobjWait(peer, &handle, 1, 0, 0, NULL) &&
+      !drmSyncobjReset(peer, &handle, 1);
+   screen->fence_reference(screen, &fence, NULL);
+   /* A recycled snapshot would be signalled by a subsequent submission. */
+   for (unsigned i = 0; isolated && i < 3; ++i) {
+      ctx->draw_vbo(ctx, &info, 0, NULL, &draw, 1);
+      ctx->flush(ctx, &fence, 0);
+      isolated = fence && screen->fence_finish(screen, ctx, fence, 2000000000ull);
+      screen->fence_reference(screen, &fence, NULL);
+   }
+   isolated = isolated && drmSyncobjWait(peer, &handle, 1, 0, 0, NULL) != 0 &&
+              !drmSyncobjSignal(peer, &handle, 1) &&
+              !drmSyncobjWait(peer, &handle, 1, 0, 0, NULL);
+   if (handle)
+      drmSyncobjDestroy(peer, handle);
+   if (snapshot >= 0)
+      close(snapshot);
+   if (peer >= 0)
+      close(peer);
+   if (!isolated) {
+      fprintf(stderr, "external syncobj isolation failed\n");
+      goto fail;
+   }
    if (loong_context(ctx)->lost) {
       fprintf(stderr, "context lost during draw\n");
       goto fail;

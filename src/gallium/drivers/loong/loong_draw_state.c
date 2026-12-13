@@ -36,6 +36,20 @@
 #include <stdio.h>
 #include <string.h>
 
+/* Views of the same backing may overlap across levels or layers. Keep
+ * depth writes late unless the fragment stage samples disjoint storage. */
+static bool
+loong_samples_depth_attachment(const struct loong_context *ctx)
+{
+   const struct loong_bo *depth = loong_resource(ctx->framebuffer.zsbuf.texture)->bo;
+   for (unsigned i = 0; i < ctx->fs_sampler_view_count; ++i) {
+      const struct pipe_sampler_view *view = ctx->fs_sampler_views[i];
+      if (view && view->texture && loong_resource(view->texture)->bo == depth)
+         return true;
+   }
+   return false;
+}
+
 static uint32_t
 loong_rt_depth_override(void)
 {
@@ -640,8 +654,12 @@ loong_build_draw_state(struct loong_context *ctx,
     * edges over the native outline. */
    const bool discard_raster =
       ctx->rasterizer->rasterizer_discard || ctx->xfb_record_pass;
+   /* Match the compiled depth-only variant even when masked attachments
+    * still define the framebuffer extent and layer selection. */
+   const bool null_target = fs && fs->key.null_fragment_export &&
+                            !fs->key.fragment_output_count;
    const unsigned export_slots =
-      !discard_raster && rt_count
+      !discard_raster && rt_count && !null_target
          ? (fs_dual_source ? rt_count : MAX2(rt_count, fs_slots))
          : 0;
    const struct pipe_surface *fallback = NULL;
@@ -784,6 +802,27 @@ loong_build_draw_state(struct loong_context *ctx,
          break;
       }
    }
+   const struct pipe_depth_stencil_alpha_state *ds = ctx->depth_stencil;
+   const bool simple_depth = has_depth_target && ds->depth_enabled &&
+      !ds->stencil[0].enabled && !ds->stencil[1].enabled &&
+      util_framebuffer_get_num_samples(&ctx->framebuffer) == 1;
+   /* An unconditional read-only pass has no dependency on stored depth.
+    * NEVER can use the empty-scissor path while keeping primitive processing,
+    * transform feedback and query packets in the draw. */
+   const bool bypass_depth = simple_depth && !ds->depth_writemask &&
+                             ds->depth_func == PIPE_FUNC_ALWAYS;
+   const bool reject_all = simple_depth && ds->depth_func == PIPE_FUNC_NEVER &&
+                           !ctx->stipple_measure_pass && fs &&
+                           !fs->binary.info.uses_ssbo &&
+                           loong_fragment_can_skip(ctx->fs);
+   /* Reject occluded texture work before executing the fragment shader.
+    * Late depth, coverage changes and memory effects require normal ordering. */
+   const bool early_texture = simple_depth && fs && fs->binary.info.uses_texture &&
+      ds->depth_func != PIPE_FUNC_ALWAYS && ds->depth_func != PIPE_FUNC_NEVER &&
+      !fs->binary.info.writes_depth && !fs->binary.info.uses_discard &&
+      !fs->binary.info.exports_coverage && !fs->binary.info.uses_ssbo &&
+      !ctx->stipple_measure_pass && loong_fragment_can_skip(ctx->fs) &&
+      !loong_samples_depth_attachment(ctx);
    const struct LG200_PIPE_ENABLES pipe = {
       .flat_shade = rasterizer->flatshade || fs_flat_input,
       /* The injected segment-start varying must come from the primitive's
@@ -824,6 +863,7 @@ loong_build_draw_state(struct loong_context *ctx,
       .point_smooth = false,
       .msaa_enable = util_framebuffer_get_num_samples(&ctx->framebuffer) == 4,
       .raster_scan = 1,
+      .early_z = early_texture,
       /* "Flip Coordinate Y" (bit 17) is deliberately left clear.  It makes
        * the rasterizer emit a TOP-DOWN fragment coordinate and a top-down
        * interpolant Y, whereas the screen advertises
@@ -835,7 +875,7 @@ loong_build_draw_state(struct loong_context *ctx,
        * The bit is NOT what inverts the geometry: the rasterizer is
        * GL-native, the state tracker owns the window inversion, and the
        * winding follows flip_winding above. */
-      .pipe_count = scissor_degenerate || ctx->query_flush,
+      .pipe_count = scissor_degenerate || ctx->query_flush || reject_all,
       /* A layered attachment takes its layer from the geometry stage; a
        * cube attachment that is NOT layered (first_layer == last_layer, the
        * glFramebufferTexture2D-per-face case) selects that face statically.
@@ -974,7 +1014,6 @@ loong_build_draw_state(struct loong_context *ctx,
              (blend_abi.rt[i].color_mask & 0xf))
             all_masked = false;
       }
-      const struct pipe_depth_stencil_alpha_state *ds = ctx->depth_stencil;
       const bool depth_stencil_write =
          ctx->framebuffer.zsbuf.texture &&
          ((ds->depth_enabled && ds->depth_writemask) ||
@@ -1017,7 +1056,7 @@ loong_build_draw_state(struct loong_context *ctx,
       .offset_units = rasterizer->offset_units * offset_unit_scale,
       .offset_factor = rasterizer->offset_scale,
       .offset_clamp = rasterizer->offset_clamp,
-      .depth_enable = ctx->depth_stencil->depth_enabled,
+      .depth_enable = ds->depth_enabled && !bypass_depth,
       .depth_write = ctx->depth_stencil->depth_writemask,
       /* LG200's depth fields are clamp enables.  Preserve Gallium's
        * independent near/far clip state by clamping each disabled plane. */
@@ -1360,7 +1399,7 @@ loong_build_draw_state(struct loong_context *ctx,
     * extent), which is what carries a fragment-written depth export to the
     * depth surface while mrt_count stays zero. */
    const bool depth_only_null_color = has_depth_target && !discard_raster &&
-                                      !rt_count;
+                                      !export_slots;
    /*
     * The null colour record must name a *mapped* address.
     *

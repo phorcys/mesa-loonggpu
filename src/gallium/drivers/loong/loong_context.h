@@ -11,6 +11,7 @@
 #include "loong_state.h"
 #include "loong_query.h"
 #include "loonggpu/common/loong_cmd.h"
+#include "loonggpu/common/loong_descriptor.h"
 #include "loonggpu/common/loong_xdma.h"
 
 #include <stdbool.h>
@@ -557,6 +558,9 @@ struct loong_context {
     * meta draws has no recorded signature yet, and "nothing to rehydrate"
     * would let a client draw sample the blit's own surface. */
    bool batch_texture_binding_dirty;
+   /* A leading clear followed only by draws independent of sampler roots. */
+   bool batch_after_clear;
+   bool vertex_map_waited;
    /* In-flight submissions (batch IBs already submitted, waiting for
     * their fences). */
    struct loong_pending_submission *in_flight[LOONG_MAX_IN_FLIGHT];
@@ -602,6 +606,12 @@ struct loong_context {
    struct loong_vertex_elements *vertex_elements;
    struct pipe_vertex_buffer vertex_buffers[LOONG_MAX_VERTEX_BUFFERS];
    unsigned vertex_buffer_count;
+   struct loong_attribute_cache {
+      uint64_t address;
+      uint32_t stride, size;
+      enum pipe_format format;
+      uint32_t words[LOONG_BUFFER_DESCRIPTOR_DWORDS];
+   } attributes[LOONG_MAX_VERTEX_ELEMENTS];
    struct pipe_viewport_state viewport;
    struct pipe_scissor_state scissor;
    uint8_t constant_data[MESA_SHADER_STAGES][LOONG_MAX_CONSTANT_DATA];
@@ -978,13 +988,9 @@ struct loong_context {
    unsigned pending_begin_count;
    struct loong_query *pending_end[LOONG_QUERY_LIST_MAX];
    unsigned pending_end_count;
-   /* Queries between begin and end, for the blitter's
-    * set_active_query_state suspension; the pre-suspension count is
-    * sampled into the query's second slot and re-begun on resume. */
+   /* Meta draws suspend application counters without ending the query. */
    struct loong_query *active_queries[LOONG_QUERY_LIST_MAX];
    unsigned active_query_count;
-   struct loong_query *pending_partial[LOONG_QUERY_LIST_MAX];
-   unsigned pending_partial_count;
    bool query_suspended;
    /* The stipple pattern texture content is stale; the upload is
     * deferred until POLYGON_STIPPLE is actually enabled (see

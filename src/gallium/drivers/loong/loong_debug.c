@@ -206,7 +206,7 @@ loong_debug_init(void)
    loong_dbg.gs_pipe_layer = -1;
    loong_dbg.z16_hw = -1;
    loong_dbg.z16_tile = -1;
-   loong_dbg.linear_2d = 1;
+   loong_dbg.linear_2d = -1;
    loong_dbg.xdma_copy = 1;
    loong_dbg.clip_planes = 0;
    loong_dbg.mipmap_blit = 0;
@@ -283,7 +283,7 @@ loong_debug_init(void)
    loong_debug_latch_int("LOONG_GS_PIPE_LAYER", -1, &loong_dbg.gs_pipe_layer);
    loong_debug_latch_int("LOONG_Z16_HW", -1, &loong_dbg.z16_hw);
    loong_debug_latch_int("LOONG_Z16_TILE", -1, &loong_dbg.z16_tile);
-   loong_debug_latch_int("LOONG_LINEAR_2D", 1, &loong_dbg.linear_2d);
+   loong_debug_latch_int("LOONG_LINEAR_2D", -1, &loong_dbg.linear_2d);
    loong_debug_latch_int("LOONG_XDMA_COPY", 1, &loong_dbg.xdma_copy);
    loong_debug_latch_int("LOONG_CLIP_PLANES", 0, &loong_dbg.clip_planes);
    loong_debug_latch_int("LOONG_MIPMAP_BLIT", 0, &loong_dbg.mipmap_blit);

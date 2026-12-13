@@ -264,11 +264,12 @@ vbo_exec_vtx_map(struct vbo_exec_context *exec)
                                GL_DYNAMIC_STORAGE_BIT |
                                GL_CLIENT_STORAGE_BIT,
                                exec->vtx.bufferobj)) {
-         /* buffer allocation worked, now map the buffer */
+         /* The fresh buffer may still have a pending VM binding. Only
+          * the initial attempt to reuse an existing buffer is a poll. */
          exec->vtx.buffer_map =
             (fi_type *)_mesa_bufferobj_map_range(ctx,
                                                  0, ctx->Const.glBeginEndBufferSize,
-                                                 accessRange,
+                                                 accessRange & ~MESA_MAP_NOWAIT_BIT,
                                                  exec->vtx.bufferobj,
                                                  MAP_INTERNAL);
       }

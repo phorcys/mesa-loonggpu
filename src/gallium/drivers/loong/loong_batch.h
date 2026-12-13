@@ -179,11 +179,10 @@ bool loong_batch_submit_empty(struct loong_context *ctx);
 bool loong_batch_sync_submit(struct loong_context *ctx, const uint32_t *ib,
                              size_t ib_dwords);
 
-/* Same submission, but the earlier work is retired before the buffer is
- * handed to the kernel.  Required whenever the buffer carries a query reset
- * packet (0x0d): the occlusion counter is an asynchronous device-global
- * accumulator, so fragments from a submission that is still in flight land
- * after the reset and are counted into the bracket it just opened. */
+bool loong_batch_submit_counter(struct loong_context *ctx, const uint32_t *ib,
+                                unsigned count);
+
+/* Retire prior submissions before the first query sample. */
 bool loong_batch_sync_submit_reset(struct loong_context *ctx, const uint32_t *ib,
                                    size_t ib_dwords);
 

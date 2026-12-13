@@ -1135,6 +1135,22 @@ main(void)
             ((struct mock_bo *)loong_image->bo)->size == 4096,
          "linear image records four-row render footprint, modifier, and aligned BO");
 
+   struct pipe_resource private_rt = image_template;
+   private_rt.width0 = 256;
+   private_rt.height0 = 256;
+   private_rt.usage = PIPE_USAGE_DEFAULT;
+   private_rt.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
+   struct pipe_resource *renderbuffer = screen->resource_create(screen, &private_rt);
+   private_rt.flags = PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY;
+   struct pipe_resource *texture_2d = screen->resource_create(screen, &private_rt);
+   CHECK(renderbuffer && loong_resource(renderbuffer)->tiled &&
+            loong_resource(renderbuffer)->tiling_mode == 2 &&
+            texture_2d && !loong_resource(texture_2d)->tiled &&
+            !loong_resource(texture_2d)->tiling_mode,
+         "private renderbuffers use tile-2 while textures keep linear DMA");
+   pipe_resource_reference(&renderbuffer, NULL);
+   pipe_resource_reference(&texture_2d, NULL);
+
    struct pipe_resource rg_attachment_template = image_template;
    rg_attachment_template.format = PIPE_FORMAT_R8_UNORM;
    rg_attachment_template.width0 = 8;
@@ -3815,6 +3831,49 @@ main(void)
                0 &&
             loong_context(ctx)->prepared_fs->binary.info.export_channels == 1,
          "depth-only draw uses a null completion export without a color target");
+   const struct loong_shader_variant *depth_only_fs = loong_context(ctx)->prepared_fs;
+   const struct pipe_blend_state masked_desc = {0};
+   void *masked_blend = ctx->create_blend_state(ctx, &masked_desc);
+   ctx->set_framebuffer_state(ctx, &draw_framebuffer);
+   ctx->bind_blend_state(ctx, masked_blend);
+   CHECK(masked_blend &&
+            test_build_full_ib(ctx, &draw_info, &direct_draw, depth_only_ib,
+                               ARRAY_SIZE(depth_only_ib), &depth_only_ib_dwords,
+                               error, sizeof(error)) &&
+            LG200_FRAGMENT_OUTPUT_CONFIG_unpack(&depth_only_ib[3 + 334],
+                                                &depth_only_output) &&
+            !depth_only_output.mrt_format &&
+            loong_context(ctx)->prepared_fs == depth_only_fs,
+         "masked depth draw reuses the depth-only shader and disables color");
+   ctx->bind_blend_state(ctx, draw_blend);
+   ctx->delete_blend_state(ctx, masked_blend);
+   CHECK(test_build_full_ib(ctx, &draw_info, &direct_draw, depth_only_ib,
+                            ARRAY_SIZE(depth_only_ib), &depth_only_ib_dwords,
+                            error, sizeof(error)) &&
+            LG200_FRAGMENT_OUTPUT_CONFIG_unpack(&depth_only_ib[3 + 334],
+                                                &depth_only_output) &&
+            depth_only_output.mrt_format &&
+            !loong_context(ctx)->prepared_fs->key.null_fragment_export,
+         "restoring the color mask restores the fragment export and target");
+   for (unsigned i = 0; i < 2; ++i) {
+      struct pipe_depth_stencil_alpha_state trivial = draw_depth_desc;
+      trivial.depth_func = i ? PIPE_FUNC_NEVER : PIPE_FUNC_ALWAYS;
+      trivial.depth_writemask = i;
+      void *state = ctx->create_depth_stencil_alpha_state(ctx, &trivial);
+      struct LG200_DEPTH_CONTROL control = {0};
+      struct LG200_PIPE_ENABLES enables = {0};
+      ctx->bind_depth_stencil_alpha_state(ctx, state);
+      CHECK(state &&
+               test_build_full_ib(ctx, &draw_info, &direct_draw, depth_only_ib,
+                                  ARRAY_SIZE(depth_only_ib), &depth_only_ib_dwords,
+                                  error, sizeof(error)) &&
+               LG200_DEPTH_CONTROL_unpack(&depth_only_ib[3 + 201], &control) &&
+               LG200_PIPE_ENABLES_unpack(&depth_only_ib[3 + 12], &enables) &&
+               enables.pipe_count == i && control.depth_enable == i,
+            "read-only ALWAYS bypasses depth and NEVER rejects rasterization");
+      ctx->bind_depth_stencil_alpha_state(ctx, draw_depth);
+      ctx->delete_depth_stencil_alpha_state(ctx, state);
+   }
    struct pipe_depth_stencil_alpha_state stencil_depth_desc =
       draw_depth_desc;
    stencil_depth_desc.stencil[0] = (struct pipe_stencil_state) {
@@ -5336,6 +5395,16 @@ main(void)
             texture_fs_variant && texture_fs_variant->binary.info.uses_texture &&
             texture_fs_variant->texture_sampler_mask == 0x5,
          "lower sparse Gallium texture units to LG200 descriptor offsets");
+   struct loong_shader_key null_texture_key = fs_key;
+   null_texture_key.null_fragment_export = true;
+   null_texture_key.fragment_output_count = 0;
+   const struct loong_shader_variant *null_texture_fs = NULL;
+   CHECK(loong_shader_get_variant(texture_fs, &null_texture_key, &null_texture_fs,
+                                  error, sizeof(error)) == LOONG_SHADER_SUCCESS &&
+            null_texture_fs && !null_texture_fs->binary.info.uses_texture &&
+            !null_texture_fs->texture_sampler_mask &&
+            !null_texture_fs->binary.info.fragment_output_slots,
+         "depth-only variants remove color-only samples before descriptor lowering");
    struct loong_shader_key texture_stipple_key = fs_key;
    texture_stipple_key.polygon_stipple = true;
    const struct loong_shader_variant *texture_stipple_variant = NULL;
@@ -5645,6 +5714,19 @@ main(void)
             compare_descriptor.depth_compare_function ==
                LG200_COMPARE_FUNCTION_GREATER_OR_EQUAL,
          "shadow draw packs the captured Z24 image and compare descriptors");
+   /* Keep the shadow sampler bound while switching the depth attachment
+    * to and from the sampled storage. Only build the state, never submit
+    * a feedback draw. */
+   for (unsigned i = 0; i < 3; ++i) {
+      struct LG200_PIPE_ENABLES shadow_pipe = {0};
+      ctx->set_framebuffer_state(ctx, i == 1 ? &packed_framebuffer : &draw_framebuffer);
+      CHECK(test_build_full_ib(ctx, &draw_info, &direct_draw, depth_only_ib,
+                               ARRAY_SIZE(depth_only_ib), &depth_only_ib_dwords,
+                               error, sizeof(error)) &&
+               LG200_PIPE_ENABLES_unpack(&depth_only_ib[3 + 12], &shadow_pipe) &&
+               shadow_pipe.early_z == (i != 1),
+            "sampling the depth attachment disables early tests until unbound");
+   }
    ctx->bind_fs_state(ctx, texture_fs);
    ctx->bind_sampler_states(ctx, MESA_SHADER_FRAGMENT, 0, 3, samplers);
    ctx->set_sampler_views(ctx, MESA_SHADER_FRAGMENT, 0, 3, 0,

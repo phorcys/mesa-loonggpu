@@ -69,6 +69,45 @@ struct loong_shader_state {
    struct loong_shader_variant_stats variant_stats;
 };
 
+bool
+loong_program_can_follow_clear(const struct loong_shader_state *shader)
+{
+   if (!shader || !shader->nir)
+      return false;
+
+   const struct shader_info *info = &shader->nir->info;
+   return !info->uses_bindless && !info->num_images && !info->num_ssbos &&
+          !info->num_abos && !BITSET_COUNT(info->images_used) &&
+          !BITSET_COUNT(info->textures_used) && !BITSET_COUNT(info->samplers_used);
+}
+
+bool
+loong_fragment_can_skip(const struct loong_shader_state *shader)
+{
+   if (!shader || !shader->nir || shader->stage != MESA_SHADER_FRAGMENT)
+      return false;
+
+   const struct shader_info *info = &shader->nir->info;
+   return !info->writes_memory && !info->uses_memory_barrier &&
+          !info->uses_bindless && !info->num_images && !info->num_ssbos &&
+          !info->num_abos && !BITSET_COUNT(info->images_used);
+}
+
+static bool
+loong_drop_color_store(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+
+   const unsigned loc = nir_intrinsic_io_semantics(intr).location;
+   if (loc != FRAG_RESULT_COLOR &&
+       (loc < FRAG_RESULT_DATA0 || loc > FRAG_RESULT_DATA7))
+      return false;
+
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
 struct loong_texture_lowering {
    bool failed;
    bool collect_only;
@@ -1716,6 +1755,16 @@ loong_shader_get_variant(void *shader_state,
       variant->polygon_stipple_sampler = sampler;
    }
 
+   /* Coverage emulation has consumed color by now. Drop unused stores before
+    * collecting sampler bindings so depth passes do not issue dead fetches. */
+   if (shader->stage == MESA_SHADER_FRAGMENT && normalized.null_fragment_export &&
+       !normalized.multisample &&
+       nir_shader_intrinsics_pass(nir, loong_drop_color_store,
+                                  nir_metadata_control_flow, NULL)) {
+      nir_opt_dce(nir);
+      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   }
+
    const unsigned texture_binding_limit =
       normalized.polygon_stipple ? LOONG_MAX_TEXTURE_BINDINGS
                                  : LOONG_MAX_TEXTURE_SAMPLERS;
@@ -2263,25 +2312,35 @@ loong_prepare_bound_shader_pair(struct pipe_context *pctx,
    gs_key.consumer_varying_mask = ctx->fs->varying_masks.smooth |
                                  ctx->fs->varying_masks.flat |
                                  ctx->fs->varying_masks.noperspective;
-   fs_key.fragment_output_count = ctx->framebuffer.nr_cbufs;
+   /* Masked depth passes can use the same SIO1 completion as a depth-only
+    * FBO. Keep the shader live for discard, depth and memory side effects.
+    * Leave multisample coverage and dual-source routing unchanged. */
+   bool masked_depth = ctx->framebuffer.zsbuf.texture && ctx->blend &&
+                       !fs_key.multisample && !fs_dual_source;
+   for (unsigned i = 0; masked_depth && i < ctx->framebuffer.nr_cbufs; ++i) {
+      unsigned rt = ctx->blend->independent_blend_enable ? i : 0;
+      if (ctx->framebuffer.cbufs[i].texture && ctx->blend->rt[rt].colormask)
+         masked_depth = false;
+   }
+   fs_key.fragment_output_count = masked_depth ? 0 : ctx->framebuffer.nr_cbufs;
    fs_key.null_fragment_export =
-      ctx->framebuffer.nr_cbufs == 0 || ctx->stipple_measure_pass ||
+      fs_key.fragment_output_count == 0 || ctx->stipple_measure_pass ||
       !ctx->fs->writes_color;
    const struct pipe_surface *fallback = NULL;
-   for (unsigned i = 0; i < ctx->framebuffer.nr_cbufs; ++i) {
+   for (unsigned i = 0; i < fs_key.fragment_output_count; ++i) {
       if (ctx->framebuffer.cbufs[i].texture) {
          fallback = &ctx->framebuffer.cbufs[i];
          break;
       }
    }
    bool mixed_integer_normalized = false;
-   for (unsigned i = 0; i < ctx->framebuffer.nr_cbufs; ++i) {
+   for (unsigned i = 0; i < fs_key.fragment_output_count; ++i) {
       const struct pipe_surface *surface = ctx->framebuffer.cbufs[i].texture
                                               ? &ctx->framebuffer.cbufs[i]
                                               : fallback;
       if (!surface || !surface->texture)
          continue;
-      for (unsigned j = i + 1; j < ctx->framebuffer.nr_cbufs; ++j) {
+      for (unsigned j = i + 1; j < fs_key.fragment_output_count; ++j) {
          const struct pipe_surface *other =
             ctx->framebuffer.cbufs[j].texture ? &ctx->framebuffer.cbufs[j]
                                               : fallback;
@@ -2293,7 +2352,7 @@ loong_prepare_bound_shader_pair(struct pipe_context *pctx,
          }
       }
    }
-   for (unsigned i = 0; i < ctx->framebuffer.nr_cbufs; ++i) {
+   for (unsigned i = 0; i < fs_key.fragment_output_count; ++i) {
       const struct pipe_surface *surface = ctx->framebuffer.cbufs[i].texture
                                               ? &ctx->framebuffer.cbufs[i]
                                               : fallback;
@@ -2313,7 +2372,7 @@ loong_prepare_bound_shader_pair(struct pipe_context *pctx,
       if (!ctx->framebuffer.cbufs[i].texture)
          fs_key.fragment_export_untyped |= (uint8_t)(1u << i);
    }
-   if (fs_dual_source && ctx->framebuffer.nr_cbufs &&
+   if (fs_dual_source && fs_key.fragment_output_count &&
        fs_key.fragment_export_formats[0] != LCO_FRAGMENT_EXPORT_UNSPECIFIED) {
       /* The index-1 output rides the next SIO1 render-target export slot
        * with the blend-control dual bit ([HW] doc 61 recapture). */

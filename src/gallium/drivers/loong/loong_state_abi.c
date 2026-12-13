@@ -2149,6 +2149,16 @@ loong_state_write_draw_arguments(struct loong_context *ctx,
                        (unsigned long long)attribute.address,
                        attribute.stride, (unsigned)attribute.size);
             }
+            struct loong_attribute_cache *cached = &ctx->attributes[i];
+            uint32_t *dst = (uint32_t *)((uint8_t *)map +
+               LOONG_ARGUMENT_ATTRIBUTE_DESCRIPTOR_OFFSET) +
+               i * LOONG_BUFFER_DESCRIPTOR_DWORDS;
+            if (cached->format == element->src_format && cached->size &&
+                cached->address == attribute.address && cached->size == attribute.size &&
+                cached->stride == attribute.stride) {
+               memcpy(dst, cached->words, sizeof(cached->words));
+               continue;
+            }
             const enum lco_vertex_input_packed packed_format =
                loong_vertex_packed_format(element->src_format);
             if (packed_format != LCO_VERTEX_INPUT_DEFAULT) {
@@ -2165,11 +2175,7 @@ loong_state_write_draw_arguments(struct loong_context *ctx,
                valid = false;
                break;
             }
-            if (!loong_pack_buffer_descriptor(
-                   (uint32_t *)((uint8_t *)map +
-                                LOONG_ARGUMENT_ATTRIBUTE_DESCRIPTOR_OFFSET) +
-                      i * LOONG_BUFFER_DESCRIPTOR_DWORDS,
-                   &attribute)) {
+            if (!loong_pack_buffer_descriptor(dst, &attribute)) {
                if (LOONG_DBG(LOONG_DBG_DUMP_VB))
                   fprintf(stderr,
                           "loong: vb pack fail: addr=%llx size=%llu stride=%u\n",
@@ -2179,6 +2185,11 @@ loong_state_write_draw_arguments(struct loong_context *ctx,
                valid = false;
                break;
             }
+            cached->format = element->src_format;
+            cached->address = attribute.address;
+            cached->stride = attribute.stride;
+            cached->size = attribute.size;
+            memcpy(cached->words, dst, sizeof(cached->words));
          }
       }
    }

@@ -14,6 +14,7 @@
 #include "loong_clear.h"
 
 #include "loong_batch.h"
+#include "loong_bpipe.h"
 #include "loong_blit.h"
 #include "loong_context.h"
 #include "loong_debug.h"
@@ -21,11 +22,33 @@
 #include "loong_screen.h"
 #include "loong_transfer.h"
 #include "util/format/u_format.h"
+#include "util/u_framebuffer.h"
 #include "util/u_inlines.h"
 #include "util/u_memory.h"
 #include "util/u_pack_color.h"
 
 #include <string.h>
+
+/* Copy from cached memory. Reading a previous span of the mapped surface
+ * back to replicate it can cost more than the entire write. */
+static void
+loong_fill_rows(uint8_t *dst, size_t stride, size_t bytes, unsigned rows,
+                const void *pixel, unsigned size)
+{
+   uint8_t pattern[1024];
+   size_t span = MIN2(bytes, sizeof(pattern));
+   if (!span || !size || size > sizeof(pattern))
+      return;
+   span = MAX2(size, span - span % size);
+   memcpy(pattern, pixel, size);
+   for (size_t n = size; n < span; n *= 2)
+      memcpy(pattern + n, pattern, MIN2(n, span - n));
+   for (unsigned y = 0; y < rows; ++y) {
+      uint8_t *row = dst + y * stride;
+      for (size_t x = 0; x < bytes; x += span)
+         memcpy(row + x, pattern, MIN2(span, bytes - x));
+   }
+}
 
 static bool
 loong_clear_resource_masked(struct loong_context *ctx,
@@ -66,16 +89,11 @@ loong_clear_resource_masked(struct loong_context *ctx,
                             &access))
       return false;
    void *map = access.ptr;
-   /* Fast path for a whole-layer, unmasked clear of an *unpadded* level:
-    * tile mode 2's element order is irrelevant when every element takes
-    * the same value, so a doubling memcpy over the whole level writes
-    * every allocated byte exactly once.  Only taken when the level's
-    * byte span holds exactly the visible rows (no power-of-two pad), so
-    * padding bytes stay untouched.  Framebuffer colour clears are handled on
-    * the GPU (loong_blitter_clear), so this path only serves linear/compact
-    * resources. */
-   if (!scissor && (mask == UINT32_MAX || mask == UINT64_MAX) &&
-       !resource->power_of_two_pad) {
+   /* Repeating a whole pixel is independent of the tile order. A low-word
+    * depth mask does not cover the stencil word of a Z32F_S8 pixel. */
+   const bool full = mask == UINT64_MAX ||
+                     (mask == UINT32_MAX && packed_size != 2 * sizeof(uint32_t));
+   if (!scissor && full && !resource->power_of_two_pad) {
       uint64_t layer_offset;
       if (loong_resource_layer_offset(resource, level, layer,
                                       &layer_offset)) {
@@ -91,15 +109,8 @@ loong_clear_resource_masked(struct loong_context *ctx,
                     (unsigned long long)level_size,
                     (unsigned long long)layer_offset,
                     packed_size ? *(const uint32_t *)packed : 0);
-         if (level_size >= packed_size) {
-            const unsigned unit = packed_size;
-            memcpy(base, packed, unit);
-            uint64_t filled = unit;
-            while (filled < level_size) {
-               const uint64_t chunk = MIN2(filled, level_size - filled);
-               memcpy(base + filled, base, chunk);
-               filled += chunk;
-            }
+         if (packed_size && level_size >= packed_size) {
+            loong_fill_rows(base, 0, level_size, 1, packed, packed_size);
             return loong_cpu_map_end(ctx, &access);
          }
       }
@@ -124,6 +135,10 @@ loong_clear_resource_masked(struct loong_context *ctx,
          uint32_t *words = (uint32_t *)base;
          const uint64_t count =
             resource->levels[level].size / sizeof(*words);
+         if (full) {
+            loong_fill_rows(base, 0, count * 4, 1, value, packed_size);
+            return loong_cpu_map_end(ctx, &access);
+         }
          for (uint64_t i = 0; i + packed_words <= count;
               i += packed_words) {
             for (unsigned w = 0; w < packed_words; ++w) {
@@ -325,6 +340,13 @@ loong_clear_resource_masked(struct loong_context *ctx,
          loong_cpu_map_end(ctx, &access);
          return false;
       }
+      /* Leave row padding and pixels outside the scissor untouched. */
+      const unsigned stride = resource->levels[level].stride;
+      if (!resource->tiled && full && sw && sh) {
+         loong_fill_rows(base + (uint64_t)sy * stride + (uint64_t)sx * block_size,
+                         stride, (size_t)sw * block_size, sh, packed, block_size);
+         return loong_cpu_map_end(ctx, &access);
+      }
       for (unsigned y = sy; y < sy + sh; ++y) {
          for (unsigned x = sx; x < sx + sw; ++x) {
             uint64_t offset = (uint64_t)y * resource->levels[level].stride +
@@ -341,7 +363,7 @@ loong_clear_resource_masked(struct loong_context *ctx,
                loong_cpu_map_end(ctx, &access);
                return false;
             }
-            if (mask == UINT32_MAX || mask == UINT64_MAX) {
+            if (full) {
                memcpy(base + offset, packed, block_size);
             } else if (block_size == sizeof(uint32_t)) {
                uint32_t value;
@@ -371,12 +393,67 @@ loong_clear_resource_masked(struct loong_context *ctx,
    return loong_cpu_map_end(ctx, &access);
 }
 
+/* Each row of tile-2 blocks is four scanlines of contiguous dwords. Only
+ * whole tiles can use a plain fill, except for padding at the level edge. */
+static bool
+loong_fill_depth_tiles(struct loong_context *ctx, struct pipe_resource *res,
+                       unsigned level, const struct pipe_box *box, uint32_t pixel)
+{
+   struct loong_resource *r = loong_resource(res);
+   if (!ctx->cs || !r->bo || !r->gpu_address ||
+       !(res->bind & PIPE_BIND_DEPTH_STENCIL) ||
+       (res->target != PIPE_TEXTURE_2D && res->target != PIPE_TEXTURE_2D_ARRAY) ||
+       res->nr_samples > 1 || res->nr_storage_samples > 1 ||
+       (res->format != PIPE_FORMAT_Z32_FLOAT &&
+        res->format != PIPE_FORMAT_S8_UINT_Z24_UNORM &&
+        res->format != PIPE_FORMAT_X8Z24_UNORM) ||
+       level > res->last_level || box->x < 0 || box->y < 0 || box->z < 0 ||
+       box->width <= 0 || box->height <= 0 || box->depth <= 0)
+      return false;
+
+   struct loong_winsys *ws = loong_screen(ctx->base.screen)->ws;
+   if (!ws->get_info(ws)->has_bpipe_queue)
+      return false;
+   const unsigned w = u_minify(res->width0, level);
+   const unsigned h = u_minify(res->height0, level);
+   const unsigned right = (unsigned)box->x + box->width;
+   const unsigned bottom = (unsigned)box->y + box->height;
+   const struct loong_resource_level *layout = &r->levels[level];
+   if (right > w || bottom > h || ((box->x | box->y) & 3) ||
+       ((right & 3) && right != w) || ((bottom & 3) && bottom != h) ||
+       layout->stride < 64 || layout->stride > UINT16_MAX ||
+       !util_is_power_of_two_nonzero(layout->stride))
+      return false;
+
+   struct loong_bpipe_fill fill = {
+      .dst = {.pitch = layout->stride, .width = align(w, 4) * 4,
+              .height = DIV_ROUND_UP(h, 4), .size = layout->size},
+      .x = box->x * 4, .y = box->y / 4,
+      .width = align(box->width, 4) * 4,
+      .height = DIV_ROUND_UP(box->height, 4), .pixel = pixel,
+   };
+   for (unsigned i = 0; i < (unsigned)box->depth; i++) {
+      uint64_t offset;
+      if (!loong_resource_layer_offset(r, level, box->z + i, &offset) ||
+          r->offset > r->alloc_size || offset > r->alloc_size - r->offset ||
+          layout->size > r->alloc_size - r->offset - offset)
+         return false;
+      fill.dst.addr = r->gpu_address + r->offset + offset;
+      uint32_t packet[LOON_BPIPE_FILL_DW];
+      unsigned dw = loong_bpipe_fill_pack(packet, ARRAY_SIZE(packet), &fill);
+      if (!dw || !loong_batch_bpipe(ctx, res, NULL, packet, dw))
+         return false;
+   }
+   return true;
+}
+
 static void
 loong_clear_texture(struct pipe_context *pctx, struct pipe_resource *resource,
                     unsigned level, const struct pipe_box *box,
                     const void *data)
 {
-   if (!resource || !box || !data || box->z < 0 || box->depth <= 0)
+   if (!resource || !box || !data || level > resource->last_level ||
+       box->z < 0 || box->depth <= 0)
       return;
    const unsigned clear_layers =
       resource->target == PIPE_TEXTURE_3D
@@ -392,6 +469,13 @@ loong_clear_texture(struct pipe_context *pctx, struct pipe_resource *resource,
    struct loong_context *ctx = loong_context(pctx);
    if (loong_bpipe_fill_rect(ctx, resource, level, box, data))
       return;
+   if ((resource->bind & PIPE_BIND_DEPTH_STENCIL) &&
+       util_format_get_blocksize(resource->format) == 4) {
+      uint32_t pixel;
+      memcpy(&pixel, data, sizeof(pixel));
+      if (loong_fill_depth_tiles(ctx, resource, level, box, pixel))
+         return;
+   }
    /* The clear below writes the storage from the CPU, so the GPU must not be
     * reading or writing the same bytes while it does.  Without this a clear
     * silently loses to work that has been accumulated but not submitted yet:
@@ -546,8 +630,7 @@ loong_clear_cpu(struct loong_context *ctx, unsigned buffers,
           * unorm integer depths and asserts on anything else. */
          if (format == PIPE_FORMAT_Z16_UNORM ||
              format == PIPE_FORMAT_Z32_FLOAT || z32f_s8) {
-            float clear_depth = depth;
-            packed |= (uint32_t)*(uint32_t *)(void *)&clear_depth;
+            packed |= fui((float)depth);
          } else {
             packed |= util_pack_z(format, depth);
          }
@@ -588,6 +671,79 @@ loong_clear_cpu(struct loong_context *ctx, unsigned buffers,
    }
 }
 
+/* Single-sample tile-2 stores both RGBA8 and D24S8 in 4x4 Morton blocks.
+ * A full overwrite needs neither depth comparison nor stencil merging.
+ * Keep the private view local so the application cannot bind arbitrary
+ * depth resources as color targets. */
+static bool
+loong_clear_packed_zs(struct loong_context *ctx, double depth, uint8_t stencil,
+                      const struct pipe_scissor_state *scissor)
+{
+   const struct pipe_surface *zs = &ctx->framebuffer.zsbuf;
+   struct pipe_resource *tex = zs->texture;
+   if (!tex || tex->target != PIPE_TEXTURE_2D || tex->last_level ||
+       zs->format != PIPE_FORMAT_S8_UINT_Z24_UNORM || tex->format != zs->format ||
+       tex->nr_samples > 1 || tex->nr_storage_samples > 1 ||
+       loong_resource(tex)->tiling_mode != 2 || !ctx->blitter ||
+       (scissor && !LOONG_DBG_VALUE(scissor_gpu_clear, 1)))
+      return false;
+
+   const uint32_t word = util_pack_z_stencil(zs->format, depth, stencil);
+   union pipe_color_union color;
+   for (unsigned i = 0; i < 4; i++)
+      color.f[i] = ubyte_to_float((word >> (8 * i)) & 0xff);
+
+   /* The saved framebuffer holds the attachment references across the draw. */
+   struct pipe_framebuffer_state saved = ctx->framebuffer;
+   ctx->framebuffer = (struct pipe_framebuffer_state) {
+      .width = saved.width, .height = saved.height, .nr_cbufs = 1,
+      .cbufs[0] = { .texture = tex, .format = PIPE_FORMAT_R8G8B8A8_UNORM },
+   };
+   loong_state_generation_bump(ctx);
+   bool ok = loong_blitter_clear(&ctx->base, PIPE_CLEAR_COLOR0, &color, 0, 0, scissor);
+   ctx->framebuffer = saved;
+   loong_state_generation_bump(ctx);
+   return ok;
+}
+
+static bool
+loong_clear_depth_layers(struct loong_context *ctx, unsigned buffers,
+                         const struct pipe_scissor_state *scissor,
+                         double depth, unsigned stencil)
+{
+   struct pipe_framebuffer_state saved = {0};
+   util_copy_framebuffer_state(&saved, &ctx->framebuffer);
+   struct pipe_framebuffer_state single = {
+      .width = saved.width, .height = saved.height, .zsbuf = saved.zsbuf,
+   };
+   bool ok = true;
+   for (unsigned i = saved.zsbuf.first_layer; i <= saved.zsbuf.last_layer; i++) {
+      single.zsbuf.first_layer = single.zsbuf.last_layer = i;
+      ctx->base.set_framebuffer_state(&ctx->base, &single);
+      if (!ctx->framebuffer_supported ||
+          !loong_blitter_clear(&ctx->base, buffers, NULL, depth, stencil, scissor)) {
+         ok = false;
+         break;
+      }
+   }
+   ctx->base.set_framebuffer_state(&ctx->base, &saved);
+   util_unreference_framebuffer_state(&saved);
+   return ok;
+}
+
+static void
+loong_trace_clear(const struct loong_context *ctx, unsigned buffers,
+                  const char *path)
+{
+   if (!LOONG_DBG(LOONG_DBG_DUMP_CLEAR))
+      return;
+   const struct pipe_framebuffer_state *fb = &ctx->framebuffer;
+   fprintf(stderr, "loong: clear path=%s mask=%#x fb=%ux%u rt0=%s zs=%s\n",
+           path, buffers, fb->width, fb->height,
+           fb->nr_cbufs ? util_format_name(fb->cbufs[0].format) : "-",
+           fb->zsbuf.texture ? util_format_name(fb->zsbuf.format) : "-");
+}
+
 static void
 loong_clear(struct pipe_context *pctx, unsigned buffers,
             uint32_t color_clear_mask, uint8_t stencil_clear_mask,
@@ -602,6 +758,52 @@ loong_clear(struct pipe_context *pctx, unsigned buffers,
    if (!ctx->framebuffer_supported ||
        (buffers & ~(PIPE_CLEAR_COLOR | PIPE_CLEAR_DEPTHSTENCIL)))
       return;
+
+   const struct pipe_surface *zs = &ctx->framebuffer.zsbuf;
+   if (buffers == PIPE_CLEAR_DEPTHSTENCIL && stencil_clear_mask == 0xff &&
+       loong_clear_packed_zs(ctx, depth, stencil, scissor)) {
+      loong_trace_clear(ctx, buffers, "gpipe-packed");
+      return;
+   }
+   if (zs->texture && zs->first_layer < zs->last_layer &&
+       zs->format == zs->texture->format && (buffers & PIPE_CLEAR_DEPTH) &&
+       (zs->format == PIPE_FORMAT_Z32_FLOAT || zs->format == PIPE_FORMAT_X8Z24_UNORM ||
+        (zs->format == PIPE_FORMAT_S8_UINT_Z24_UNORM &&
+         (buffers & PIPE_CLEAR_STENCIL) && stencil_clear_mask == 0xff))) {
+      const unsigned x = scissor ? scissor->minx : 0;
+      const unsigned y = scissor ? scissor->miny : 0;
+      const struct pipe_box box = {
+         .x = x, .y = y, .z = zs->first_layer,
+         .width = scissor ? scissor->maxx - x : ctx->framebuffer.width,
+         .height = scissor ? scissor->maxy - y : ctx->framebuffer.height,
+         .depth = zs->last_layer - zs->first_layer + 1,
+      };
+      uint32_t pixel = zs->format == PIPE_FORMAT_Z32_FLOAT ?
+                       fui((float)depth) : util_pack_z(zs->format, depth);
+      if (zs->format == PIPE_FORMAT_S8_UINT_Z24_UNORM)
+         pixel |= stencil & 0xff;
+      if (loong_fill_depth_tiles(ctx, zs->texture, zs->level, &box, pixel)) {
+         loong_trace_clear(ctx, buffers & PIPE_CLEAR_DEPTHSTENCIL, "bpipe-depth");
+         buffers &= ~PIPE_CLEAR_DEPTHSTENCIL;
+         if (!buffers)
+            return;
+      }
+   }
+
+   const unsigned ds = buffers & PIPE_CLEAR_DEPTHSTENCIL;
+   if (ds && zs->texture && zs->first_layer < zs->last_layer &&
+       zs->texture->target == PIPE_TEXTURE_2D_ARRAY &&
+       zs->texture->nr_samples <= 1 && zs->format == zs->texture->format &&
+       (zs->format == PIPE_FORMAT_S8_UINT_Z24_UNORM ||
+        zs->format == PIPE_FORMAT_Z32_FLOAT) &&
+       (!(ds & PIPE_CLEAR_STENCIL) || stencil_clear_mask == 0xff) &&
+       (!scissor || LOONG_DBG_VALUE(scissor_gpu_clear, 1)) &&
+       loong_clear_depth_layers(ctx, ds, scissor, depth, stencil)) {
+      loong_trace_clear(ctx, ds, "gpipe-layers");
+      buffers &= ~ds;
+      if (!buffers)
+         return;
+   }
 
    const struct pipe_surface *rt = &ctx->framebuffer.cbufs[0];
    if (buffers == PIPE_CLEAR_COLOR0 && color && rt->texture &&
@@ -623,8 +825,10 @@ loong_clear(struct pipe_context *pctx, unsigned buffers,
       };
       union util_color packed;
       util_pack_color_union(rt->format, &packed, color);
-      if (loong_bpipe_fill_rect(ctx, rt->texture, rt->level, &box, &packed))
+      if (loong_bpipe_fill_rect(ctx, rt->texture, rt->level, &box, &packed)) {
+         loong_trace_clear(ctx, buffers, "bpipe");
          return;
+      }
    }
 
    /* Whole-surface, unmasked, unscissored color clear: run it on the GPU as a
@@ -674,8 +878,10 @@ loong_clear(struct pipe_context *pctx, unsigned buffers,
        ctx->framebuffer.zsbuf.first_layer ==
           ctx->framebuffer.zsbuf.last_layer);
    if (gpu_clear_allowed && gpu_color_ok && gpu_ds_ok &&
-       loong_blitter_clear(pctx, buffers, color, depth, stencil, scissor))
+       loong_blitter_clear(pctx, buffers, color, depth, stencil, scissor)) {
+      loong_trace_clear(ctx, buffers, "gpipe");
       return;
+   }
 
    /* Attribute the fallback before the fill: the aggregate count alone cannot
     * tell a scissored clear from an integer attachment, so each gate below has
@@ -692,6 +898,7 @@ loong_clear(struct pipe_context *pctx, unsigned buffers,
    else
       reason = LOONG_CLEAR_CPU_BLITTER_REJECTED;
    ctx->stats.clear_cpu_reason[reason]++;
+   loong_trace_clear(ctx, buffers, "cpu");
 
    /* Count the fallback request, the pixels it had to pack, and the time it
     * spent draining plus filling. */

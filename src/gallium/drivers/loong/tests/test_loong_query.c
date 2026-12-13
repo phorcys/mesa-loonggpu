@@ -102,8 +102,9 @@ test_empty_bracket(struct pipe_context *ctx, struct mock_winsys *mock)
    ctx->set_active_query_state(ctx, false);
    ctx->set_active_query_state(ctx, true);
    const unsigned active_after_begin = lctx->active_query_count;
-   CHECK(active_after_begin >= 1 && lctx->pending_begin_count >= 1,
-         "the re-begun query is reachable from the context lists");
+   CHECK(active_after_begin == 1 && !lctx->pending_begin_count &&
+         loong_query_draw_counter(lctx) == (struct loong_query *)query,
+         "re-begun occlusion has no cross-submission packets");
 
    unsigned bo_destroys = mock->bo_destroys;
    unsigned va_frees = mock->va_frees;
@@ -128,7 +129,7 @@ test_empty_bracket(struct pipe_context *ctx, struct mock_winsys *mock)
             loong_screen(ctx->screen)->pending_destroy == NULL,
          "a forced release leaves nothing parked on the screen");
    CHECK(lctx->active_query_count == 0 && lctx->pending_begin_count == 0 &&
-            lctx->pending_end_count == 0 && lctx->pending_partial_count == 0,
+            lctx->pending_end_count == 0,
          "destroying a begun query unlinks it from every context list");
 }
 
@@ -173,28 +174,26 @@ static void
 test_bare_query_capacity(struct pipe_context *ctx, struct mock_winsys *mock)
 {
    struct loong_context *lctx = loong_context(ctx);
-   struct pipe_query *queries[3 * LOONG_QUERY_LIST_MAX] = {0};
+   struct pipe_query *queries[2 * LOONG_QUERY_LIST_MAX] = {0};
    for (unsigned i = 0; i < ARRAY_SIZE(queries); ++i) {
       queries[i] = ctx->create_query(ctx, PIPE_QUERY_TIME_ELAPSED, 0);
       CHECK(queries[i] != NULL, "create bounded query packet capacity fixture");
       if (!queries[i]) goto cleanup;
    }
    /* Encoder boundary only, no hardware/API claim: independently saturate
-    * all three bounded lists with the longest supported packet form. */
+    * both timestamp packet lists. */
    for (unsigned i = 0; i < LOONG_QUERY_LIST_MAX; ++i) {
       lctx->pending_begin[i] = (struct loong_query *)queries[i];
       lctx->pending_end[i] = (struct loong_query *)queries[LOONG_QUERY_LIST_MAX + i];
-      lctx->pending_partial[i] = (struct loong_query *)queries[2 * LOONG_QUERY_LIST_MAX + i];
    }
-   lctx->pending_begin_count = lctx->pending_end_count =
-      lctx->pending_partial_count = LOONG_QUERY_LIST_MAX;
+   lctx->pending_begin_count = lctx->pending_end_count = LOONG_QUERY_LIST_MAX;
    unsigned submits = mock->submits;
    loong_query_flush(lctx);
    CHECK(mock->submits == submits + 1 &&
-         mock->last_ib_size == (3 * 3 * LOONG_QUERY_LIST_MAX + 1) * sizeof(uint32_t) &&
+         mock->last_ib_size == (6 * LOONG_QUERY_LIST_MAX + 1) * sizeof(uint32_t) &&
          mock->last_residency_count == ARRAY_SIZE(queries) + 1 &&
-         !lctx->pending_begin_count && !lctx->pending_end_count && !lctx->pending_partial_count,
-         "maximal bare query IB owns all begin/end/partial BOs and its terminator");
+         !lctx->pending_begin_count && !lctx->pending_end_count,
+         "maximal bare query IB owns all timestamp BOs and its terminator");
 cleanup:
    for (unsigned i = 0; i < ARRAY_SIZE(queries); ++i)
       if (queries[i]) ctx->destroy_query(ctx, queries[i]);
@@ -215,8 +214,7 @@ test_primitive_query_completion(struct pipe_context *ctx,
       if (!handle) continue;
       struct loong_query *query = (struct loong_query *)handle;
       ++lctx->draw_count;
-      query->result = 17;
-      query->partial = 3;
+      query->result = 20;
       const unsigned submits = mock->submits;
       CHECK(ctx->end_query(ctx, handle) && query->complete && !query->begun &&
             !lctx->pending_begin_count && !lctx->pending_end_count &&
@@ -272,14 +270,10 @@ test_active_query_suspension(struct pipe_context *ctx)
             lctx->active_query_count == active_before + 1,
          "a begun occlusion query joins the active list");
 
-   /* The blitter suspends active queries around its internal draws; with the
-    * device-global counter the bracket is split, so the query must be marked
-    * suspended and removed from the active list. */
    ctx->set_active_query_state(ctx, false);
    ctx->set_active_query_state(ctx, false);
-   CHECK(lctx->query_suspended &&
-            lctx->pending_partial_count <= ARRAY_SIZE(lctx->pending_partial),
-         "suspending active queries is idempotent and bounded");
+   CHECK(lctx->query_suspended && !loong_query_draw_counter(lctx),
+         "meta draws cannot contribute to an application counter");
    ctx->set_active_query_state(ctx, true);
    CHECK(!lctx->query_suspended &&
             lctx->active_query_count == active_before + 1,
@@ -345,24 +339,22 @@ static void test_snapshot_publication(unsigned fault)
    CHECK(loong_test_env_init(&env), "create query snapshot fixture");
    if (!env.ctx) return;
    struct loong_context *ctx = loong_context(env.ctx);
-   struct pipe_query *handles[3] = {
-      env.ctx->create_query(env.ctx, PIPE_QUERY_OCCLUSION_COUNTER, 0),
-      env.ctx->create_query(env.ctx, PIPE_QUERY_TIME_ELAPSED, 0),
-      env.ctx->create_query(env.ctx, PIPE_QUERY_OCCLUSION_COUNTER, 0),
-   };
-   CHECK(handles[0] && handles[1] && handles[2], "allocate query snapshots");
-   if (!handles[0] || !handles[1] || !handles[2]) goto cleanup;
-   struct loong_query *q[3] = {(void *)handles[0], (void *)handles[1], (void *)handles[2]};
+   struct pipe_query *handles[3] = {0};
+   struct loong_query *q[3];
    for (unsigned i = 0; i < 3; i++) {
-      uint64_t values[] = {110, 140, 80};
+      handles[i] = env.ctx->create_query(env.ctx, PIPE_QUERY_TIME_ELAPSED, 0);
+      CHECK(handles[i], "allocate query snapshot");
+      if (!handles[i]) goto cleanup;
+      q[i] = (void *)handles[i];
+      uint64_t values[] = {110, 140 + 3 * i};
       memcpy(((struct mock_bo *)q[i]->bo)->data, values, sizeof(values));
-      q[i]->begun = true; q[i]->ended = true;
-      q[i]->result = 701; q[i]->partial = 3; q[i]->sample_base = 19;
+      q[i]->begun = q[i]->ended = true;
+      q[i]->result = 701;
+      ctx->pending_end[i] = q[i];
    }
-   q[0]->begin_sample_pending = true;
-   ctx->pending_begin[0] = q[0]; ctx->pending_begin_count = 1;
-   ctx->pending_end[0] = q[0]; ctx->pending_end[1] = q[1]; ctx->pending_end_count = 2;
-   ctx->pending_partial[0] = q[2]; ctx->pending_partial_count = 1;
+   ctx->pending_begin[0] = q[0];
+   ctx->pending_begin_count = 1;
+   ctx->pending_end_count = 3;
    query_lease_fixture(&env, LOONG_CPU_READ);
    if (fault == 1) begin_error = -EBUSY;
    if (fault == 2) env.mock.fail_bo_map = true;
@@ -370,27 +362,28 @@ static void test_snapshot_publication(unsigned fault)
    if (fault == 4) fail_end_at = 1;
    if (fault == 5) fail_end_at = 2;
    if (fault == 6) fail_unmap = true;
-   if (fault == 8) fail_end_at = 4;
-   if (fault == 7) ctx->pending_partial_count = LOONG_QUERY_LIST_MAX + 1;
+   if (fault == 8) fail_end_at = 3;
+   if (fault == 7) ctx->pending_begin_count = LOONG_QUERY_LIST_MAX + 1;
    struct loong_query before[3] = {*q[0], *q[1], *q[2]};
    unsigned maps = env.mock.bo_maps, unmaps = env.mock.bo_unmaps;
    CHECK(loong_query_readback(ctx) == !fault, "snapshot succeeds only after all ownership stages");
    CHECK(lease_begins == lease_ends && env.mock.bo_maps - maps == env.mock.bo_unmaps - unmaps,
          "query leases/maps balance on success and all failure exits");
    if (!fault) {
-      CHECK(q[0]->result == 33 && q[0]->sample_base == 80 && q[0]->complete && !q[0]->begun &&
-            !q[0]->begin_sample_pending && q[1]->result == 40 && q[1]->complete &&
-            q[2]->partial == 124 && !ctx->pending_begin_count && !ctx->pending_end_count &&
-            !ctx->pending_partial_count, "start base precedes end publication and all three lists commit");
-      CHECK(lease_begins == 4, "each consumed result is protected by a READ lease");
+      CHECK(q[0]->result == 40 && q[0]->complete && !q[0]->begun &&
+            q[1]->result == 44 && q[1]->complete && q[2]->result == 48 &&
+            !ctx->pending_begin_count && !ctx->pending_end_count,
+            "all timestamp deltas publish together");
+      CHECK(lease_begins == 3, "each consumed result is protected by a READ lease");
       unsigned attempts = lease_attempts;
-      CHECK(loong_query_readback(ctx) && lease_attempts == attempts && q[0]->result == 33 &&
-            q[2]->partial == 124, "completed lists cannot double-accumulate on a repeated readback");
+      CHECK(loong_query_readback(ctx) && lease_attempts == attempts && q[0]->result == 40,
+            "completed lists cannot double-accumulate on a repeated readback");
    } else {
       CHECK(!memcmp(&before[0], q[0], sizeof(*q[0])) &&
             !memcmp(&before[1], q[1], sizeof(*q[1])) &&
             !memcmp(&before[2], q[2], sizeof(*q[2])) &&
-            ctx->pending_begin_count == 1 && ctx->pending_end_count == 2,
+            ctx->pending_begin_count == (fault == 7 ? LOONG_QUERY_LIST_MAX + 1 : 1) &&
+            ctx->pending_end_count == 3,
             "a later snapshot failure publishes no query state, including earlier successful reads");
       CHECK(loong_context_failed(ctx), "readback failure is sticky and cannot resubmit packets");
       union pipe_query_result out, saved;
@@ -400,44 +393,100 @@ static void test_snapshot_publication(unsigned fault)
             !memcmp(&saved, &out, sizeof(out)) && env.mock.submits == submits &&
             lease_attempts == attempts, "failed result preserves caller bytes and never retries submission");
    }
-   ctx->pending_begin_count = ctx->pending_end_count = ctx->pending_partial_count = 0;
+   ctx->pending_begin_count = ctx->pending_end_count = 0;
    env.mock.fail_bo_map = env.mock.null_bo_map = false; fail_unmap = false; begin_error = 0;
 cleanup:
    for (unsigned i = 0; i < 3; i++) if (handles[i]) env.ctx->destroy_query(env.ctx, handles[i]);
    loong_test_env_fini(&env);
 }
 
-static void test_bare_snapshot_failure(bool fail)
+static void test_draw_snapshot(bool fail)
 {
    struct loong_test_env env;
-   CHECK(loong_test_env_init(&env), "create bare-query publication fixture");
+   CHECK(loong_test_env_init(&env), "create per-draw query fixture");
+   if (!env.ctx) return;
+   struct loong_context *ctx = loong_context(env.ctx);
+   struct pipe_query *a = env.ctx->create_query(env.ctx, PIPE_QUERY_OCCLUSION_COUNTER, 0);
+   struct pipe_query *b = env.ctx->create_query(env.ctx, PIPE_QUERY_OCCLUSION_PREDICATE, 0);
+   CHECK(a && b, "allocate simultaneous occlusion queries");
+   if (!a || !b) goto cleanup;
+   CHECK(env.ctx->begin_query(env.ctx, a) && env.ctx->begin_query(env.ctx, b),
+         "open overlapping queries");
+   struct loong_query *q = loong_query_draw_counter(ctx);
+   CHECK(q == (struct loong_query *)a, "one resident pair per draw");
+   if (!q) goto cleanup;
+   const uint64_t values[] = {UINT64_MAX - 14, 15};
+   memcpy(((struct mock_bo *)q->bo)->data, values, sizeof(values));
+   query_lease_fixture(&env, LOONG_CPU_READ);
+   if (fail) fail_end_at = 1;
+   unsigned submits = env.mock.submits;
+   CHECK(loong_query_finish_draw(ctx, q) == !fail && lease_begins == 1 && lease_ends == 1,
+         "one shared snapshot with balanced leases");
+   if (fail) {
+      CHECK(!q->result && !((struct loong_query *)b)->result &&
+            !env.ctx->end_query(env.ctx, a) && !q->complete,
+            "failed lease publishes neither result");
+   } else {
+      CHECK(env.ctx->end_query(env.ctx, b) && loong_query_finish_draw(ctx, q) &&
+            env.ctx->end_query(env.ctx, a), "accumulate a second draw only in a");
+      union pipe_query_result result;
+      CHECK(env.ctx->get_query_result(env.ctx, a, true, &result) && result.u64 == 60 &&
+            env.ctx->get_query_result(env.ctx, b, true, &result) && result.b &&
+            ((struct loong_query *)b)->result == 30,
+            "counter wrap and unequal overlapping query lifetimes");
+   }
+   CHECK(env.mock.submits == submits, "end does not issue a drain draw");
+cleanup:
+   if (a) env.ctx->destroy_query(env.ctx, a);
+   if (b) env.ctx->destroy_query(env.ctx, b);
+   loong_test_env_fini(&env);
+}
+
+static void test_queued_pairs(bool fail)
+{
+   struct loong_test_env env;
+   CHECK(loong_test_env_init(&env), "create queued occlusion fixture");
    if (!env.ctx) return;
    struct loong_context *ctx = loong_context(env.ctx);
    struct pipe_query *handle = env.ctx->create_query(env.ctx, PIPE_QUERY_OCCLUSION_COUNTER, 0);
-   CHECK(handle && env.ctx->begin_query(env.ctx, handle), "begin a deferred query");
-   if (handle) {
-      struct loong_query *query = (void *)handle;
-      const uint64_t values[3] = {110, 140, 80};
-      memcpy(((struct mock_bo *)query->bo)->data, values, sizeof(values));
-      ++ctx->draw_count;
-      query_lease_fixture(&env, LOONG_CPU_READ);
-      if (fail) fail_end_at = 2;
-      unsigned submits = env.mock.submits;
-      CHECK(env.ctx->end_query(env.ctx, handle) == !fail && env.mock.submits == submits + 1 &&
-            lease_begins == 2 && lease_ends == 2,
-            "bare query publishes only after shared start/end snapshots finish");
-      CHECK(query->complete == !fail && (!fail ? query->result == 30 :
-            query->result == 0 && query->begin_sample_pending &&
-            ctx->pending_begin_count == 1 && ctx->pending_end_count == 1),
-            "bare readback failure retains pending state without a false complete result");
-      if (fail) {
-         union pipe_query_result result;
-         loong_query_flush(ctx);
-         CHECK(!env.ctx->get_query_result(env.ctx, handle, true, &result) &&
-               env.mock.submits == submits + 1, "failed bare readback never retries admitted packets");
-      }
-      env.ctx->destroy_query(env.ctx, handle);
-   }
+   struct loong_query *q = (void *)handle;
+   struct mock_fence *fence = calloc(1, sizeof(*fence));
+   CHECK(handle && fence, "allocate occlusion slots and fence");
+   if (!fence) goto cleanup;
+   fence->ws = &env.mock;
+   fence->references = 1;
+   ctx->last_fence = (void *)fence;
+   if (!handle) goto cleanup;
+   CHECK(env.ctx->begin_query(env.ctx, handle), "begin queued counter");
+   const uint64_t pairs[] = {UINT64_MAX - 14, 15, 990, 1002};
+   memcpy(((struct mock_bo *)q->bo)->data, pairs, sizeof(pairs));
+   query_lease_fixture(&env, LOONG_CPU_READ);
+   loong_query_queue_pair(ctx, q);
+   loong_query_queue_pair(ctx, q);
+   CHECK(env.ctx->end_query(env.ctx, handle) && !q->complete && q->pending_pairs == 2,
+         "end returns before either sample is read");
+   union pipe_query_result result = {.u64 = 99};
+   CHECK(!env.ctx->get_query_result(env.ctx, handle, false, &result) &&
+         result.u64 == 99 && !lease_attempts && !env.mock.last_fence_timeout,
+         "nonblocking poll ignores unfinished slots");
+   fence->signaled = true;
+   begin_error = -EBUSY;
+   CHECK(!env.ctx->get_query_result(env.ctx, handle, false, &result) &&
+         result.u64 == 99 && !lease_timeout && !loong_context_failed(ctx),
+         "pending CPU ownership is retryable");
+   begin_error = 0;
+   if (fail) fail_end_at = 1;
+   CHECK(env.ctx->get_query_result(env.ctx, handle, true, &result) == !fail &&
+         lease_begins == 1 && lease_ends == 1, "one read lease for both draws");
+   if (fail)
+      CHECK(result.u64 == 99 && !q->complete && !q->result && q->pending_pairs == 2,
+            "failed readback never publishes partial sums");
+   else
+      CHECK(result.u64 == 42 && !q->pending_pairs && !q->last_write &&
+            env.ctx->get_query_result(env.ctx, handle, false, &result) &&
+            result.u64 == 42 && lease_begins == 1, "publish exactly once");
+cleanup:
+   if (handle) env.ctx->destroy_query(env.ctx, handle);
    loong_test_env_fini(&env);
 }
 
@@ -539,8 +588,10 @@ main(void)
    for (unsigned i = 0; i < 9; i++) test_snapshot_publication(i);
    for (unsigned i = 0; i < 5; i++) test_stats_result(i);
    test_timestamp_producer_failure();
-   test_bare_snapshot_failure(false);
-   test_bare_snapshot_failure(true);
+   test_draw_snapshot(false);
+   test_draw_snapshot(true);
+   test_queued_pairs(false);
+   test_queued_pairs(true);
    struct loong_test_env env;
    if (!loong_test_env_init(&env)) {
       fprintf(stderr, "FAIL: create the mock screen and context\n");

@@ -294,13 +294,8 @@ struct loong_debug_flags {
    int gs_pipe_layer;       /* LOONG_GS_PIPE_LAYER, default -1 (unset) */
    int z16_hw;              /* LOONG_Z16_HW, default -1 (native carrier) */
    int z16_tile;            /* LOONG_Z16_TILE, default -1 (tiling 2) */
-   /* LOONG_LINEAR_2D, default 1.  Lay single-level colour 2D images out
-    * linearly instead of in Morton tile-2 (loong_linear_2d_layout).  The
-    * sampler and the render target both take the tiling index from the
-    * resource, and linear is the only layout the copy engine can express, so
-    * this is what turns a pixel-buffer-object transfer into a DMA copy.  0
-    * restores the tile-2 layout.  Diagnostics class: a release build keeps
-    * the linear default. */
+   /* LOONG_LINEAR_2D defaults to automatic selection. Override eligible
+    * single-level color images with 1 for linear or 0 for tile-2. */
    int linear_2d;
    /* LOONG_XDMA_COPY, default 1.  0 keeps every buffer and image copy on the
     * CPU path: the control for anything that only happens with the copy engine

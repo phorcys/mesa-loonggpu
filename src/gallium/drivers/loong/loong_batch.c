@@ -1418,8 +1418,12 @@ loong_batch_add_resource(struct loong_context *ctx, struct pipe_resource *res)
    /* Different resource views may share a BO but own distinct VA mappings.
     * Keep each resource alive, deduplicating BO residency independently. */
    bool retained = false;
-   for (unsigned i = 0; i < ctx->batch_resource_count; ++i)
-      retained |= ctx->batch_resources[i] == res;
+   for (unsigned i = 0; i < ctx->batch_resource_count; ++i) {
+      if (ctx->batch_resources[i] == res) {
+         retained = true;
+         break;
+      }
+   }
    if (!retained && ctx->batch_resource_count >= LOONG_BATCH_MAX_BOS) {
       ctx->stats.residency_rejects++;
       return false;
@@ -3648,6 +3652,24 @@ loong_batch_submit_current(struct loong_context *ctx, bool wait)
 }
 
 bool
+loong_batch_submit_counter(struct loong_context *ctx, const uint32_t *ib,
+                           unsigned count)
+{
+   /* One complete draw with both samples, no preamble or timestamps.
+    * finish_segments supplies END_COMMAND and its normal padding. */
+   if (ctx->batch_dwords || ctx->batch_segment_count || ctx->batch_bpipe ||
+       count != LOONG_FULL_STATE_USED_DWORDS - 1 + 6 ||
+       count + loong_batch_reserve(ctx) > LOONG_BATCH_SEGMENT_DWORDS ||
+       !loong_batch_ib_begin(ctx))
+      return false;
+   memcpy(loong_batch_ib_base_map(ctx), ib, count * sizeof(*ib));
+   ctx->batch_dwords = count;
+   ctx->batch_draw_count = 1;
+   loong_arg_register_block(ctx);
+   return loong_batch_flush_site(ctx, LOONG_FLUSH_SITE_DRAW_SYNC);
+}
+
+bool
 loong_batch_flush(struct loong_context *ctx)
 {
    return loong_batch_flush_site(ctx, LOONG_FLUSH_SITE_OTHER);
@@ -3963,19 +3985,7 @@ loong_batch_sync_submit_common(struct loong_context *ctx, const uint32_t *ib,
        !loong_batch_flush_site(ctx, LOONG_FLUSH_SITE_DRAW_SYNC))
       return false;
 
-   /* drain_first: the buffer about to be submitted contains an occlusion
-    * counter reset (0x0d) and the counter is an asynchronous, device-global
-    * accumulator.  Ring ordering places the reset packet after the earlier
-    * submissions, but not after their fragments have reached the counter's
-    * pipeline stage: fragments still in flight from a submission queued before
-    * this one retire *after* the reset and are added to the bracket that was
-    * just opened.  A clear submitted a couple of submissions earlier therefore
-    * lands inside the bracket and makes the predicate report a target that was
-    * entirely scissored away.  Retiring the earlier submissions before the
-    * reset is what makes the count exact. */
-   if (drain_first && getenv("LOONG_DUMP_QUERY"))
-      fprintf(stderr, "loong: query reset drain: in_flight=%u pending=%d\n",
-              ctx->in_flight_count, ctx->batch_dwords ? 1 : 0);
+   /* Retire earlier work before sampling the start of a query interval. */
    if (drain_first && !loong_batch_wait_all(ctx))
       return false;
 

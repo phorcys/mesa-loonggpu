@@ -71,26 +71,14 @@ loong_linear_image_layout(const struct pipe_resource *tmpl, uint32_t stride,
    return true;
 }
 
-/* A single-level colour 2D image that nothing shares is laid out linearly:
- * rows back to back at the level pitch, no Morton swizzle.
- *
- * Two contracts make that the better layout here:
- *   - the sampler and the render target take the tiling index from the
- *     resource (loong_state_abi.c / loong_draw_state.c), so a linear image is
- *     sampled and rendered as linear;
- *   - the copy engine only speaks linear (LG200_XDMA_COPY carries addresses
- *     and pitches, no swizzle), so the image-copy path refuses a tiled image
- *     and tile-2 stays the layout of colour attachments.
- *
- * GL cannot say at creation whether the application will later render to a
- * texture - st asks for PIPE_BIND_RENDER_TARGET on every colour texture - so
- * the shape here is the narrow one: one level, no MSAA, no array, no carrier
- * conversion, and nothing scanned out or shared.  Everything else, and every
- * depth surface, keeps tile-2. */
+/* Keep ordinary single-level textures linear for XDMA transfers. The state
+ * tracker also sets RENDER_TARGET on textures, but marks them TEXTURING_MORE_LIKELY
+ * while leaving private renderbuffers unflagged. */
 static bool
 loong_linear_2d_layout(const struct pipe_resource *tmpl)
 {
-   if (LOONG_DBG_VALUE(linear_2d, 1) <= 0)
+   const int linear = LOONG_DBG_VALUE(linear_2d, -1);
+   if (linear == 0)
       return false;
    if (tmpl->target != PIPE_TEXTURE_2D || tmpl->last_level != 0 ||
        tmpl->nr_samples > 1 || tmpl->depth0 > 1 || tmpl->array_size > 1)
@@ -101,6 +89,14 @@ loong_linear_2d_layout(const struct pipe_resource *tmpl)
       return false;
    if (tmpl->bind & (PIPE_BIND_SCANOUT | PIPE_BIND_SHARED | PIPE_BIND_LINEAR |
                      PIPE_BIND_CURSOR))
+      return false;
+   /* Tile-2 improves GPIPE color writes and blending. Keep small surfaces
+    * linear where transfer and setup costs can dominate. */
+   if (linear < 0 && tmpl->usage == PIPE_USAGE_DEFAULT && !tmpl->flags &&
+       tmpl->bind == (PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW) &&
+       (tmpl->format == PIPE_FORMAT_R8G8B8A8_UNORM ||
+        tmpl->format == PIPE_FORMAT_B8G8R8A8_UNORM) &&
+       (uint64_t)tmpl->width0 * tmpl->height0 >= 256 * 256)
       return false;
    return true;
 }
@@ -373,8 +369,19 @@ loong_msaa_layout(const struct pipe_resource *tmpl,
 }
 
 static bool
-loong_cacheable_image(const struct pipe_resource *res, uint64_t size)
+loong_cacheable_resource(const struct pipe_resource *res, uint64_t size)
 {
+   /* Stream uploads can retain their VA and backing after the same
+    * reference and retirement checks as private render targets. */
+   if (res->target == PIPE_BUFFER)
+      return res->usage == PIPE_USAGE_STREAM && size <= 2 * 1024 * 1024 &&
+             (res->flags & PIPE_RESOURCE_FLAG_SINGLE_THREAD_USE) &&
+             !(res->flags & ~(PIPE_RESOURCE_FLAG_SINGLE_THREAD_USE |
+                              PIPE_RESOURCE_FLAG_MAP_PERSISTENT |
+                              PIPE_RESOURCE_FLAG_MAP_COHERENT)) &&
+             !(res->bind & ~(PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER |
+                             PIPE_BIND_CONSTANT_BUFFER));
+
    return res->target == PIPE_TEXTURE_2D && !res->last_level &&
           res->nr_samples <= 1 && res->nr_storage_samples <= 1 &&
           res->array_size == 1 && size <= 2 * 1024 * 1024 &&
@@ -421,11 +428,12 @@ loong_resource_allocate(struct pipe_screen *pscreen,
                                &alloc_size))
       return NULL;
 
-   if (info->has_bpipe_queue && loong_cacheable_image(tmpl, alloc_size)) {
+   if (info->has_bpipe_queue && loong_cacheable_resource(tmpl, alloc_size)) {
       simple_mtx_lock(&screen->pending_destroy_lock);
-      for (unsigned i = 0; i < ARRAY_SIZE(screen->image_cache); i++) {
-         struct loong_resource *cached = screen->image_cache[i];
-         if (!cached || cached->alloc_size != alloc_size ||
+      for (unsigned i = 0; i < ARRAY_SIZE(screen->resource_cache); i++) {
+         struct loong_resource *cached = screen->resource_cache[i];
+         if (!cached || cached->base.target != tmpl->target ||
+             cached->alloc_size != alloc_size ||
              cached->alloc_alignment != allocation_alignment ||
              cached->base.width0 != tmpl->width0 || cached->base.height0 != tmpl->height0 ||
              cached->base.format != tmpl->format || cached->base.bind != tmpl->bind ||
@@ -433,7 +441,7 @@ loong_resource_allocate(struct pipe_screen *pscreen,
              cached->base.usage != tmpl->usage || cached->modifier != modifier ||
              cached->stride != stride || cached->layout_size != layout_size)
             continue;
-         screen->image_cache[i] = NULL;
+         screen->resource_cache[i] = NULL;
          simple_mtx_unlock(&screen->pending_destroy_lock);
          cached->base = *tmpl;
          cached->base.screen = pscreen;
@@ -1422,10 +1430,10 @@ loong_screen_release_locked(struct loong_screen *screen, bool force)
    simple_mtx_lock(&screen->pending_destroy_lock);
    struct loong_resource *resource = screen->pending_destroy;
    if (force) {
-      for (unsigned i = 0; i < ARRAY_SIZE(screen->image_cache); i++) {
-         struct loong_resource *cached = screen->image_cache[i];
+      for (unsigned i = 0; i < ARRAY_SIZE(screen->resource_cache); i++) {
+         struct loong_resource *cached = screen->resource_cache[i];
          if (cached) {
-            screen->image_cache[i] = NULL;
+            screen->resource_cache[i] = NULL;
             cached->pending_destroy_next = resource;
             resource = cached;
          }
@@ -1488,12 +1496,12 @@ loong_screen_release_locked(struct loong_screen *screen, bool force)
          simple_mtx_unlock(&screen->context_lock);
          if (!force && screen->ws->get_info(screen->ws)->has_bpipe_queue &&
              !resource->imported && !resource->retired && !resource->map_count &&
-             loong_cacheable_image(&resource->base, resource->alloc_size)) {
+             loong_cacheable_resource(&resource->base, resource->alloc_size)) {
             loong_screen_bo_access_forget(screen, resource->bo);
             simple_mtx_lock(&screen->pending_destroy_lock);
-            for (unsigned i = 0; i < ARRAY_SIZE(screen->image_cache); i++) {
-               if (!screen->image_cache[i]) {
-                  screen->image_cache[i] = resource;
+            for (unsigned i = 0; i < ARRAY_SIZE(screen->resource_cache); i++) {
+               if (!screen->resource_cache[i]) {
+                  screen->resource_cache[i] = resource;
                   resource = NULL;
                   break;
                }

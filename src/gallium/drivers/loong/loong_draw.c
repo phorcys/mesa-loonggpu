@@ -1944,11 +1944,6 @@ loong_draw_add_residency(struct loong_context *ctx,
                   UINT64_C(0x100000001b3);
    signature = (signature ^ (uint64_t)ctx->pending_end_count) *
                UINT64_C(0x100000001b3);
-   signature = (signature ^ (uint64_t)ctx->pending_partial_count) *
-               UINT64_C(0x100000001b3);
-   for (unsigned i = 0; i < ctx->pending_partial_count; ++i)
-      signature = (signature ^ ctx->pending_partial[i]->va) *
-                  UINT64_C(0x100000001b3);
    /* The ends are the same list from the other side: the count alone does not
     * name them, and two draws that end one query each can hold the same count
     * with different buffers.  A hit here has to mean "the list below is
@@ -1959,7 +1954,7 @@ loong_draw_add_residency(struct loong_context *ctx,
    /* The begins are registered further down (pending_begin[i]->bo) but were
     * the one member of that list this hash did not name: a draw that starts a
     * query and ends none has the same attachments, variants, bindings and
-    * end/partial counts as the draw before it, so it took the fast path and the
+    * end counts as the draw before it, so it took the fast path and the
     * begin's query buffer never joined the submission - while the draw's record
     * still carries the begin packet naming that buffer's GPU address.  That is
     * the "address the state block names, buffer the submission does not list"
@@ -2078,9 +2073,13 @@ loong_draw_add_residency(struct loong_context *ctx,
          }
 
       } else {
+         unsigned seen = 0;
          for (unsigned i = 0; i < ctx->vertex_elements->count; ++i) {
             const unsigned buffer =
                ctx->vertex_elements->elements[i].vertex_buffer_index;
+            if (seen & BITFIELD_BIT(buffer))
+               continue;
+            seen |= BITFIELD_BIT(buffer);
             residency_ok &= loong_batch_add_resource(
                ctx, ctx->vertex_buffers[buffer].buffer.resource);
          }
@@ -2258,19 +2257,12 @@ loong_draw_add_residency(struct loong_context *ctx,
       residency_ok &= loong_batch_add_resource(
          ctx, draw_info->index.resource);
    }
-   /* The query packets ride this draw's record: the end and partial samples
-    * always, and a begin sample that was still queued when the record was built
-    * (loong_draw_vbo appends them next to the state block).  Every one of them
-    * names the query's GPU address, so the query buffer belongs in the list
-    * exactly like the buffers the state block names. */
+   /* Timestamp packets reference these buffers just like the draw state. */
    for (unsigned i = 0; i < ctx->pending_begin_count; i++) {
       residency_ok &= loong_batch_add_bo(ctx, ctx->pending_begin[i]->bo);
    }
    for (unsigned i = 0; i < ctx->pending_end_count; i++) {
       residency_ok &= loong_batch_add_bo(ctx, ctx->pending_end[i]->bo);
-   }
-   for (unsigned i = 0; i < ctx->pending_partial_count; i++) {
-      residency_ok &= loong_batch_add_bo(ctx, ctx->pending_partial[i]->bo);
    }
    loong_draw_trace_texture_mask(ctx);
    if (residency_ok) {
@@ -2456,7 +2448,7 @@ loong_rect_draw(struct loong_context *ctx, const struct pipe_draw_info *info,
 {
    if (ctx->meta_draw_depth || ctx->gs || ctx->so_target_count ||
        ctx->active_query_count || ctx->pending_begin_count || ctx->pending_end_count ||
-       ctx->pending_partial_count || info->index_size || info->instance_count != 1 ||
+       info->index_size || info->instance_count != 1 ||
        info->start_instance || draw->start || draw->count != 4 ||
        !ctx->framebuffer_supported || ctx->framebuffer.nr_cbufs != 1 ||
        ctx->framebuffer.samples > 1 || !ctx->viewport_valid ||
@@ -2630,16 +2622,11 @@ loong_draw_vbo(struct pipe_context *pctx,
    if (!ctx->meta_draw_depth && !loong_render_condition_active(pctx))
       return;
 
-   /* A begun occlusion bracket defers its start sample to here: the drain and
-    * the sample have to be submitted before this draw's own packets, or the
-    * sample would ride the end of this submission and count this draw's
-    * fragments into the bracket's start. */
    if (info && draws && num_draws == 1 && !indirect && !drawid_offset &&
        loong_rect_draw(ctx, info, draws))
       return;
    if (ctx->batch_bpipe && !loong_batch_flush(ctx))
       return;
-   loong_query_flush_pending_begin(ctx);
    /* LOONG_DUMP_FB's framebuffer sequence says which state was set; this says
     * which target each draw actually lands on.  A reference pattern drawn after
     * a blit left GL_DRAW_FRAMEBUFFER pointing elsewhere differs only there: the
@@ -2655,6 +2642,16 @@ loong_draw_vbo(struct pipe_context *pctx,
               ctx->framebuffer.nr_cbufs ? ctx->framebuffer.cbufs[0].nr_samples
                                         : ctx->framebuffer.samples,
               ctx->framebuffer.nr_cbufs, (unsigned)ctx->meta_draw_depth);
+   /* Start a fresh IB after the clear and keep subsequent independent
+    * draws together. The next sampler user must still flush the roots. */
+   /* If the last vertex update stalled on the GPU, submit the leading clear
+    * early to overlap it with CPU preparation of the next draw. */
+   const bool after_clear = ctx->batch_after_clear && !ctx->vertex_map_waited &&
+      !ctx->meta_draw_depth &&
+      !ctx->gs && ctx->rasterizer && !ctx->rasterizer->poly_stipple_enable &&
+      loong_program_can_follow_clear(ctx->vs) && loong_program_can_follow_clear(ctx->fs);
+   if (!ctx->meta_draw_depth && !ctx->blit_clear_active)
+      ctx->vertex_map_waited = false;
    /* A blitter (meta) draw since the last client draw installed its own
     * descriptor roots - the source and destination surfaces it bound - and the
     * hardware keeps them for the next state record of the same submission.  A
@@ -2665,7 +2662,7 @@ loong_draw_vbo(struct pipe_context *pctx,
     *
     * So a client draw that follows a meta draw starts its own submission.  The
     * cost is one submission per draw that follows a clear or a blit. */
-   if (!ctx->meta_draw_depth && ctx->batch_texture_binding_dirty &&
+   if (!ctx->meta_draw_depth && !after_clear && ctx->batch_texture_binding_dirty &&
        loong_batch_has_pending(ctx) &&
        !loong_batch_flush_site(ctx, LOONG_FLUSH_SITE_DRAW_SAMPLED_TEXTURE)) {
       loong_xfb_expansion_clear(ctx);
@@ -3430,49 +3427,14 @@ loong_draw_vbo(struct pipe_context *pctx,
       return;
    }
 
-   /* Sized for the 528-dword envelope, the border preamble and the worst case
-    * query packet footprint: every begin entry takes at most three dwords
-    * (time-elapsed/timestamp), every end and every suspended-partial entry
-    * four, and the three lists are independent. */
-   uint32_t ib[LOONG_FULL_STATE_IB_DWORDS +
+   struct loong_query *counter = loong_query_draw_counter(ctx);
+   /* One pair of occlusion samples plus independent timestamp lists. */
+   uint32_t ib[LOONG_FULL_STATE_IB_DWORDS + 6 +
                LOONG_BORDER_TABLE_PREAMBLE_DWORDS + 48 +
-               LOONG_QUERY_LIST_MAX * (3 + 4 + 4)];
+               LOONG_QUERY_LIST_MAX * (3 + 4)];
    size_t ib_dwords = 0;
-   /* Query packets ride this submission: begin = bare dword at the absolute IB
-    * start; end = [0x3, selector|0x0c, va_lo, va_hi] at the absolute IB end,
-    * after the [0x3, 0xf05] state terminator/end command so the sample sees the
-    * drained pipeline.  Suspended queries additionally sample their
-    * pre-suspension count into the second slot (va + 8) with the same packet
-    * form.
-    *
-    * Only the sizes are counted here: their offsets are offsets into the
-    * emitted record, so the packets are written in the synchronous branch
-    * below, after loong_cmd_emit_state_record() has filled the buffer. */
-   unsigned begin_dwords = 0;
-   for (unsigned i = 0; i < ctx->pending_begin_count; i++)
-      begin_dwords +=
-         (ctx->pending_begin[i]->type == PIPE_QUERY_TIME_ELAPSED ||
-          ctx->pending_begin[i]->type == PIPE_QUERY_TIMESTAMP) ? 3
-         : (ctx->pending_begin[i]->type == PIPE_QUERY_PRIMITIVES_EMITTED ||
-            ctx->pending_begin[i]->type == PIPE_QUERY_PRIMITIVES_GENERATED)
-              ? 0
-              /* The counter start is a *sample* written into the third slot
-               * (va + 16) and it goes where the end packets go, after the
-               * record's terminator, so its value is drained like the end's
-               * and the bracket needs no reset (loong_query.h). */
-         : ctx->pending_begin[i]->begin_sample_pending ? 0
-                                                       : 1;
-   /* PRIMITIVES_GENERATED is accumulated CPU-side (like EMITTED): the hardware
-    * primitive counter is unreliable for the padded wave (3 points count 7), so
-    * it emits no packets. */
-   unsigned end_dwords = 0;
-   for (unsigned i = 0; i < ctx->pending_begin_count; i++)
-      if (ctx->pending_begin[i]->begin_sample_pending)
-         end_dwords += 4;
-   for (unsigned i = 0; i < ctx->pending_end_count; i++)
-      if (ctx->pending_end[i]->type != PIPE_QUERY_PRIMITIVES_GENERATED)
-         end_dwords += 4;
-   end_dwords += ctx->pending_partial_count * 4;
+   const unsigned begin_dwords = ctx->pending_begin_count * 3 + (counter ? 3 : 0);
+   const unsigned end_dwords = ctx->pending_end_count * 4 + (counter ? 3 : 0);
    if (LOONG_DBG(LOONG_DBG_DUMP_IB)) {
       FILE *f = fopen(loong_dbg.dump_ib_path, "ab");
       if (f) {
@@ -3507,9 +3469,7 @@ loong_draw_vbo(struct pipe_context *pctx,
     *
     * Query packets make the IB longer than the 528-dword envelope, which the
     * compact batch cannot hold (loong_batch_append refuses a block whose length
-    * differs).  A pending begin packet (0x0d) is emitted by this draw, so it
-    * must take the synchronous path too -- otherwise the append is refused
-    * twice, the draw is dropped and the bracket reports the untouched counter.
+    * differs). Keep both samples and the draw in one standalone DRM EXEC.
     * PRIMITIVES_EMITTED/GENERATED emit no packet and contribute no dwords, so
     * they keep the batched path. */
    const bool sync_debug_all = LOONG_DBG(LOONG_DBG_SYNC_ALL);
@@ -3684,7 +3644,13 @@ loong_draw_vbo(struct pipe_context *pctx,
    }
    record_has_preamble = prepend_preamble;
 
-   if (synchronous) {
+   const bool async_counter = counter && ctx->active_query_count == 1 &&
+      !sync_debug_all && !sync_meta && !sync_blit_clear && !sync_user_index &&
+      !ctx->border_color_lock_held && !record_has_preamble &&
+      !ctx->pending_begin_count && !ctx->pending_end_count &&
+      ib_dwords == LOONG_BATCH_STATE_DWORDS && !loong_dbg.ib_pad &&
+      !loong_dbg.draw_mark && !loong_dbg.check_ib_tail;
+   if (synchronous && !async_counter) {
       ctx->stats.draws_sync++;
       /* Record which conditions forced this draw onto the wait path: one draw
        * can trip several, and each is counted once. */
@@ -4157,13 +4123,7 @@ loong_draw_vbo(struct pipe_context *pctx,
        * only the window form needs it appended.  The border preamble is part of
        * the submitted stream but not of the record, so the record length alone
        * is also six dwords short. */
-      /* Where a query end packet goes: immediately past the record's own end
-       * command, so the sample is the last thing the command processor reads.
-       * The 528-dword envelope carries that command at
-       * LOONG_FULL_STATE_USED_DWORDS - 1 and pads after it, so "past the end
-       * command" is inside the envelope, not at its end - appending after the
-       * pad puts the sample past the 0xf05 the parser stops on, and the sample
-       * never executes. */
+      /* The tail starts just after END_COMMAND, before any envelope padding. */
       size_t query_tail_offset = 0;
       {
          const size_t preamble_dwords =
@@ -4181,145 +4141,77 @@ loong_draw_vbo(struct pipe_context *pctx,
                preamble_dwords + LOONG_FULL_STATE_USED_DWORDS;
          }
       }
-      /* Query packets ride this draw's own submission (see sync_query_packet
-       * above): begin = bare dword at the absolute IB start, end packets past
-       * the record's own end command so the sample sees the drained pipeline.
-       * They are written HERE, once the record, its border preamble and its
-       * 0xf05 tail exist, because every offset below is an offset into that
-       * record.  Writing them where the sizes are counted - before
-       * loong_cmd_emit_state_record() filled the buffer - puts the begin packet
-       * under the record that then overwrites it, and makes
-       * (ib_dwords - tail_offset) underflow for a pending end packet: the draw
-       * dies in memmove and the GPU is left holding a submission nothing
-       * retires (fault + reset). */
+      /* loonggpu_job_emit holds the GPIPE emit lock across the whole EXEC.
+       * Keep both samples in this IB so no other context's draw or reset
+       * can enter the delta. Never reset the shared counter here. */
+      if (counter && (!async_counter ||
+                      counter->pending_pairs >= ws->bo_get_size(counter->bo) / 16) &&
+          !loong_query_collect(ctx, counter, true)) {
+         loong_xfb_expansion_clear(ctx);
+         ctx->draw_failures++;
+         return;
+      }
+      const uint64_t pair_va = counter ? counter->va + 16 * counter->pending_pairs : 0;
       if (begin_dwords) {
-         memmove(ib + begin_dwords, ib, ib_dwords * sizeof(uint32_t));
+         memmove(ib + begin_dwords, ib, ib_dwords * sizeof(*ib));
          unsigned p = 0;
-         for (unsigned i = 0; i < ctx->pending_begin_count; i++) {
-            const struct loong_query *query = ctx->pending_begin[i];
-            if (query->type == PIPE_QUERY_TIME_ELAPSED ||
-                query->type == PIPE_QUERY_TIMESTAMP) {
-               /* begin timestamp: [selector 1<<8 | 0x13, va_lo,
-                * va_hi]. */
-               ib[p++] = (LOONG_QUERY_SELECTOR_TIMESTAMP_BEGIN << 8) |
-                         LOONG_QUERY_TIMESTAMP_OPCODE;
-               ib[p++] = (uint32_t)query->va;
-               ib[p++] = (uint32_t)(query->va >> 32);
-            } else if (query->type == PIPE_QUERY_PRIMITIVES_EMITTED) {
-               /* No begin packet: the Streamout End footer samples the
-                * per-draw count. */
-            } else if (query->type == PIPE_QUERY_PRIMITIVES_GENERATED) {
-               /* No packet: the count is accumulated CPU-side. */
-            } else if (!query->begin_sample_pending) {
-               /* Re-opening after a blitter suspension still uses the reset
-                * form: that bracket restarts the count and its result is
-                * partial + post-resume (loong_query.h reset_semantics). */
-               ib[p++] =
-                  (loong_query_selector(query->type) << 8) | UINT32_C(0x0d);
-            }
+         for (unsigned i = 0; i < ctx->pending_begin_count; ++i) {
+            uint64_t va = ctx->pending_begin[i]->va;
+            ib[p++] = (LOONG_QUERY_SELECTOR_TIMESTAMP_BEGIN << 8) |
+                      LOONG_QUERY_TIMESTAMP_OPCODE;
+            ib[p++] = (uint32_t)va;
+            ib[p++] = (uint32_t)(va >> 32);
+         }
+         if (counter) {
+            ib[p++] = (LOONG_QUERY_SELECTOR_OCCLUSION << 8) | UINT32_C(0x0c);
+            ib[p++] = (uint32_t)pair_va;
+            ib[p++] = (uint32_t)(pair_va >> 32);
          }
          ib_dwords += begin_dwords;
       }
       if (end_dwords) {
-         /* The begin packets were prepended, so the record - and with it the
-          * end command - moved by begin_dwords. */
-         const unsigned tail_offset = query_tail_offset + begin_dwords;
-         memmove(ib + tail_offset + end_dwords, ib + tail_offset,
-                 (ib_dwords - tail_offset) * sizeof(uint32_t));
-         /* The Streamout End footer rides the state's own [0x3] header:
-          * inserted between the header and the 0xf05 terminator (state
-          * terminator, streamout command, then the final 0xf05).  The other
-          * query ends go after the terminator. */
-         unsigned p = 0;
-         unsigned q = tail_offset - 1;
-         /* Occlusion start samples first: same packet shape as the end, with
-          * the value landing in the third slot (va + 16). */
-         for (unsigned i = 0; i < ctx->pending_begin_count; ++i) {
-            const struct loong_query *query = ctx->pending_begin[i];
-            if (!query->begin_sample_pending)
-               continue;
-            uint32_t *end = ib + tail_offset + p;
-            p += 4;
-            end[0] = UINT32_C(0x3);
-            end[1] =
-               (loong_query_selector(query->type) << 8) | UINT32_C(0x0c);
-            end[2] = (uint32_t)(query->va + 16);
-            end[3] = (uint32_t)((query->va + 16) >> 32);
+         const size_t tail = query_tail_offset + begin_dwords;
+         memmove(ib + tail + end_dwords, ib + tail,
+                 (ib_dwords - tail) * sizeof(*ib));
+         unsigned p = tail;
+         if (counter) {
+            /* Match loong_cmd_embed_queries. On LG200 sampling after
+             * END_COMMAND with another 0x3 double-counts a full rectangle. */
+            uint32_t end = ib[--p];
+            ib[p++] = (LOONG_QUERY_SELECTOR_OCCLUSION << 8) | UINT32_C(0x0c);
+            ib[p++] = (uint32_t)(pair_va + 8);
+            ib[p++] = (uint32_t)((pair_va + 8) >> 32);
+            ib[p++] = end;
          }
          for (unsigned i = 0; i < ctx->pending_end_count; ++i) {
-            const struct loong_query *query = ctx->pending_end[i];
-            if (query->type == PIPE_QUERY_PRIMITIVES_EMITTED) {
-               uint32_t *cmd = ib + q;
-               cmd[0] = UINT32_C(0x0200000c);
-               cmd[1] = (uint32_t)query->va;
-               cmd[2] = (uint32_t)(query->va >> 32);
-               cmd[3] = UINT32_C(0x16);
-               q += 4;
-               continue;
-            }
-            if (query->type == PIPE_QUERY_PRIMITIVES_GENERATED)
-               continue;
-            uint32_t *end = ib + tail_offset + p;
-            p += 4;
-            end[0] = UINT32_C(0x3);
-            if (query->type == PIPE_QUERY_TIME_ELAPSED ||
-                query->type == PIPE_QUERY_TIMESTAMP) {
-               /* end timestamp at the second slot:
-                * [0x3, selector 0x200<<8 | 0x13, va_lo, va_hi] at va + 8. */
-               end[1] = (LOONG_QUERY_SELECTOR_TIMESTAMP_END << 8) |
-                        LOONG_QUERY_TIMESTAMP_OPCODE;
-               end[2] = (uint32_t)(query->va + 8);
-               end[3] = (uint32_t)((query->va + 8) >> 32);
-            } else {
-               end[1] =
-                  (loong_query_selector(query->type) << 8) | UINT32_C(0x0c);
-               end[2] = (uint32_t)query->va;
-               end[3] = (uint32_t)(query->va >> 32);
-            }
-         }
-         for (unsigned i = 0; i < ctx->pending_partial_count; i++, p += 4) {
-            const struct loong_query *query = ctx->pending_partial[i];
-            uint32_t *end = ib + tail_offset + p;
-            end[0] = UINT32_C(0x3);
-            end[1] = (loong_query_selector(query->type) << 8) | UINT32_C(0x0c);
-            end[2] = (uint32_t)(query->va + 8);
-            end[3] = (uint32_t)((query->va + 8) >> 32);
+            uint64_t va = ctx->pending_end[i]->va + 8;
+            ib[p++] = UINT32_C(0x3);
+            ib[p++] = (LOONG_QUERY_SELECTOR_TIMESTAMP_END << 8) |
+                      LOONG_QUERY_TIMESTAMP_OPCODE;
+            ib[p++] = (uint32_t)va;
+            ib[p++] = (uint32_t)(va >> 32);
          }
          ib_dwords += end_dwords;
       }
-      if ((begin_dwords || end_dwords) && getenv("LOONG_DUMP_QUERY")) {
-         /* Which submission carries the bracket: the begin rides the first
-          * draw after glBeginQuery, the end rides the small flush draw. */
-         fprintf(stderr,
-                 "loong: query packets on draw ib=%zu dwords beg_dw=%u end_dw=%u"
-                 " beg=%u end=%u partial=%u\n",
-                 ib_dwords, begin_dwords, end_dwords, ctx->pending_begin_count,
-                 ctx->pending_end_count, ctx->pending_partial_count);
-         for (unsigned i = 0; i < ctx->pending_begin_count; i++)
-            fprintf(stderr, "loong:   begin[%u] type=%u va=%llx\n", i,
-                    (unsigned)ctx->pending_begin[i]->type,
-                    (unsigned long long)ctx->pending_begin[i]->va);
-         for (unsigned i = 0; i < ctx->pending_end_count; i++)
-            fprintf(stderr, "loong:   end[%u] type=%u va=%llx\n", i,
-                    (unsigned)ctx->pending_end[i]->type,
-                    (unsigned long long)ctx->pending_end[i]->va);
-      }
-      const int64_t sync_start_ns = os_time_get_nano();
-      /* A buffer that opens an occlusion bracket carries the counter reset
-       * (0x0d): retire the earlier submissions first, or their fragments are
-       * added to the bracket this draw opens. */
-      const bool sync_ok = begin_dwords
-                              ? loong_batch_sync_submit_reset(ctx, ib, ib_dwords)
-                              : loong_batch_sync_submit(ctx, ib, ib_dwords);
-      const int64_t sync_end_ns = os_time_get_nano();
-      {
-         const uint64_t waited_ns = (uint64_t)(sync_end_ns - sync_start_ns);
+      bool sync_ok = !counter || loong_batch_add_bo(ctx, counter->bo);
+      if (sync_ok && async_counter) {
+         sync_ok = loong_batch_submit_counter(ctx, ib, query_tail_offset - 1 + 6);
+         if (sync_ok)
+            loong_query_queue_pair(ctx, counter);
+      } else if (sync_ok) {
+         const int64_t sync_start_ns = os_time_get_nano();
+         sync_ok = (begin_dwords ? loong_batch_sync_submit_reset(ctx, ib, ib_dwords)
+                                 : loong_batch_sync_submit(ctx, ib, ib_dwords)) &&
+                   (!counter || loong_query_finish_draw(ctx, counter));
+         const uint64_t waited_ns = os_time_get_nano() - sync_start_ns;
          ctx->stats.sync_wait_count++;
          ctx->stats.sync_wait_ns += waited_ns;
          if (waited_ns > ctx->stats.sync_wait_max_ns)
             ctx->stats.sync_wait_max_ns = waited_ns;
       }
       if (!sync_ok) {
+         if (counter)
+            loong_context_latch_error(ctx, -EIO, "occlusion submit");
          loong_xfb_expansion_clear(ctx);
          ctx->draw_failures++;
          return;
@@ -4342,9 +4234,13 @@ loong_draw_vbo(struct pipe_context *pctx,
        * draw is appended after a standalone 0xa1 preamble block (which forces
        * the hardware to reload the descriptor roots) instead of flushing the
        * whole batch.  LOONG_NO_TEXSIG_FLUSH=1 disables the preamble. */
+      const bool continuing = ctx->batch_after_clear && after_clear;
+      ctx->batch_after_clear = continuing || (ctx->blit_clear_active && !ctx->batch_dwords);
       ctx->batch_texture_binding_matches =
          LOONG_DBG(LOONG_DBG_NO_TEXSIG_FLUSH) ||
-         (!chain_color_read && !ctx->mipmap_chain && loong_batch_texture_binding_matches(ctx));
+         (!chain_color_read && !ctx->mipmap_chain &&
+          ((continuing && ctx->batch_draw_count > 1) ||
+           loong_batch_texture_binding_matches(ctx)));
       if (ctx->prepared_fs->binary.info.uses_texture ||
           ctx->prepared_vs->binary.info.uses_texture)
          loong_batch_record_texture_binding(ctx);

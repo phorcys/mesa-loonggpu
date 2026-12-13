@@ -198,6 +198,7 @@ void
 loong_batch_record_texture_binding(struct loong_context *ctx)
 {
    ctx->batch_texture_binding_dirty = false;
+   ctx->batch_after_clear = false;
    const uint32_t fs_mask = ctx->prepared_fs->texture_sampler_mask;
    const uint32_t vs_mask =
       ctx->prepared_vs->binary.info.uses_texture
@@ -252,4 +253,5 @@ loong_batch_clear_texture_binding(struct loong_context *ctx)
    /* The batch is new (this runs when one is started or ended), so nothing
     * in it has bound anything yet. */
    ctx->batch_texture_binding_dirty = false;
+   ctx->batch_after_clear = false;
 }

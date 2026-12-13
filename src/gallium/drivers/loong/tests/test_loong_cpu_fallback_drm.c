@@ -129,11 +129,10 @@ static void check_query_storage(struct pipe_context *ctx, struct loong_winsys *w
    bool signaled = false;
    REQUIRE(!ws->fence_wait(done, UINT64_C(5000000000), &signaled) && signaled);
    ws->fence_reference(&done, NULL);
-   query->begun = query->ended = query->begin_sample_pending = true;
-   query->partial = 3;
-   lctx->pending_begin[0] = lctx->pending_end[0] = query;
-   lctx->pending_begin_count = lctx->pending_end_count = 1;
-   REQUIRE(loong_query_readback(lctx) && query->complete && query->result == 33);
+   REQUIRE(ctx->begin_query(ctx, handle));
+   query->result = 3;
+   REQUIRE(loong_query_finish_draw(lctx, query));
+   REQUIRE(ctx->end_query(ctx, handle) && query->complete && query->result == 33);
    union pipe_query_result result;
    REQUIRE(ctx->get_query_result(ctx, handle, false, &result) && result.u64 == 33);
    REQUIRE(ctx->get_query_result(ctx, handle, true, &result) && result.u64 == 33);

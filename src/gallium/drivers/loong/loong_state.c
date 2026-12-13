@@ -63,6 +63,8 @@ loong_delete_state(struct pipe_context *pctx, void *state)
                                           void *state)                         \
    {                                                                           \
       struct loong_context *ctx = loong_context(pctx);                        \
+      if (ctx->member == state)                                               \
+         return;                                                              \
       ctx->member = state;                                                    \
       loong_state_generation_bump(ctx);                                       \
       loong_state_cso_digest_update(ctx);                                     \
@@ -506,6 +508,8 @@ static void
 loong_bind_vertex_elements_state(struct pipe_context *pctx, void *state)
 {
    struct loong_context *ctx = loong_context(pctx);
+   if (ctx->vertex_elements == state)
+      return;
    loong_state_generation_bump(ctx);
    ctx->vertex_elements = state;
    loong_state_cso_digest_update(ctx);
@@ -516,7 +520,10 @@ loong_set_vertex_buffers(struct pipe_context *pctx, unsigned count,
                          const struct pipe_vertex_buffer *buffers)
 {
    struct loong_context *ctx = loong_context(pctx);
-   loong_state_generation_bump(ctx);
+   /* The fetch descriptor is emitted into each argument block. Its
+    * address is also part of the residency signature. Only the vertex
+    * elements affect shader selection and the fixed state block. */
+   loong_state_generation_bump_constants(ctx);
 
    if (count > LOONG_MAX_VERTEX_BUFFERS) {
       util_set_vertex_buffers_count(ctx->vertex_buffers,
