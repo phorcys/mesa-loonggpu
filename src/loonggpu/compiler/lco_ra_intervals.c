@@ -230,7 +230,7 @@ place_interval(const struct lco_ra_interval *intervals, size_t count,
    /* A tuple can overlap several correctly placed input words. Score
     * every feasible input-derived base by the number of moves it removes.
     * Keep the original preference on a tie. */
-   if (interval->copy_sources && intervals[interval->copy_sources - 1].next_copy_source) {
+   if (interval->copy_sources && (interval->size == 3 || intervals[interval->copy_sources - 1].next_copy_source)) {
       unsigned votes[LCO_ABI_VISIBLE_VGPR_COUNT] = {0};
       for (uint32_t link = interval->copy_sources; link; ) {
          const uint32_t src = link - 1;
@@ -609,16 +609,19 @@ prefer_copy_locations(const struct lco_program *program,
          }
          /* Keep both request tuples distinct until the second issue.
           * Reusing even one pending input forces an early VM drain. */
-         if (ins->opcode == LCO_OPCODE_SAMP_D_W6 && ins->srcs[0].kind == LCO_INDEX_TEMP) {
+         if ((ins->opcode == LCO_OPCODE_SAMP_D_W6 || ins->opcode == LCO_OPCODE_SAMP) &&
+             ins->srcs[0].kind == LCO_INDEX_TEMP) {
             uint32_t tuple = by_root[groups[ins->srcs[0].value].root];
             if (tuple != UINT32_MAX && intervals[tuple].end == pos + 1) {
                for (size_t j = i + 1; j < block->instruction_count && j <= i + 8; ++j) {
                   const struct lco_instr *next = block->instructions[j];
-                  if (next->opcode == LCO_OPCODE_SAMP_D_W6) {
+                  if (next->opcode == ins->opcode) {
                      intervals[tuple].end = pos + 2 * (j - i) + 1;
                      break;
                   }
                   if (next->opcode != LCO_OPCODE_P_PARALLELCOPY6 &&
+                      next->opcode != LCO_OPCODE_P_PARALLELCOPY3 &&
+                      next->opcode != LCO_OPCODE_V_ADD_F32 &&
                       next->opcode != LCO_OPCODE_P_QUAD_PERM &&
                       next->opcode != LCO_OPCODE_P_QUAD_SUB &&
                       next->opcode != LCO_OPCODE_V_FMA_F32 &&

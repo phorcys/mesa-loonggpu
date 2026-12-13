@@ -119,8 +119,8 @@ lco_post_ra_reads_reg(const struct lco_instr *instr, struct lco_index reg)
 static bool
 lco_post_ra_writes_reg(const struct lco_instr *instr, struct lco_index reg)
 {
-   for (unsigned d = 0; d < instr->num_defs; ++d) {
-      if (lco_post_ra_same_register(instr->defs[d], reg))
+   for (unsigned d = 0; d < lco_instr_write_count(instr); ++d) {
+      if (lco_post_ra_same_register(lco_instr_write_operand(instr, d), reg))
          return true;
    }
    return false;
@@ -596,6 +596,40 @@ lco_post_ra_fold_immediates(struct lco_program *program,
    return folded;
 }
 
+/* Repeated tuple padding often survives allocation. Scan before building
+ * liveness: deleting a redundant write makes its previous definition live. */
+static void
+lco_drop_repeated_literals(struct lco_program *program)
+{
+   for (size_t b = 0; b < program->block_count; ++b) {
+      struct lco_block *block = program->blocks[b];
+      for (size_t i = 1; i < block->instruction_count; ++i) {
+         const struct lco_instr *mov = block->instructions[i];
+         if (mov->opcode != LCO_OPCODE_V_MOV_IMM_B32 || mov->is_memory_fence ||
+             mov->defs[0].kind != LCO_INDEX_FIXED || mov->srcs[0].kind != LCO_INDEX_CONSTANT ||
+             lco_instr_in_schedule_bundle(program, block, i))
+            continue;
+         for (size_t j = i; j > 0 && i - j < 24;) {
+            const struct lco_instr *prev = block->instructions[--j];
+            if (lco_instr_in_schedule_bundle(program, block, j) ||
+                lco_instr_predicate_writes(prev) || prev->is_memory_fence ||
+                lco_opcode_infos[prev->opcode].is_terminator)
+               break;
+            if (!lco_post_ra_writes_reg(prev, mov->defs[0]))
+               continue;
+            if (prev->opcode == mov->opcode &&
+                lco_instr_physical_gate(prev) == lco_instr_physical_gate(mov) &&
+                lco_post_ra_index_same(prev->srcs[0], mov->srcs[0]) &&
+                prev->srcs[0].modifiers == mov->srcs[0].modifiers &&
+                prev->result_scale == mov->result_scale &&
+                prev->clamp_result == mov->clamp_result)
+               lco_post_ra_remove_at(block, i--);
+            break;
+         }
+      }
+   }
+}
+
 /* Copies whose destination is dead on every path cost an instruction and a
  * register for nothing.  The allocator leaves them behind whenever the coalesce
  * above cannot fold a copy into its producer, and the self-copy fold creates
@@ -662,6 +696,7 @@ lco_post_ra_simplify(struct lco_program *program, bool optimize_copies,
       return false;
    if (optimize_copies) {
       lco_post_ra_fold_self_copies(program);
+      lco_drop_repeated_literals(program);
       struct lco_post_ra_liveness *liveness = NULL;
       if (!lco_post_ra_liveness_build(program, &liveness, error, error_size))
          return false;

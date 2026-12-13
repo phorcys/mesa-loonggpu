@@ -996,6 +996,54 @@ lco_accept_schedule(const struct lco_liveness *live, struct lco_block *block,
    return true;
 }
 
+/* Bring ready vector additions forward across independent sample requests.
+ * Preserve FP evaluation order within each chain and keep two requests
+ * outstanding. A gate change, bundle or any other effect ends the region. */
+static void
+lco_schedule_sample_sums(struct lco_program *program, struct lco_block *block)
+{
+   struct lco_instr **ins = block->instructions;
+   for (size_t i = 1; i < block->instruction_count; ++i) {
+      struct lco_instr *add = ins[i];
+      if (add->opcode != LCO_OPCODE_V_ADD_F32 || add->is_memory_fence ||
+          add->defs[0].kind != LCO_INDEX_TEMP ||
+          lco_instr_in_schedule_bundle(program, block, i))
+         continue;
+      size_t pos = i;
+      unsigned samples = 0;
+      while (pos && i - pos < 96) {
+         const struct lco_instr *prev = ins[pos - 1];
+         if (prev->gate.kind != add->gate.kind || prev->gate.value != add->gate.value ||
+             prev->gate.modifiers != add->gate.modifiers || prev->is_memory_fence ||
+             lco_instr_in_schedule_bundle(program, block, pos - 1) ||
+             lco_registers_conflict(prev, add))
+            break;
+         if (prev->opcode == LCO_OPCODE_SAMP)
+            ++samples;
+         else if (prev->opcode != LCO_OPCODE_V_ADD_F32 &&
+                  prev->opcode != LCO_OPCODE_V_MOV_IMM_B32 &&
+                  prev->opcode != LCO_OPCODE_P_PARALLELCOPY3)
+            break;
+         --pos;
+      }
+      if (samples < 2)
+         continue;
+      /* Do not pull coordinate calculations ahead of the texture stream. */
+      if (!pos || (ins[pos - 1]->opcode != LCO_OPCODE_SAMP &&
+                   ins[pos - 1]->opcode != LCO_OPCODE_V_ADD_F32) ||
+          !lco_registers_conflict(ins[pos - 1], add))
+         continue;
+      /* With an even number of requests left, this pair is complete.
+       * Otherwise keep the next independent request ahead of the add. */
+      if (samples & 1) {
+         while (pos < i && ins[pos++]->opcode != LCO_OPCODE_SAMP)
+            ;
+      }
+      memmove(ins + pos + 1, ins + pos, (i - pos) * sizeof(*ins));
+      ins[pos] = add;
+   }
+}
+
 /* Sink a weighted sum past one independent gradient sample. Only move
  * SSA arithmetic, never the texture operation across another memory op. */
 static void
@@ -1073,8 +1121,10 @@ lco_schedule_program(struct lco_program *program)
    size_t max_count = 0;
    for (size_t b = 0; b < program->block_count; ++b) {
       const size_t count = program->blocks[b]->instruction_count;
-      if (count <= cap && program->stage == MESA_SHADER_FRAGMENT)
+      if (count <= cap && program->stage == MESA_SHADER_FRAGMENT) {
+         lco_schedule_sample_sums(program, program->blocks[b]);
          lco_pair_samples(program, program->blocks[b]);
+      }
       if (count <= cap)
          max_count = MAX2(max_count, count);
    }
@@ -1167,6 +1217,37 @@ lco_schedule_program(struct lco_program *program)
          first = end;
       }
       lco_dependency_dag_finish(&dag);
+      if (ok && program->stage == MESA_SHADER_VERTEX) {
+         /* Pair neighbouring uniform rows after pressure scheduling. Only
+          * cross plain vector arithmetic with independent registers. */
+         struct lco_instr **ins = block->instructions;
+         for (size_t i = 0; i + 1 < count; ++i) {
+            if (ins[i]->opcode != LCO_OPCODE_LOAD_S_BUFF_W4 ||
+                ins[i]->is_memory_fence ||
+                lco_instr_in_schedule_bundle(program, block, i))
+               continue;
+            size_t j = i + 1;
+            while (j < count && j - i <= 8 &&
+                   (ins[j]->opcode == LCO_OPCODE_V_MUL_F32 ||
+                    ins[j]->opcode == LCO_OPCODE_V_MAC_F32 ||
+                    ins[j]->opcode == LCO_OPCODE_V_ADD_F32) &&
+                   !ins[j]->is_memory_fence &&
+                   !lco_instr_in_schedule_bundle(program, block, j))
+               ++j;
+            if (j >= count || ins[j]->opcode != ins[i]->opcode ||
+                ins[j]->is_memory_fence ||
+                lco_instr_in_schedule_bundle(program, block, j))
+               continue;
+            struct lco_instr *row = ins[j];
+            size_t k = i + 1;
+            while (k < j && !lco_registers_conflict(row, ins[k]))
+               ++k;
+            if (k == j) {
+               memmove(ins + i + 2, ins + i + 1, (j - i - 1) * sizeof(*ins));
+               ins[++i] = row;
+            }
+         }
+      }
    }
 
    free(saved);
