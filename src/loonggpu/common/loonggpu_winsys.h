@@ -148,7 +148,8 @@ enum loonggpu_cpu_access_flags {
 /* Begin/end a temporary CPU access lease around reads or writes through the
  * persistent mmap.  Begin is atomic with submit capture under the winsys
  * lock.  A write lease excludes all other leases; read leases share only with
- * reads, including read-only EXEC captures; mapping changes remain exclusive.
+ * reads, including read-only EXEC captures. A managed MAP of a new private
+ * VA can be admitted during a lease. UNMAP and external BOs stay exclusive.
  * The lease keeps a last-user BO alive until end. External objects
  * require EXTERNAL_SYNC. timeout_ns bounds the local wait only; dma-buf START
  * may block in the exporter/kernel. End consumes the lease even on failure;

@@ -944,7 +944,22 @@ static void cpu_initial_bind_wait(void)
                                                2000000000, &lease));
    assert(!pthread_join(producer, NULL));
    assert(lease && bo->cpu_write_lease && !bo->resource_references);
+   /* A new VA for the same allocation need not wait for the CPU writer.
+    * Finishing its MAP must not permit EXEC or UNMAP during the lease. */
+   uint64_t alias = loonggpu_winsys_va_alloc(ws, 16384);
+   struct loonggpu_job *other = bind_submit(ws, bo, alias);
+   signal_job(other->done, 1, 0);
+   assert(!wait_retired_result(other, 2000000000));
+   loonggpu_job_destroy(other);
+   struct loonggpu_resource_view alias_key = view(ws, alias);
+   struct loonggpu_resources *blocked = NULL;
+   assert(loonggpu_winsys_resources_acquire(ws, &alias_key, 1, &blocked) == -EBUSY);
+   assert(loonggpu_winsys_bind_submit(ws, NULL, 0, alias_key, NULL, 0, NULL, 0, &other) == -EBUSY);
    assert(!loonggpu_winsys_bo_cpu_access_end(lease));
+   other = bind_submit(ws, NULL, alias);
+   signal_job(other->done, 1, 0);
+   assert(!wait_retired_result(other, 2000000000));
+   loonggpu_job_destroy(other);
    struct loonggpu_job *exec = submit_bo(ws, bo, va, false);
    struct loonggpu_job *unmap = bind_submit(ws, NULL, va);
    lease = NULL;

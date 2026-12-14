@@ -2523,7 +2523,11 @@ int loonggpu_winsys_bind_prepare_hazards(
 		uint32_t op = bo ? DRM_LOONGGPU_VM_BIND_OP_MAP : DRM_LOONGGPU_VM_BIND_OP_UNMAP;
 		if (!bo)
 			bo = va->bo;
-		if (bo->cpu_read_leases || bo->cpu_write_lease) {
+		/* Installing a fresh private VA updates page tables only. A CPU
+		 * upload to the same allocation can continue. EXEC still checks
+		 * both the lease and the MAP dependency under this lock. */
+		if ((op == DRM_LOONGGPU_VM_BIND_OP_UNMAP || bo->external_users || !completion) &&
+		    (bo->cpu_read_leases || bo->cpu_write_lease)) {
 			ret = -EBUSY;
 			goto fail;
 		}
