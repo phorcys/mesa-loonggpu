@@ -474,6 +474,21 @@ if with_tests
     suite : ['loonggpu-offline'],
   )
   test(
+    'loonggpu_sparse_bind_tests',
+    executable(
+      'loonggpu_sparse_bind_tests',
+      files('tests/test_loonggpu_sparse_bind.c'),
+      sources : [loonggpu_entrypoints[0], lco_opcodes_h, lco_builder_h, lg200_isa_h],
+      link_whole : libloonggpu_icd,
+      include_directories : [inc_src, inc_include],
+      dependencies : [dep_libdrm, idep_loonggpu_vkcore, idep_vulkan_runtime.partial_dependency(includes : true, compile_args : true),
+                      idep_vulkan_util, idep_mesautil],
+      c_args : ['-UNDEBUG', '-ffunction-sections', '-fdata-sections'],
+      link_args : [ld_args_gc_sections],
+    ),
+    suite : ['loonggpu-offline'],
+  )
+  test(
     'loonggpu_vulkan_core_gap',
     prog_python,
     args : [files('tests/verify_vulkan_core_gap.py')],
