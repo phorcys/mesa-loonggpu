@@ -85,6 +85,8 @@ enum drm_loonggpu_device_param {
 	DRM_LOONGGPU_PARAM_CORE_GEN,
 	DRM_LOONGGPU_PARAM_COMMAND_ABI,
 	DRM_LOONGGPU_PARAM_SHADER_ABI,
+	/* Usable client VA bytes returned by VM_CREATE with flags = 0. */
+	DRM_LOONGGPU_PARAM_VM_VA_SIZE,
 };
 
 /*

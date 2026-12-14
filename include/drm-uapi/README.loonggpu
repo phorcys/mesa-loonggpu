@@ -6,7 +6,7 @@ UAPI has landed in drm-next. The upstream acceptance policy in README remains
 applicable before upstream Mesa submission.
 
 Source: loonggpu-dkms-v2/include/uapi/drm/loonggpu_drm.h
-Kernel source commit: 94c92e081049aa68f7450f4e3bf2e4630b504803
+Kernel source commit: 7847a28a0b13511692be05c941bd50dc480db811
 
 Update/check from the Mesa root:
 
