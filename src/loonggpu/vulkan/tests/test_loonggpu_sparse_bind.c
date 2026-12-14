@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: MIT */
-/* Private buffer-only QueueBindSparse experiment. Only this executable
+/* Private QueueBindSparse experiment. Only this executable
  * replaces driver_submit. The ICD does not advertise sparse resources.
- * The offline test runs by default. --lg200-xdma needs a real render node.
+ * The offline test runs by default. Both --lg200-* cases need a real render node.
  */
 #include "../loonggpu_private.h"
 #include "loonggpu_entrypoints.h"
 #include "loonggpu_ioctl.h"
 #include "loonggpu_xdma.h"
+#include "loong_bpipe.h"
 #include "vk_common_entrypoints.h"
 #include "util/os_time.h"
 
@@ -18,6 +19,7 @@
 
 static struct loonggpu_vk_device *core;
 static VkBuffer buffer;
+static VkImage image;
 static uint64_t va;
 static VkResult (*normal_submit)(struct vk_queue *, struct vk_queue_submit *);
 
@@ -72,15 +74,28 @@ bind_submit(struct vk_queue *vk, struct vk_queue_submit *submit)
    if (!vk_queue_submit_has_bind(submit))
       return normal_submit(vk, submit);
    struct loonggpu_queue *queue = container_of(vk, struct loonggpu_queue, vk);
-   const VkSparseBufferMemoryBindInfo *info = submit->buffer_binds;
+   const VkSparseMemoryBind *binds;
+   uint32_t count;
    struct drm_loonggpu_vm_bind_op ops[2];
    struct drm_loonggpu_sync in[2], out[3];
-   assert(!submit->image_bind_count && !submit->image_opaque_bind_count &&
-          submit->buffer_bind_count == 1 && info->buffer == buffer &&
-          info->bindCount && info->bindCount <= ARRAY_SIZE(ops));
+   assert(!submit->image_bind_count);
+   if (image) {
+      const VkSparseImageOpaqueMemoryBindInfo *info = submit->image_opaque_binds;
+      assert(!submit->buffer_bind_count && submit->image_opaque_bind_count == 1 &&
+             info->image == image);
+      count = info->bindCount;
+      binds = info->pBinds;
+   } else {
+      const VkSparseBufferMemoryBindInfo *info = submit->buffer_binds;
+      assert(!submit->image_opaque_bind_count && submit->buffer_bind_count == 1 &&
+             info->buffer == buffer);
+      count = info->bindCount;
+      binds = info->pBinds;
+   }
+   assert(count && count <= ARRAY_SIZE(ops));
    assert(submit->wait_count <= 1 && submit->signal_count <= 2);
-   for (unsigned i = 0; i < info->bindCount; i++)
-      assert(make_op(&info->pBinds[i], &ops[i]));
+   for (unsigned i = 0; i < count; i++)
+      assert(make_op(&binds[i], &ops[i]));
    unsigned ni = 0, no = 0;
    if (submit->wait_count)
       in[ni++] = native_sync(submit->waits[0].sync, submit->waits[0].wait_value);
@@ -95,7 +110,7 @@ bind_submit(struct vk_queue *vk, struct vk_queue_submit *submit)
    serial.point++;
    out[no++] = serial;
    CHECK(loonggpu_drm_vm_bind_syncs(loonggpu_winsys_fd(core->ws),
-         loonggpu_winsys_vm(core->ws), 0, ops, info->bindCount, in, ni, out, no));
+         loonggpu_winsys_vm(core->ws), 0, ops, count, in, ni, out, no));
    queue->serial_point++;
    return VK_SUCCESS;
 }
@@ -109,7 +124,7 @@ pattern(unsigned id, unsigned word)
 /* Only read fully populated ranges. Two guard pages surround the copy.
  * All storage stays alive until the native fence has completed. */
 static void
-check_pages(unsigned first)
+check_pages(unsigned first, bool bpipe)
 {
    struct loonggpu_vk_bo *ib, *dst;
    CHECK(loonggpu_vk_bo_create(core, PAGE_BYTES, 0, &ib));
@@ -117,14 +132,27 @@ check_pages(unsigned first)
    memset(dst->map, 0xa5, 4 * PAGE_BYTES);
    uint64_t src = loonggpu_winsys_gpu_va(core->ws, va);
    uint64_t target = dst->gpu_va + PAGE_BYTES;
-   uint32_t dw = loonggpu_xdma_linear_size(src, target, 2 * PAGE_BYTES, false);
-   assert(dw && dw <= PAGE_BYTES / 4);
-   assert(loonggpu_xdma_linear_pack(ib->map, dw, src, target, 2 * PAGE_BYTES, 0, false));
+   uint32_t dw;
+   if (bpipe) {
+      assert(image && core->bpipe_queue);
+      struct loong_bpipe_copy copy = {
+         .src = {src, 2 * PAGE_BYTES, 128, 64, 128},
+         .dst = {target, 2 * PAGE_BYTES, 128, 64, 128},
+         .width = 128, .height = 64,
+      };
+      dw = loong_bpipe_copy_pack(ib->map, PAGE_BYTES / 4, &copy);
+      assert(dw == LOON_BPIPE_FILL_DW);
+   } else {
+      dw = loonggpu_xdma_linear_size(src, target, 2 * PAGE_BYTES, false);
+      assert(dw && dw <= PAGE_BYTES / 4);
+      assert(loonggpu_xdma_linear_pack(ib->map, dw, src, target, 2 * PAGE_BYTES, 0, false));
+   }
    struct drm_loonggpu_exec_ib exec = { .addr = ib->va, .size_dw = dw };
    int fd = loonggpu_winsys_fd(core->ws);
    struct drm_loonggpu_sync done = {0};
    CHECK(drmSyncobjCreate(fd, 0, &done.handle));
-   CHECK(loonggpu_drm_exec_syncs(fd, core->xdma_queue, 0, &exec, 1, NULL, 0, &done, 1));
+   uint32_t queue = bpipe ? core->bpipe_queue : core->xdma_queue;
+   CHECK(loonggpu_drm_exec_syncs(fd, queue, 0, &exec, 1, NULL, 0, &done, 1));
    CHECK(drmSyncobjWait(fd, &done.handle, 1, os_time_get_nano() + TIMEOUT_NS, 0, NULL));
    CHECK(drmSyncobjDestroy(fd, done.handle));
    const uint32_t *words = dst->map;
@@ -138,7 +166,64 @@ check_pages(unsigned first)
 }
 
 static void
-run_bind_test(void)
+check_mapping(unsigned first)
+{
+   check_pages(first, false);
+   if (image)
+      check_pages(first, true);
+}
+
+#define API(name) ((PFN_vk##name)loonggpu_GetInstanceProcAddr(instance, "vk" #name))
+
+/* Keep the public capability checks separate from the private callback. */
+static void
+check_sparse_disabled(VkInstance instance, VkPhysicalDevice phys)
+{
+   VkPhysicalDeviceFeatures f;
+   API(GetPhysicalDeviceFeatures)(phys, &f);
+   assert(!f.sparseBinding && !f.sparseResidencyBuffer &&
+          !f.sparseResidencyImage2D && !f.sparseResidencyImage3D &&
+          !f.sparseResidency2Samples && !f.sparseResidency4Samples &&
+          !f.sparseResidency8Samples && !f.sparseResidency16Samples &&
+          !f.sparseResidencyAliased && !f.shaderResourceResidency);
+   VkPhysicalDeviceProperties props;
+   API(GetPhysicalDeviceProperties)(phys, &props);
+   assert(!props.limits.sparseAddressSpaceSize);
+   VkQueueFamilyProperties families[8];
+   uint32_t count;
+   API(GetPhysicalDeviceQueueFamilyProperties)(phys, &count, NULL);
+   assert(count && count <= ARRAY_SIZE(families));
+   API(GetPhysicalDeviceQueueFamilyProperties)(phys, &count, families);
+   for (unsigned i = 0; i < count; i++)
+      assert(!(families[i].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT));
+
+   VkPhysicalDeviceImageFormatInfo2 info = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+      .format = VK_FORMAT_R8G8B8A8_UNORM, .type = VK_IMAGE_TYPE_2D,
+      .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+   };
+   VkImageFormatProperties2 out = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+   };
+   for (unsigned i = 0; i < 2; i++) {
+      info.tiling = i ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL;
+      info.flags = 0;
+      CHECK(API(GetPhysicalDeviceImageFormatProperties2)(phys, &info, &out));
+      info.flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+      assert(API(GetPhysicalDeviceImageFormatProperties2)(phys, &info, &out) ==
+             VK_ERROR_FORMAT_NOT_SUPPORTED);
+      const VkImageFormatProperties *p = &out.imageFormatProperties;
+      assert(!p->maxExtent.width && !p->maxExtent.height && !p->maxExtent.depth &&
+             !p->maxMipLevels && !p->maxArrayLayers && !p->sampleCounts && !p->maxResourceSize);
+      count = UINT32_MAX;
+      API(GetPhysicalDeviceSparseImageFormatProperties)(phys, info.format, info.type,
+         VK_SAMPLE_COUNT_1_BIT, info.usage, info.tiling, &count, NULL);
+      assert(!count);
+   }
+}
+
+static void
+run_bind_test(bool opaque)
 {
    VkApplicationInfo app = {
       .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3,
@@ -148,14 +233,11 @@ run_bind_test(void)
    };
    VkInstance instance;
    CHECK(loonggpu_CreateInstance(&ci, NULL, &instance));
-#define API(name) ((PFN_vk##name)loonggpu_GetInstanceProcAddr(instance, "vk" #name))
    VkPhysicalDevice phys;
    uint32_t count = 1;
    CHECK(API(EnumeratePhysicalDevices)(instance, &count, &phys));
    assert(count == 1);
-   VkPhysicalDeviceFeatures features;
-   API(GetPhysicalDeviceFeatures)(phys, &features);
-   assert(!features.sparseBinding && !features.sparseResidencyBuffer);
+   check_sparse_disabled(instance, phys);
    float priority = 0.5f;
    VkDeviceQueueCreateInfo qci = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -178,27 +260,47 @@ run_bind_test(void)
    core = dev->core;
    struct loonggpu_winsys *ws = core->ws;
    assert(core->xdma_queue && loonggpu_winsys_info(ws)->gpu_page_size == PAGE_BYTES);
-   /* A regular unbound buffer supplies object identity only. Keep the
-    * isolated reservation out of the single-BO resource tracking path. */
-   VkBufferCreateInfo bi = {
-      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-      .size = 2 * PAGE_BYTES, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-   };
-   CHECK(API(CreateBuffer)(device, &bi, NULL, &buffer));
-   va = loonggpu_winsys_va_alloc(ws, bi.size);
+   /* The unbound object supplies identity and layout only. Keep the VA
+    * reservation outside the ICD's single-BO resource tracking path. */
+   const VkDeviceSize size = 2 * PAGE_BYTES;
+   if (opaque) {
+      VkImageCreateInfo ii = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .extent = {128, 64, 1}, .mipLevels = 1, .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_LINEAR,
+         .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+      };
+      CHECK(API(CreateImage)(device, &ii, NULL, &image));
+      VkMemoryRequirements req;
+      API(GetImageMemoryRequirements)(device, image, &req);
+      assert(req.size == size && req.alignment == PAGE_BYTES &&
+             (req.memoryTypeBits & (1u << LOONGGPU_MEMORY_COHERENT)));
+      VkImageSubresource sub = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT};
+      VkSubresourceLayout layout;
+      API(GetImageSubresourceLayout)(device, image, &sub, &layout);
+      assert(!layout.offset && layout.rowPitch == 512 && layout.size == size);
+   } else {
+      VkBufferCreateInfo bi = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+         .size = size, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+      };
+      CHECK(API(CreateBuffer)(device, &bi, NULL, &buffer));
+   }
+   va = loonggpu_winsys_va_alloc(ws, size);
    assert(va != UINT64_MAX);
    uint64_t token = loonggpu_winsys_va_token(ws, va);
-   assert(token && loonggpu_winsys_va_alloc_fixed(ws, bi.size, PAGE_BYTES, va) == UINT64_MAX);
+   assert(token && loonggpu_winsys_va_alloc_fixed(ws, size, PAGE_BYTES, va) == UINT64_MAX);
    VkDeviceMemory mem[2];
    VkMemoryAllocateInfo alloc = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-      .allocationSize = bi.size, .memoryTypeIndex = LOONGGPU_MEMORY_COHERENT,
+      .allocationSize = size, .memoryTypeIndex = LOONGGPU_MEMORY_COHERENT,
    };
    for (unsigned i = 0; i < 2; i++) {
       CHECK(API(AllocateMemory)(device, &alloc, NULL, &mem[i]));
       void *map;
-      CHECK(API(MapMemory)(device, mem[i], 0, bi.size, 0, &map));
-      memset(map, 0xcc, bi.size);
+      CHECK(API(MapMemory)(device, mem[i], 0, size, 0, &map));
+      memset(map, 0xcc, size);
       for (unsigned j = 0; j < PAGE_BYTES / 4; j++)
          ((uint32_t *)map)[PAGE_BYTES / 4 + j] = pattern(i, j);
       API(UnmapMemory)(device, mem[i]);
@@ -229,6 +331,7 @@ run_bind_test(void)
          };
       }
       VkSparseBufferMemoryBindInfo buf = {buffer, 2, binds};
+      VkSparseImageOpaqueMemoryBindInfo img = {image, 2, binds};
       uint64_t wait = round + 1, signal = wait + 1;
       VkTimelineSemaphoreSubmitInfo values = {
          .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
@@ -237,7 +340,8 @@ run_bind_test(void)
       };
       VkBindSparseInfo info = {
          .sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .pNext = &values,
-         .bufferBindCount = 1, .pBufferBinds = &buf,
+         .bufferBindCount = !opaque, .pBufferBinds = opaque ? NULL : &buf,
+         .imageOpaqueBindCount = opaque, .pImageOpaqueBinds = opaque ? &img : NULL,
          .waitSemaphoreCount = 1, .pWaitSemaphores = round ? &sem : &gate,
          .signalSemaphoreCount = 1, .pSignalSemaphores = &sem,
       };
@@ -261,7 +365,7 @@ run_bind_test(void)
       assert(actual == signal);
       if (round == 2)
          break;
-      check_pages(round);
+      check_mapping(round);
       if (round == 0) {
          /* First replace would change page 0. The conflicting MAP must
           * reject the batch without making that replacement visible. */
@@ -273,14 +377,14 @@ run_bind_test(void)
          int ret = loonggpu_drm_vm_bind_syncs(loonggpu_winsys_fd(ws),
             loonggpu_winsys_vm(ws), 0, bad, 2, NULL, 0, NULL, 0);
          assert(ret == -EEXIST);
-         check_pages(0);
+         check_mapping(0);
       }
    }
    CHECK(API(QueueWaitIdle)(queue));
    q->driver_submit = normal_submit;
    /* Prove that both pages are holes before returning the reservation.
     * An allocator token by itself says nothing about kernel mappings. */
-   VkSparseMemoryBind full = {.memory = mem[0], .size = bi.size};
+   VkSparseMemoryBind full = {.memory = mem[0], .size = size};
    struct drm_loonggpu_vm_bind_op proof;
    assert(make_op(&full, &proof));
    proof.op = DRM_LOONGGPU_VM_BIND_OP_MAP;
@@ -290,18 +394,22 @@ run_bind_test(void)
    assert(make_op(&full, &proof));
    CHECK(loonggpu_drm_vm_bind_syncs(loonggpu_winsys_fd(ws), loonggpu_winsys_vm(ws),
                                     0, &proof, 1, NULL, 0, NULL, 0));
-   loonggpu_winsys_va_free_token(ws, va, bi.size, token);
-   assert(loonggpu_winsys_va_alloc_fixed(ws, bi.size, PAGE_BYTES, va) == va);
+   loonggpu_winsys_va_free_token(ws, va, size, token);
+   assert(loonggpu_winsys_va_alloc_fixed(ws, size, PAGE_BYTES, va) == va);
    assert(loonggpu_winsys_va_token(ws, va) != token);
-   loonggpu_winsys_va_free(ws, va, bi.size);
+   loonggpu_winsys_va_free(ws, va, size);
    API(DestroyFence)(device, fence, NULL);
    API(DestroySemaphore)(device, gate, NULL);
    API(DestroySemaphore)(device, sem, NULL);
-   API(DestroyBuffer)(device, buffer, NULL);
+   if (opaque)
+      API(DestroyImage)(device, image, NULL);
+   else
+      API(DestroyBuffer)(device, buffer, NULL);
    for (unsigned i = 0; i < 2; i++)
       API(FreeMemory)(device, mem[i], NULL);
    API(DestroyDevice)(device, NULL);
    API(DestroyInstance)(instance, NULL);
+   puts(opaque ? "Opaque RGBA8 128x64, XDMA + BPIPE" : "Buffer, XDMA");
    puts("QueueBindSparse: two BOs, rollback, swap, unmap, timeline, fence and VA reuse PASS");
 }
 
@@ -321,7 +429,9 @@ main(int argc, char **argv)
    assert(!valid_span(PAGE_BYTES, 2 * PAGE_BYTES, 2 * PAGE_BYTES));
    if (argc == 1)
       return 0;
-   assert(argc == 2 && !strcmp(argv[1], "--lg200-xdma"));
-   run_bind_test();
+   if (argc != 2 || (strcmp(argv[1], "--lg200-xdma") &&
+                     strcmp(argv[1], "--lg200-opaque-image")))
+      return 2;
+   run_bind_test(!strcmp(argv[1], "--lg200-opaque-image"));
    return 0;
 }
