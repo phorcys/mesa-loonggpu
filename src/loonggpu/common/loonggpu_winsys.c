@@ -799,18 +799,22 @@ loonggpu_winsys_uuid(uint8_t out[16], const char *label,
 	assert(out && label);
 	_mesa_blake3_init(&hash);
 	_mesa_blake3_update(&hash, label, strlen(label));
-	if (info) {
-		_mesa_blake3_update(&hash, &info->num_cu, sizeof(info->num_cu));
-		_mesa_blake3_update(&hash, &info->gpu_page_size,
-				    sizeof(info->gpu_page_size));
-		_mesa_blake3_update(&hash, &info->max_queues,
-				    sizeof(info->max_queues));
-	}
-	_mesa_blake3_update(&hash, PACKAGE_VERSION, sizeof(PACKAGE_VERSION) - 1);
-	/* LCO is statically linked into the driver module. Its build ID changes
-	 * with local compiler edits even when PACKAGE_VERSION stays the same. */
-	if (strcmp(label, "loonggpu-device"))
+	if (!strcmp(label, "loonggpu-device")) {
+		assert(info);
+		_mesa_blake3_update(&hash, &info->family, sizeof(info->family));
+		_mesa_blake3_update(&hash, &info->chip_id, sizeof(info->chip_id));
+		_mesa_blake3_update(&hash, &info->pci_location, sizeof(info->pci_location));
+	} else {
+		if (info && !strcmp(label, "loonggpu-pipeline-cache")) {
+			const uint64_t target[] = {
+				info->chip_id, info->core_gen, info->command_abi, info->shader_abi,
+			};
+			_mesa_blake3_update(&hash, target, sizeof(target));
+		}
+		_mesa_blake3_update(&hash, PACKAGE_VERSION, sizeof(PACKAGE_VERSION) - 1);
+		/* LCO is statically linked into the driver module. */
 		disk_cache_get_function_identifier(loonggpu_winsys_uuid, &hash);
+	}
 	_mesa_blake3_final(&hash, digest);
 	memcpy(out, digest, 16);
 }

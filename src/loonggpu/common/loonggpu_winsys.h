@@ -25,6 +25,12 @@ loonggpu_winsys_supports_device(const struct loonggpu_drm_info *info)
 {
 	const uint64_t required = DRM_LOONGGPU_FEATURE_VM_BIND |
 				  DRM_LOONGGPU_FEATURE_TIMELINE_SYNCS;
+	if (info->has_target &&
+	    (info->chip_id != DRM_LOONGGPU_CHIP_LG200 ||
+	     info->core_gen != DRM_LOONGGPU_CORE_LG200 ||
+	     info->command_abi != DRM_LOONGGPU_COMMAND_ABI_LG200_V1 ||
+	     info->shader_abi != DRM_LOONGGPU_SHADER_ABI_LG200_V1))
+		return false;
 	return info->family == DRM_LOONGGPU_FAMILY_LG200 &&
 	       info->va_bits == 40 && info->gpu_page_size == 16384 &&
 	       (info->features & required) == required;
@@ -108,11 +114,9 @@ void loonggpu_winsys_destroy(struct loonggpu_winsys *ws);
 
 const struct loonggpu_drm_info *loonggpu_winsys_info(const struct loonggpu_winsys *ws);
 
-/* A stable 16-byte identity per label: the device, driver and pipeline-cache
- * UUIDs must be the same in every process for the same device and build, and
- * the labels must not collide with each other.  The hash covers what the device
- * actually is (CU count, page size, queue bound) and the build that produced the
- * driver, so a different device or a different build changes the answer. */
+/* Device identity follows the PCI instance. Cache compatibility follows
+ * the target and build. Neither depends on mutable queue limits.
+ */
 void loonggpu_winsys_uuid(uint8_t out[16], const char *label,
                           const struct loonggpu_drm_info *info);
 uint32_t loonggpu_winsys_vm(const struct loonggpu_winsys *ws);

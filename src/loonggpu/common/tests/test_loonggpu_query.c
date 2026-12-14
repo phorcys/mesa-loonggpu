@@ -45,13 +45,15 @@ int ioctl(int fd, unsigned long request, ...)
    assert(request == DRM_IOCTL_LOONGGPU_DEVICE_QUERY);
    struct drm_loonggpu_device_query *args = data;
    queries++;
-   assert(args->param == queries && args->value == 0);
+   assert(args->param == (queries <= 9 ? queries :
+          DRM_LOONGGPU_PARAM_CHIP_ID + queries - 10) && args->value == 0);
    if (args->param == fail_param) {
       args->value = UINT64_MAX; /* Failure must not publish driver output. */
       errno = query_error;
       return -1;
    }
-   args->value = args->param == DRM_LOONGGPU_PARAM_MAX_VMS ? capacity :
+   args->value = args->param == DRM_LOONGGPU_PARAM_FAMILY ? DRM_LOONGGPU_FAMILY_LG200 :
+                 args->param == DRM_LOONGGPU_PARAM_MAX_VMS ? capacity :
                  args->param * 16;
    return 0;
 }
@@ -62,11 +64,16 @@ static void check_success(void)
    memset(&info, 0xa5, sizeof(info));
    queries = 0;
    assert(!loonggpu_drm_query(17, &info));
-   assert(queries == 9 && info.family == 16 && info.num_cu == 32);
+   assert(queries == (fail_param == DRM_LOONGGPU_PARAM_CHIP_ID ? 10 : 13));
+   assert(info.family == DRM_LOONGGPU_FAMILY_LG200 && info.num_cu == 32);
+   assert(info.has_target == (fail_param != DRM_LOONGGPU_PARAM_CHIP_ID));
+   if (!info.has_target)
+      assert(info.chip_id == DRM_LOONGGPU_CHIP_LG200 &&
+             info.shader_abi == DRM_LOONGGPU_SHADER_ABI_LG200_V1);
    assert(info.va_bits == 48 && info.gpu_page_size == 64);
    assert(info.vram_size == 80 && info.gtt_size == 96);
    assert(info.max_queues == 112 && info.features == 128);
-   assert(info.max_vms == (fail_param ? 0 : capacity));
+   assert(info.max_vms == (fail_param == DRM_LOONGGPU_PARAM_MAX_VMS ? 0 : capacity));
 }
 
 /* VM_QUERY wrapper: one ioctl per call, exact field copy, no partial output on
@@ -107,6 +114,8 @@ int main(void)
    query_error = EINVAL;
    check_success(); /* Old kernel: only the optional bound is unknown. */
 
+   fail_param = DRM_LOONGGPU_PARAM_CHIP_ID;
+   check_success();
    const int errors[] = {EINVAL, ENOMEM, ENOSPC, EIO, ENODEV, EACCES, EAGAIN};
    unsigned rejected = 0;
    for (fail_param = 1; fail_param <= DRM_LOONGGPU_PARAM_MAX_VMS; fail_param++) {
@@ -122,6 +131,14 @@ int main(void)
          assert(queries == fail_param && !memcmp(&before, &info, sizeof(info)));
          rejected++;
       }
+   }
+   for (fail_param = DRM_LOONGGPU_PARAM_CHIP_ID;
+        fail_param <= DRM_LOONGGPU_PARAM_SHADER_ABI; fail_param++) {
+      struct loonggpu_drm_info info = {0};
+      queries = 0;
+      query_error = fail_param == DRM_LOONGGPU_PARAM_CHIP_ID ? EIO : EINVAL;
+      assert(loonggpu_drm_query(17, &info) == -query_error);
+      assert(!info.family && !info.has_target);
    }
    check_vm_query();
    printf("PASS: 3 capacities, old-kernel optional query, %u exact errors and VM_QUERY snapshot without partial output\n",

@@ -16,6 +16,9 @@
 
 struct loonggpu_drm_info {
 	uint64_t family;
+	bool has_target;
+	uint64_t chip_id, core_gen, command_abi, shader_abi;
+	uint64_t pci_location; /* packed domain, bus, device and function */
 	uint32_t num_cu;
 	uint32_t va_bits;
 	uint32_t gpu_page_size;

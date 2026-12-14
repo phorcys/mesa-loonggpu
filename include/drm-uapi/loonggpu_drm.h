@@ -48,6 +48,14 @@ extern "C" {
 /* Stable values returned by DRM_LOONGGPU_PARAM_FAMILY. */
 #define DRM_LOONGGPU_FAMILY_LG200 1U
 
+/* Stable target selectors, independent of PCI IDs and resource counts.
+ * ABI selectors change only on incompatible packet or shader contracts.
+ */
+#define DRM_LOONGGPU_CHIP_LG200		0x200U
+#define DRM_LOONGGPU_CORE_LG200		0x200U
+#define DRM_LOONGGPU_COMMAND_ABI_LG200_V1	1U
+#define DRM_LOONGGPU_SHADER_ABI_LG200_V1	1U
+
 enum drm_loonggpu_device_param {
 	DRM_LOONGGPU_PARAM_FAMILY = 0x01,
 	DRM_LOONGGPU_PARAM_NUM_CU,
@@ -72,6 +80,11 @@ enum drm_loonggpu_device_param {
 	/* Current device-wide TTM resource usage, in bytes, including kernel BOs. */
 	DRM_LOONGGPU_PARAM_VRAM_USAGE,
 	DRM_LOONGGPU_PARAM_GTT_USAGE,
+	/* This group is present together. Older kernels return -EINVAL. */
+	DRM_LOONGGPU_PARAM_CHIP_ID,
+	DRM_LOONGGPU_PARAM_CORE_GEN,
+	DRM_LOONGGPU_PARAM_COMMAND_ABI,
+	DRM_LOONGGPU_PARAM_SHADER_ABI,
 };
 
 /*

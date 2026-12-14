@@ -947,7 +947,17 @@ static void uuid_identity(void)
       nonzero |= device[i] != 0;
    assert(nonzero);
 
-   other.num_cu = 4;
+   other.max_queues++;
+   loonggpu_winsys_uuid(wider, "loonggpu-device", &other);
+   assert(!memcmp(device, wider, sizeof(device)));
+   other.pci_location++;
+   loonggpu_winsys_uuid(wider, "loonggpu-pipeline-cache", &other);
+   assert(!memcmp(cache, wider, sizeof(cache)));
+   other.shader_abi++;
+   loonggpu_winsys_uuid(wider, "loonggpu-pipeline-cache", &other);
+   assert(memcmp(cache, wider, sizeof(cache)));
+   loonggpu_winsys_uuid(wider, "loonggpu-driver", &other);
+   assert(!memcmp(driver, wider, sizeof(driver)));
    loonggpu_winsys_uuid(wider, "loonggpu-device", &other);
    assert(memcmp(device, wider, sizeof(device)));
    puts("PASS: device/driver UUIDs are stable, label-separated and device-dependent");

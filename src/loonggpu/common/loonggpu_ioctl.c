@@ -109,6 +109,33 @@ int loonggpu_drm_query(int fd, struct loonggpu_drm_info *info)
 			return -EINVAL;
 	}
 
+	/* Only failure of the first query with EINVAL identifies a pre-target
+	 * kernel. Never combine a partial new profile with legacy defaults.
+	 */
+	ret = loonggpu_drm_query_param(fd, DRM_LOONGGPU_PARAM_CHIP_ID, &result.chip_id);
+	if (!ret) {
+		result.has_target = true;
+		ret = loonggpu_drm_query_param(fd, DRM_LOONGGPU_PARAM_CORE_GEN,
+					       &result.core_gen);
+		if (ret)
+			return ret;
+		ret = loonggpu_drm_query_param(fd, DRM_LOONGGPU_PARAM_COMMAND_ABI,
+					       &result.command_abi);
+		if (ret)
+			return ret;
+		ret = loonggpu_drm_query_param(fd, DRM_LOONGGPU_PARAM_SHADER_ABI,
+					       &result.shader_abi);
+		if (ret)
+			return ret;
+	} else if (ret == -EINVAL && result.family == DRM_LOONGGPU_FAMILY_LG200) {
+		result.chip_id = DRM_LOONGGPU_CHIP_LG200;
+		result.core_gen = DRM_LOONGGPU_CORE_LG200;
+		result.command_abi = DRM_LOONGGPU_COMMAND_ABI_LG200_V1;
+		result.shader_abi = DRM_LOONGGPU_SHADER_ABI_LG200_V1;
+	} else if (ret != -EINVAL) {
+		return ret;
+	}
+
 	*info = result;
 	return 0;
 }

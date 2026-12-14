@@ -229,6 +229,11 @@ loonggpu_physical_device_from_fd(struct loonggpu_instance *instance,
    if (ret)
       return vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
                        "failed to query the render node: %s", strerror(-ret));
+   if (drm_device->bustype != DRM_BUS_PCI || !drm_device->businfo.pci)
+      return VK_ERROR_INCOMPATIBLE_DRIVER;
+   const drmPciBusInfo *pci = drm_device->businfo.pci;
+   drm_info.pci_location = ((uint64_t)pci->domain << 16) | (pci->bus << 8) |
+                           (pci->dev << 3) | pci->func;
    const struct loonggpu_drm_info *info = &drm_info;
    const uint32_t max_invocations = info->features & DRM_LOONGGPU_FEATURE_COMPUTE_QUEUE
       ? LOONGGPU_MAX_LOGICAL_INVOCATIONS
