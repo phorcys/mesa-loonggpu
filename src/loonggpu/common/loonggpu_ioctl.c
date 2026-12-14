@@ -67,14 +67,20 @@ int loonggpu_drm_query(int fd, struct loonggpu_drm_info *info)
 	ret = loonggpu_drm_query_param(fd, DRM_LOONGGPU_PARAM_NUM_CU, &value);
 	if (ret)
 		return ret;
+	if (value > UINT32_MAX)
+		return -EOVERFLOW;
 	result.num_cu = (uint32_t)value;
 	ret = loonggpu_drm_query_param(fd, DRM_LOONGGPU_PARAM_VA_BITS, &value);
 	if (ret)
 		return ret;
+	if (value > UINT32_MAX)
+		return -EOVERFLOW;
 	result.va_bits = (uint32_t)value;
 	ret = loonggpu_drm_query_param(fd, DRM_LOONGGPU_PARAM_GPU_PAGE_SIZE, &value);
 	if (ret)
 		return ret;
+	if (value > UINT32_MAX)
+		return -EOVERFLOW;
 	result.gpu_page_size = (uint32_t)value;
 	ret = loonggpu_drm_query_param(fd, DRM_LOONGGPU_PARAM_VRAM_SIZE, &result.vram_size);
 	if (ret)
@@ -85,6 +91,8 @@ int loonggpu_drm_query(int fd, struct loonggpu_drm_info *info)
 	ret = loonggpu_drm_query_param(fd, DRM_LOONGGPU_PARAM_MAX_QUEUES, &value);
 	if (ret)
 		return ret;
+	if (value > UINT32_MAX)
+		return -EOVERFLOW;
 	result.max_queues = (uint32_t)value;
 	ret = loonggpu_drm_query_param(fd, DRM_LOONGGPU_PARAM_FEATURES, &result.features);
 	if (ret)

@@ -20,6 +20,7 @@ void loonggpu_submit_destroy(struct loonggpu_submit *submit) { assert(!submit); 
 static unsigned maps, unmaps, closes, waits, next_id = 100;
 static uint64_t query_features = DRM_LOONGGPU_FEATURE_TIMELINE_SYNCS |
                                  DRM_LOONGGPU_FEATURE_VM_BIND;
+static struct loonggpu_drm_info query_target;
 static uint64_t query_gpu_base;
 static uint64_t query_family = DRM_LOONGGPU_FAMILY_LG200;
 static uint32_t query_va_bits = 40, query_page_size = 16384;
@@ -46,8 +47,11 @@ int loonggpu_drm_query(int fd, struct loonggpu_drm_info *info)
 {
    assert(fd >= 0);
    if (query_error) return query_error;
-   *info = (struct loonggpu_drm_info){.family = query_family, .va_bits = query_va_bits,
-      .gpu_page_size = query_page_size, .features = query_features};
+   *info = query_target;
+   info->family = query_family;
+   info->va_bits = query_va_bits;
+   info->gpu_page_size = query_page_size;
+   info->features = query_features;
    return 0;
 }
 int loonggpu_drm_query_param(int fd, uint64_t param, uint64_t *value)
@@ -892,6 +896,33 @@ static void creation_errors(void)
       assert(vm_creates == creates && vm_destroys == destroys);
    }
    query_features = required;
+
+   const struct loonggpu_drm_info target = {
+      .has_target = true, .chip_id = DRM_LOONGGPU_CHIP_LG200,
+      .core_gen = DRM_LOONGGPU_CORE_LG200,
+      .command_abi = DRM_LOONGGPU_COMMAND_ABI_LG200_V1,
+      .shader_abi = DRM_LOONGGPU_SHADER_ABI_LG200_V1,
+   };
+   /* Change just one target selector at a time. No incompatible profile
+    * may create a VM, even with a matching family and resource limits. */
+   for (unsigned i = 0; i < 5; i++) {
+      query_target = target;
+      switch (i) {
+      case 0: query_target.chip_id = 0x211; break;
+      case 1: query_target.chip_id = UINT64_MAX; break;
+      case 2: query_target.core_gen++; break;
+      case 3: query_target.command_abi++; break;
+      case 4: query_target.shader_abi++; break;
+      }
+      assert(!loonggpu_winsys_create(fd) && errno == EOPNOTSUPP);
+      assert(vm_creates == creates && vm_destroys == destroys);
+   }
+   query_target = target;
+   struct loonggpu_winsys *ws = loonggpu_winsys_create(fd);
+   assert(ws);
+   loonggpu_winsys_destroy(ws);
+   assert(vm_creates == creates + 1 && vm_destroys == destroys + 1);
+   query_target = (struct loonggpu_drm_info){0};
    close(fd);
    errno = EDOM;
    assert(!loonggpu_winsys_create(-1) && errno == EBADF);
@@ -953,9 +984,21 @@ static void uuid_identity(void)
    other.pci_location++;
    loonggpu_winsys_uuid(wider, "loonggpu-pipeline-cache", &other);
    assert(!memcmp(cache, wider, sizeof(cache)));
-   other.shader_abi++;
+   loonggpu_winsys_uuid(wider, "loonggpu-device", &other);
+   assert(memcmp(device, wider, sizeof(device)));
+   other = info;
+   other.has_target = true;
    loonggpu_winsys_uuid(wider, "loonggpu-pipeline-cache", &other);
-   assert(memcmp(cache, wider, sizeof(cache)));
+   assert(!memcmp(cache, wider, sizeof(cache)));
+   uint64_t *selectors[] = {
+      &other.core_gen, &other.command_abi, &other.shader_abi, &other.chip_id,
+   };
+   for (unsigned i = 0; i < sizeof(selectors) / sizeof(selectors[0]); i++) {
+      other = info;
+      (*selectors[i])++;
+      loonggpu_winsys_uuid(wider, "loonggpu-pipeline-cache", &other);
+      assert(memcmp(cache, wider, sizeof(cache)));
+   }
    loonggpu_winsys_uuid(wider, "loonggpu-driver", &other);
    assert(!memcmp(driver, wider, sizeof(driver)));
    loonggpu_winsys_uuid(wider, "loonggpu-device", &other);

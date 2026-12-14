@@ -6,7 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 
-static uint64_t fail_param, capacity;
+static uint64_t fail_param, capacity, wide_param;
 static int query_error;
 static unsigned queries;
 static bool interrupt_next;
@@ -51,6 +51,10 @@ int ioctl(int fd, unsigned long request, ...)
       args->value = UINT64_MAX; /* Failure must not publish driver output. */
       errno = query_error;
       return -1;
+   }
+   if (args->param == wide_param) {
+      args->value = (UINT64_C(1) << 32) | 40;
+      return 0;
    }
    args->value = args->param == DRM_LOONGGPU_PARAM_FAMILY ? DRM_LOONGGPU_FAMILY_LG200 :
                  args->param == DRM_LOONGGPU_PARAM_MAX_VMS ? capacity :
@@ -140,6 +144,22 @@ int main(void)
       assert(loonggpu_drm_query(17, &info) == -query_error);
       assert(!info.family && !info.has_target);
    }
+   /* A wide VA_BITS value must never truncate to the accepted 40 bits. */
+   fail_param = 0;
+   const uint64_t narrow[] = {
+      DRM_LOONGGPU_PARAM_NUM_CU, DRM_LOONGGPU_PARAM_VA_BITS,
+      DRM_LOONGGPU_PARAM_GPU_PAGE_SIZE, DRM_LOONGGPU_PARAM_MAX_QUEUES,
+   };
+   for (unsigned i = 0; i < sizeof(narrow) / sizeof(narrow[0]); i++) {
+      struct loonggpu_drm_info info, before;
+      memset(&info, 0xa5, sizeof(info));
+      memcpy(&before, &info, sizeof(info));
+      queries = 0;
+      wide_param = narrow[i];
+      assert(loonggpu_drm_query(17, &info) == -EOVERFLOW);
+      assert(queries == wide_param && !memcmp(&before, &info, sizeof(info)));
+   }
+   wide_param = 0;
    check_vm_query();
    printf("PASS: 3 capacities, old-kernel optional query, %u exact errors and VM_QUERY snapshot without partial output\n",
           rejected);
