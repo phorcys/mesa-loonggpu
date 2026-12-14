@@ -590,7 +590,6 @@ lco_program_mark_loop_carried(const struct lco_program *program,
    uint32_t *last_def = NULL;
    uint32_t *last_def_gen = NULL;
    uint32_t *extent = NULL;
-   uint32_t *block_end = NULL;
    uint32_t *loop_parent = NULL;
    bool *is_header = NULL;
    bool ok = false;
@@ -605,12 +604,11 @@ lco_program_mark_loop_carried(const struct lco_program *program,
    last_def_gen = calloc(temp_count, sizeof(*last_def_gen));
    if (pin_end) {
       extent = malloc(blocks * sizeof(*extent));
-      block_end = malloc(blocks * sizeof(*block_end));
       loop_parent = malloc(blocks * sizeof(*loop_parent));
    }
    if (!loop_header || !nearest_header || !is_header || !last_def ||
        !last_def_gen ||
-       (pin_end && (!extent || !block_end || !loop_parent)))
+       (pin_end && (!extent || !loop_parent)))
       goto done;
    if (!lco_cfg_compute_loops(&cfg, loop_header, loop_parent))
       goto done;
@@ -701,13 +699,8 @@ lco_program_mark_loop_carried(const struct lco_program *program,
          break;
       }
    if (pin_end && any_carried) {
-      uint32_t *outer_end = malloc(blocks * sizeof(*outer_end));
-      if (!outer_end)
-         goto done;
-      for (size_t b = 0; b < blocks; ++b) {
+      for (size_t b = 0; b < blocks; ++b)
          extent[b] = UINT32_MAX;
-         outer_end[b] = UINT32_MAX;
-      }
 
       /* Extent of each natural loop: the highest block index it contains, so a
        * forward walk releases the value only after the whole loop.  A block
@@ -720,29 +713,11 @@ lco_program_mark_loop_carried(const struct lco_program *program,
                extent[x] = (uint32_t)b;
       }
 
-      /* The interval of a block inside a loop ends with the outermost loop that
-       * contains it; blocks outside every loop get no interval. */
-      for (size_t h = 0; h < blocks; ++h) {
-         if (!is_header[h])
-            continue;
-         for (uint32_t x = h; x != UINT32_MAX; x = loop_parent[x])
-            if (extent[x] != UINT32_MAX &&
-                (outer_end[h] == UINT32_MAX || extent[x] > outer_end[h]))
-               outer_end[h] = extent[x];
-      }
-      for (size_t b = 0; b < blocks; ++b)
-         block_end[b] = loop_header[b] != UINT32_MAX
-                           ? outer_end[loop_header[b]]
-                           : UINT32_MAX;
-      free(outer_end);
-   }
-
-   /* A second scan turns the carried uses into the last block of the outermost
-    * enclosing loop. */
-   if (pin_end && any_carried) {
+      /* Pin only across back edges that carry the incoming definition.
+       * A descriptor loaded in an outer loop and reused by an inner loop
+       * is redefined on the next outer iteration. */
       for (size_t b = 0; b < blocks; ++b) {
-         const uint32_t end = block_end[b];
-         if (end == UINT32_MAX)
+         if (loop_header[b] == UINT32_MAX)
             continue;
          const struct lco_block *block = program->blocks[b];
          for (size_t i = 0; i < block->instruction_count; ++i) {
@@ -752,9 +727,13 @@ lco_program_mark_loop_carried(const struct lco_program *program,
                if (src.kind != LCO_INDEX_TEMP || src.value >= temp_count ||
                    !carried[src.value])
                   continue;
-               if (pin_end[src.value] == UINT32_MAX ||
-                   end > pin_end[src.value])
-                  pin_end[src.value] = end;
+               for (uint32_t h = loop_header[b]; h != UINT32_MAX; h = loop_parent[h]) {
+                  if (def_block[src.value] != UINT32_MAX &&
+                      lco_cfg_dominates(&cfg, h, def_block[src.value]))
+                     break;
+                  if (pin_end[src.value] == UINT32_MAX || extent[h] > pin_end[src.value])
+                     pin_end[src.value] = extent[h];
+               }
             }
          }
       }
@@ -768,7 +747,6 @@ done:
    free(last_def_gen);
    free(is_header);
    free(extent);
-   free(block_end);
    free(loop_parent);
    lco_cfg_finish(&cfg);
    return ok;

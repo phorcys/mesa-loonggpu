@@ -794,6 +794,7 @@ main(int argc, char **argv)
    RUN_TEST(test_masked_lds_spill_reload());
    RUN_TEST(test_ssbo_dynamic_addressing());
    RUN_TEST(test_ubo_dynamic_address_contract());
+   RUN_TEST(test_ubo_select_table());
    RUN_TEST(test_ubo_uniform_dynamic_row());
    RUN_TEST(test_ubo_window_read_values());
    RUN_TEST(test_ubo_scalar_offset_beyond_16_bits());
@@ -851,6 +852,8 @@ main(int argc, char **argv)
    RUN_TEST(test_mask_residency_boundary());
    RUN_TEST(test_linear_tuple_subviews());
    RUN_TEST(test_tuple_copy_affinity());
+   RUN_TEST(test_flat_cmpswap_tuple());
+   RUN_TEST(test_nested_loop_pins());
    RUN_TEST(test_scalar_tuple_capacity());
    RUN_TEST(test_gs_window_preserves_constant_root());
    RUN_TEST(test_gs_compatibility_outputs());

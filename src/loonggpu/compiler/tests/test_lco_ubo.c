@@ -26,6 +26,61 @@
 #include "lco_test_util.h"
 #include "lco_test_shared.h"
 
+void
+test_ubo_select_table(void)
+{
+   const uint32_t keys[] = {0, 3, 6, 11, 12, UINT32_MAX};
+   for (unsigned t = 0; t < ARRAY_SIZE(keys); t++) {
+      const unsigned stride = t % 2 ? 32 : 16;
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &lco_nir_options, "UBO table and parallel nonzero test");
+      nir_def *index = nir_load_sample_id(&b);
+      nir_def *buf = nir_imm_int(&b, 0);
+      nir_def *acc = nir_imm_int(&b, 0);
+      nir_def *nz = nir_ine_imm(&b, acc, 0);
+      for (unsigned i = 0; i < 9; i++) {
+         nir_def *test = nir_ieq_imm(&b, index, i + 3);
+         nir_def *v = nir_load_ubo(&b, 4, 32, buf, nir_imm_int(&b, stride * i),
+                                    .align_mul = 16, .range_base = stride * i, .range = 16);
+         nir_def *sum = nir_ior(&b, acc, nir_channel(&b, v, 2));
+         acc = nir_bcsel(&b, test, sum, acc);
+         nz = nir_bcsel(&b, test, nir_ine_imm(&b, sum, 0), nz);
+      }
+      nir_intrinsic_instr *store = nir_store_output(
+         &b, nir_vec2(&b, acc, nir_b2i32(&b, nz)), buf, .write_mask = 3,
+         .src_type = nir_type_uint32, .io_semantics.location = FRAG_RESULT_DATA0);
+      nir_opt_copy_prop(b.shader);
+      expect(nir_shader_alu_pass(b.shader, lco_fold_ubo_table, nir_metadata_control_flow, NULL),
+             "fold indexed select chain");
+      nir_opt_dce(b.shader);
+      b.cursor = nir_before_instr(nir_def_instr(index));
+      nir_def_replace(index, nir_imm_int(&b, keys[t]));
+      nir_opt_constant_folding(b.shader);
+      unsigned loads = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic ||
+                nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_load_ubo)
+               continue;
+            nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+            unsigned addr = nir_src_as_uint(load->src[1]);
+            expect(addr <= 8 * stride + 8 && addr % stride == 8 && load->def.num_components == 1,
+                   "speculative address stays on a table component");
+            b.cursor = nir_before_instr(instr);
+            nir_def_replace(&load->def, nir_imm_int(&b, addr));
+            loads++;
+         }
+      }
+      expect(loads == 1, "integer and boolean results share one load");
+      nir_opt_constant_folding(b.shader);
+      unsigned row = keys[t] - 3;
+      expect(nir_src_comp_as_uint(store->src[0], 0) == (row < 9 ? row * stride + 8 : 0) &&
+             nir_src_comp_as_uint(store->src[0], 1) == (row < 9),
+             "selected word and nonzero test agree on hits and misses");
+      ralloc_free(b.shader);
+   }
+}
+
 /* Materialize a legal address after lowering. A consumer may rely on both
  * the range and the alignment of every byte it fetches. */
 void

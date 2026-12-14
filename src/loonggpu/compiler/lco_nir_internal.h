@@ -199,6 +199,9 @@ lco_sink_alu_below_reads(nir_shader *nir, bool narrow_ubo);
 bool
 lco_split_wide_ubo_loads(nir_builder *b, nir_instr *instr, void *data);
 
+bool
+lco_fold_ubo_table(nir_builder *b, nir_alu_instr *alu, void *data);
+
 /* Merge constant-offset UBO loads that share the same 16-byte window into a
  * single load_ubo_vec4.  LG200's constant-buffer reads are vec4-wide and
  * scalarized, so repeated whole-window descriptor loads waste the small

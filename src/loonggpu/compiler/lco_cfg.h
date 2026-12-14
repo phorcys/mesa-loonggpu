@@ -199,11 +199,9 @@ bool lco_cfg_use_is_loop_carried(const struct lco_program *program,
  * \p pin_end is optional.  When non-NULL it receives, for every carried
  * temporary, the last block (inclusive) whose end must still hold it, or
  * UINT32_MAX for a value that is not carried: the highest block index of the
- * outermost natural loop containing a use of the value.  A linear walk over the
- * program can then release it once every block of that loop has been visited,
- * instead of holding the slot for the whole program.  Unioning every enclosing
- * loop can only lengthen a lifetime; \p carried already decides which values
- * must survive a back edge, which keeps the local-definition rule above intact.
+ * outermost natural loop that carries the definition to a use. Stop at a
+ * header dominating the definition, since a new iteration redefines it.
+ * A linear walk can release the slot after visiting the entire carrying loop.
  * A graph that cannot be resolved leaves every entry at UINT32_MAX.  The caller
  * owns \p pin_end; it must hold program->next_temp entries. */
 bool lco_program_mark_loop_carried(const struct lco_program *program,

@@ -953,6 +953,42 @@ test_hazard_verifier_across_blocks(void)
    lco_program_finish(&program);
 }
 
+void
+test_nested_loop_pins(void)
+{
+   struct lco_program program;
+   lco_program_init(&program, MESA_SHADER_FRAGMENT);
+   struct lco_block *blocks[5];
+   for (unsigned i = 0; i < ARRAY_SIZE(blocks); i++) {
+      blocks[i] = lco_program_create_block(&program);
+      expect(blocks[i] != NULL, "create nested loop blocks");
+   }
+   struct lco_index outer = lco_temp(&program, LCO_REG_SGPR);
+   struct lco_index inner = lco_temp(&program, LCO_REG_SGPR);
+   struct lco_index cond = lco_temp(&program, LCO_REG_SGPR);
+   struct lco_builder b = lco_builder_init(&program, blocks[0]);
+   append_copy(&b, outer, lco_constant(7));
+   expect(lco_build_b(&b, lco_constant(1)), "enter outer loop");
+   b = lco_builder_init(&program, blocks[1]);
+   append_copy(&b, inner, lco_constant(3));
+   expect(lco_build_b(&b, lco_constant(2)), "enter inner loop");
+   b = lco_builder_init(&program, blocks[2]);
+   expect(lco_build_s_cmp_ge_i32(&b, cond, inner, outer) &&
+          lco_build_cb(&b, cond, lco_constant(2)), "inner loop latch");
+   b = lco_builder_init(&program, blocks[3]);
+   expect(lco_build_cb(&b, cond, lco_constant(1)), "outer loop latch");
+   b = lco_builder_init(&program, blocks[4]);
+   expect(lco_build_exit(&b), "exit nested loops");
+   uint32_t defs[3], pins[3];
+   bool carried[3];
+   expect(program.next_temp == ARRAY_SIZE(defs) &&
+          lco_first_defs(&program, NULL, defs, NULL) &&
+          lco_program_mark_loop_carried(&program, defs, carried, pins) &&
+          pins[inner.value] == 2 && pins[outer.value] == 3,
+          "only the outer invariant needs a register through the outer latch");
+   lco_program_finish(&program);
+}
+
 /* The bulk loop-carried summary must agree with the per-use query it replaces,
  * use for use.  The graph defines a value in the preheader, reads it in the
  * header (a self back edge) and again in the exit, and defines a second value

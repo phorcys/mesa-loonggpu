@@ -1932,6 +1932,30 @@ test_linear_tuple_subviews(void)
 }
 
 void
+test_flat_cmpswap_tuple(void)
+{
+   struct lco_program p;
+   lco_program_init(&p, MESA_SHADER_COMPUTE);
+   struct lco_builder b = lco_builder_init(&p, lco_program_create_block(&p));
+   struct lco_index compare = lco_temp(&p, LCO_REG_VGPR);
+   struct lco_index replace = lco_temp(&p, LCO_REG_VGPR);
+   struct lco_index result = lco_temp(&p, LCO_REG_VGPR);
+   expect(lco_build_p_copy(&b, compare, lco_constant(1)) &&
+          lco_build_p_copy(&b, replace, lco_constant(2)), "build compare-exchange data");
+   struct lco_instr *op = lco_build_atomic_v_flat_cmpswap_b32(
+      &b, result, compare, replace, lco_fixed(LCO_REG_VGPR, 4), lco_fixed(LCO_REG_VGPR, 5),
+      lco_fixed(LCO_REG_SGPR, 8), lco_fixed(LCO_REG_SGPR, 9));
+   expect(op && lco_build_p_copy(&b, lco_fixed(LCO_REG_VGPR, 1), compare) &&
+          lco_build_exit(&b), "keep the compare word live across the atomic");
+   unsigned sgprs, vgprs;
+   char error[192] = {0};
+   expect(lco_ra_place_intervals(&p, &sgprs, &vgprs, error, sizeof(error)), error);
+   expect(op->defs[0].value == op->srcs[0].value && !(op->srcs[0].value & 1) &&
+          op->srcs[1].value == op->srcs[0].value + 1, "tie preserves the aligned pair");
+   lco_program_finish(&p);
+}
+
+void
 test_tuple_copy_affinity(void)
 {
    for (unsigned still_live = 0; still_live <= 1; ++still_live) {

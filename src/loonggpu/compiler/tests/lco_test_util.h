@@ -43,6 +43,8 @@ void test_mask_refill_join(void);
 void test_mask_residency_boundary(void);
 void test_linear_tuple_subviews(void);
 void test_tuple_copy_affinity(void);
+void test_flat_cmpswap_tuple(void);
+void test_nested_loop_pins(void);
 void test_scalar_tuple_capacity(void);
 void test_gs_window_preserves_constant_root(void);
 void test_gs_compatibility_outputs(void);
@@ -136,6 +138,7 @@ void test_copy_loop_carried_value(void);
 void test_loop_phi_rotation(void);
 
 void test_ubo_dynamic_address_contract(void);
+void test_ubo_select_table(void);
 void test_ubo_uniform_dynamic_row(void);
 void test_ubo_window_read_values(void);
 void test_ubo_scalar_offset_beyond_16_bits(void);

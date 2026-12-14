@@ -183,7 +183,9 @@ place_lower_two_address(struct lco_program *program, struct place_ties *ties,
          }
          if (!needs_copy)
             continue;
-         if (tied_count == 1) {
+         /* A compare-exchange ties only the first word of a wider source.
+          * Replacing it after placement would break the allocated tuple. */
+         if (tied_count == 1 && (src_index != 0 || info->src_group_size < 2)) {
             if (!place_ties_push(ties, &(struct place_tie){
                    .block = block, .index = i, .def_temp = instr->defs[0].value,
                    .src_temp = instr->srcs[src_index].value, .tie = src_index,
@@ -193,22 +195,28 @@ place_lower_two_address(struct lco_program *program, struct place_ties *ties,
          }
          /* A tuple reads every old word before writing any destination.
           * Keep that transfer parallel when source and destination overlap. */
-         enum lco_opcode opcode = lco_p_parallelcopy_for_width(tied_count);
+         const unsigned width = src_index == 0 ?
+            MAX2(tied_count, info->src_group_size) : tied_count;
+         if (width > instr->num_srcs - src_index)
+            return place_error(error, error_size, "interval allocator: malformed tied tuple");
+         enum lco_opcode opcode = lco_p_parallelcopy_for_width(width);
          if (opcode == LCO_OPCODE_COUNT)
             return place_error(error, error_size, "interval allocator: unsupported tied tuple width");
          struct lco_instr *copy = lco_instr_create(opcode);
          if (!copy)
             return place_oom(program, error, error_size);
-         copy->num_defs = copy->num_srcs = tied_count;
+         copy->num_defs = copy->num_srcs = width;
          copy->gate = instr->gate;
          memcpy(copy->defs, instr->defs, tied_count * sizeof(*copy->defs));
-         memcpy(copy->srcs, instr->srcs + src_index, tied_count * sizeof(*copy->srcs));
+         memcpy(copy->srcs, instr->srcs + src_index, width * sizeof(*copy->srcs));
+         for (unsigned lane = tied_count; lane < width; ++lane)
+            copy->defs[lane] = lco_temp(program, copy->srcs[lane].reg_class);
          if (!lco_block_insert_instr_at(block, i, copy)) {
             free(copy);
             return place_oom(program, error, error_size);
          }
-         for (unsigned lane = 0; lane < tied_count; ++lane)
-            instr->srcs[src_index + lane] = instr->defs[lane];
+         for (unsigned lane = 0; lane < width; ++lane)
+            instr->srcs[src_index + lane] = copy->defs[lane];
          ++i;
       }
    }
@@ -997,11 +1005,17 @@ lco_ra_plan_intervals(struct lco_program *program,
       return false;
    const size_t live_entry = lco_alloc_live_blocks();
    const size_t serial_entry = lco_alloc_serial();
+   struct place_ties ties = {0};
+   if (!place_lower_two_address(program, &ties, error, error_size)) {
+      free(ties.items);
+      return false;
+   }
    const uint32_t temp_count = program->next_temp;
    uint8_t *classes = calloc(temp_count ? temp_count : 1, sizeof(*classes));
    uint32_t *parent = malloc((temp_count ? temp_count : 1) * sizeof(*parent));
    uint32_t *offset = calloc(temp_count ? temp_count : 1, sizeof(*offset));
    if (!classes || !parent || !offset) {
+      free(ties.items);
       free(offset);
       free(parent);
       free(classes);
@@ -1009,14 +1023,6 @@ lco_ra_plan_intervals(struct lco_program *program,
    }
    for (uint32_t t = 0; t < temp_count; ++t) {
       classes[t] = LCO_REG_CLASS_COUNT;
-   }
-   struct place_ties ties = {0};
-   if (!place_lower_two_address(program, &ties, error, error_size)) {
-      free(ties.items);
-      free(offset);
-      free(parent);
-      free(classes);
-      return false;
    }
 
    struct lco_ra_group_member *groups =

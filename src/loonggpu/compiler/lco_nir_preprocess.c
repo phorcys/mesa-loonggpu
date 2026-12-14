@@ -3195,6 +3195,135 @@ lco_nir_work_failure(struct lco_work_budget *work, struct lco_binary *out)
    return lco_nir_fail(out, LCO_COMPILE_STAGE_NONE, work->status, lco_failure_reason_name(reason));
 }
 
+/* Algebraic optimization can distribute a nonzero test over a parallel
+ * chain of selects. Verify both arms before sharing the integer result. */
+static bool
+lco_is_nonzero_test(nir_scalar test, nir_scalar value)
+{
+   return nir_scalar_is_alu(test) && nir_scalar_alu_op(test) == nir_op_ine &&
+          nir_scalar_equal(nir_scalar_chase_alu_src(test, 0), value) &&
+          nir_scalar_is_zero(nir_scalar_chase_alu_src(test, 1));
+}
+
+static bool
+lco_matches_nonzero_chain(nir_scalar test, nir_scalar value)
+{
+   while (nir_scalar_is_alu(value) && nir_scalar_alu_op(value) == nir_op_bcsel) {
+      if (nir_scalar_is_alu(test) && nir_scalar_alu_op(test) == nir_op_iand)
+         return nir_scalar_is_zero(nir_scalar_chase_alu_src(value, 2)) &&
+                nir_scalar_equal(nir_scalar_chase_alu_src(test, 0), nir_scalar_chase_alu_src(value, 0)) &&
+                lco_is_nonzero_test(nir_scalar_chase_alu_src(test, 1), nir_scalar_chase_alu_src(value, 1));
+      if (!nir_scalar_is_alu(test) || nir_scalar_alu_op(test) != nir_op_bcsel ||
+          !nir_scalar_equal(nir_scalar_chase_alu_src(test, 0), nir_scalar_chase_alu_src(value, 0)) ||
+          !lco_is_nonzero_test(nir_scalar_chase_alu_src(test, 1), nir_scalar_chase_alu_src(value, 1)))
+         return false;
+      test = nir_scalar_chase_alu_src(test, 2);
+      value = nir_scalar_chase_alu_src(value, 2);
+   }
+   return lco_is_nonzero_test(test, value);
+}
+
+/* Some frontends expand a uniform table lookup into a chain of
+ *    acc = index == k ? acc | ubo[base + stride*k] : acc
+ * for each component. Sharing the rows across chains keeps the entire
+ * table live. Consecutive keys are exclusive, so one bounded load suffices.
+ * Walk from the last select so long chains need only one lookup. */
+bool
+lco_fold_ubo_table(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op != nir_op_bcsel || alu->def.bit_size != 32 ||
+       alu->def.num_components != 1)
+      return false;
+
+   nir_foreach_use(use, &alu->def) {
+      nir_instr *user = nir_src_use_instr(use);
+      if (user->type == nir_instr_type_alu) {
+         nir_alu_instr *next = nir_instr_as_alu(user);
+         if (next->op == nir_op_bcsel && use == &next->src[2].src)
+            return false;
+      }
+   }
+   unsigned rows = 0;
+   nir_scalar acc = nir_get_scalar(&alu->def, 0);
+   nir_def *index = NULL, *buffer = NULL;
+   uint32_t key = 0, offset = 0, stride = 0;
+   for (; rows < 256; rows++) {
+      if (!nir_scalar_is_alu(acc) || nir_scalar_alu_op(acc) != nir_op_bcsel)
+         break;
+      nir_scalar test = nir_scalar_chase_alu_src(acc, 0);
+      nir_scalar sum = nir_scalar_chase_alu_src(acc, 1);
+      nir_scalar prev = nir_scalar_chase_alu_src(acc, 2);
+      if (!nir_scalar_is_alu(test) || nir_scalar_alu_op(test) != nir_op_ieq ||
+          !nir_scalar_is_alu(sum) || nir_scalar_alu_op(sum) != nir_op_ior)
+         break;
+      nir_scalar x = nir_scalar_chase_alu_src(test, 0);
+      nir_scalar k = nir_scalar_chase_alu_src(test, 1);
+      if (x.def->bit_size != 32 || x.def->num_components != 1 ||
+          !nir_scalar_is_const(k))
+         break;
+      nir_scalar a = nir_scalar_chase_alu_src(sum, 0);
+      nir_scalar v = nir_scalar_chase_alu_src(sum, 1);
+      if (nir_scalar_equal(v, prev))
+         v = a;
+      else if (!nir_scalar_equal(a, prev))
+         break;
+      if (!nir_scalar_is_intrinsic(v) || nir_scalar_intrinsic_op(v) != nir_intrinsic_load_ubo)
+         break;
+      nir_intrinsic_instr *load = nir_def_as_intrinsic(v.def);
+      if (!nir_src_is_const(load->src[1]) || load->src[1].ssa->bit_size != 32 ||
+          nir_intrinsic_access(load) || !nir_intrinsic_can_reorder(load))
+         break;
+      uint64_t byte = nir_src_as_uint(load->src[1]) + 4ull * v.comp;
+      if (byte > UINT32_MAX - 3 || byte % 4)
+         break;
+      if (rows == 1 && byte < offset)
+         stride = offset - byte;
+      if (rows && (index != x.def || buffer != load->src[0].ssa ||
+                   !key || nir_scalar_as_uint(k) != key - 1 || !stride ||
+                   byte + stride != offset))
+         break;
+      acc = prev;
+      index = x.def;
+      buffer = load->src[0].ssa;
+      key = nir_scalar_as_uint(k);
+      offset = byte;
+   }
+   /* Avoid replacing short chains with address arithmetic. Require the
+    * full byte range, including its last word, to fit NIR's range field. */
+   if (rows < 8 || (uint64_t)(rows - 1) * stride + 4 > UINT32_MAX)
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *row = nir_iadd_imm(b, index, -(int64_t)key);
+   nir_def *hit = nir_ult_imm(b, row, rows);
+   /* Even on a miss the speculative read must use an original address. */
+   nir_def *safe = nir_umin_imm(b, row, rows - 1);
+   nir_def *addr = nir_iadd_imm(b, nir_imul_imm(b, safe, stride), offset);
+   nir_def *word = nir_load_ubo(b, 1, 32, buffer, addr, .align_mul = 4,
+                                .range_base = offset, .range = (rows - 1) * stride + 4);
+   nir_def *result = nir_ior(b, nir_channel(b, acc.def, acc.comp),
+                             nir_bcsel(b, hit, word, nir_imm_int(b, 0)));
+   nir_scalar root = nir_get_scalar(&alu->def, 0);
+   nir_scalar last = nir_scalar_chase_alu_src(root, 1);
+   nir_foreach_use(use, last.def) {
+      nir_instr *cmp = nir_src_use_instr(use);
+      if (cmp->type != nir_instr_type_alu || nir_instr_as_alu(cmp)->op != nir_op_ine)
+         continue;
+      nir_foreach_use(reader, &nir_instr_as_alu(cmp)->def) {
+         nir_instr *user = nir_src_use_instr(reader);
+         if (user->type != nir_instr_type_alu || user->block != alu->instr.block)
+            continue;
+         nir_alu_instr *sel = nir_instr_as_alu(user);
+         if (sel->op == nir_op_bcsel && sel->def.num_components == 1 &&
+             nir_instr_is_before(&alu->instr, user) &&
+             lco_matches_nonzero_chain(nir_get_scalar(&sel->def, 0), root))
+            nir_def_rewrite_uses(&sel->def, nir_ine_imm(b, result, 0));
+      }
+   }
+   nir_def_rewrite_uses(&alu->def, result);
+   return true;
+}
+
 static bool
 lco_has_dynamic_ubo_load(nir_shader *nir)
 {
@@ -4065,6 +4194,11 @@ lco_compile_shader_nir_inner(nir_shader *nir,
       NIR_PASS(_, nir, nir_opt_cse);
       NIR_PASS(_, nir, nir_opt_dce);
    }
+   if (nir->info.stage == MESA_SHADER_FRAGMENT &&
+       nir_shader_alu_pass(nir, lco_fold_ubo_table, nir_metadata_control_flow, NULL)) {
+      NIR_PASS(_, nir, nir_opt_cse);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
    lco_schedule_sample_accumulations(nir);
    if (lco_debug_enabled(LCO_DEBUG_NIR)) {
       fprintf(stderr, "lco: NIR stage=%u\n", (unsigned)nir->info.stage);
@@ -4279,6 +4413,14 @@ lco_compile_shader_nir_inner(nir_shader *nir,
          retry_options.enable_pressure_remat = true;
          nir_shader *retry = nir_shader_clone(NULL, nir);
          if (retry) {
+            /* Keep large filter kernels from retaining every lookup and
+             * coefficient until the final multiply-add chain. */
+            if (retry->info.stage == MESA_SHADER_FRAGMENT &&
+                out->failure == LCO_FAILURE_VGPR_EXHAUSTED) {
+               NIR_PASS(_, retry, nir_opt_move, nir_move_load_ubo | nir_move_load_input |
+                        nir_move_alu | nir_move_copies | nir_move_comparisons |
+                        nir_move_tex_sample | nir_move_const_undef);
+            }
             status = lco_compile_rescue(retry, &retry_options, gs_prefix_vertices, work, out);
             ralloc_free(retry);
          } else {
