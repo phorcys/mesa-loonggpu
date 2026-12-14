@@ -44,6 +44,7 @@ libloonggpu_icd = static_library(
       'loonggpu_wsi.c',
       'loonggpu_physical_device.c',
       'loonggpu_device.c',
+      'loonggpu_sparse.c',
     ),
   ],
   include_directories : [inc_include, inc_src],
@@ -473,21 +474,18 @@ if with_tests
     ),
     suite : ['loonggpu-offline'],
   )
-  test(
+  sparse_bind_tests = executable(
     'loonggpu_sparse_bind_tests',
-    executable(
-      'loonggpu_sparse_bind_tests',
-      files('tests/test_loonggpu_sparse_bind.c'),
-      sources : [loonggpu_entrypoints[0], lco_opcodes_h, lco_builder_h, lg200_isa_h],
-      link_whole : libloonggpu_icd,
-      include_directories : [inc_src, inc_include],
-      dependencies : [dep_libdrm, idep_loonggpu_vkcore, idep_vulkan_runtime.partial_dependency(includes : true, compile_args : true),
-                      idep_vulkan_util, idep_mesautil],
-      c_args : ['-UNDEBUG', '-ffunction-sections', '-fdata-sections'],
-      link_args : [ld_args_gc_sections],
-    ),
-    suite : ['loonggpu-offline'],
+    files('tests/test_loonggpu_sparse_bind.c'),
+    sources : [loonggpu_entrypoints[0], lco_opcodes_h, lco_builder_h, lg200_isa_h],
+    link_whole : libloonggpu_icd,
+    include_directories : [inc_src, inc_include],
+    dependencies : [dep_libdrm, idep_loonggpu_vkcore, idep_vulkan_runtime.partial_dependency(includes : true, compile_args : true),
+                    idep_vulkan_util, idep_mesautil],
+    c_args : ['-UNDEBUG', '-ffunction-sections', '-fdata-sections'],
+    link_args : [ld_args_gc_sections, '-Wl,--wrap=loonggpu_winsys_sparse_create'],
   )
+  test('loonggpu_sparse_bind_tests', sparse_bind_tests, suite : ['loonggpu-offline'])
   test(
     'loonggpu_vulkan_core_gap',
     prog_python,
@@ -537,3 +535,42 @@ loonggpu_dev_icd = custom_target(
 )
 
 devenv.append('VK_DRIVER_FILES', loonggpu_dev_icd.full_path())
+
+if with_tests
+  # LG200_SPARSE_TESTS=1 meson test -C build-vk --suite loonggpu-sparse
+  sparse_env = {
+    'MESA_SHADER_CACHE_DISABLE' : 'true',
+    'VK_DRIVER_FILES' : loonggpu_dev_icd.full_path(),
+    'VK_ICD_FILENAMES' : loonggpu_dev_icd.full_path(),
+  }
+  sparse_runner = files('tests/run_sparse.py')
+  foreach mode : ['xdma', 'opaque-image', 'tiled']
+    test(
+      'loonggpu_sparse_' + mode, prog_python,
+      args : [sparse_runner, sparse_bind_tests, '--lg200-' + mode],
+      depends : [loonggpu_dev_icd, libvulkan_loonggpu],
+      suite : 'loonggpu-sparse', env : sparse_env, is_parallel : false, timeout : 45,
+    )
+  endforeach
+
+  sparse_loader = dependency('vulkan', required : false)
+  if prog_glslang.found() and sparse_loader.found()
+    sparse_feedback_spv = custom_target(
+      'loonggpu_sparse_feedback_spv',
+      input : 'tests/shaders/sparse_feedback.comp',
+      output : 'sparse_feedback.spv',
+      command : [prog_glslang, '-V', '@INPUT@', '-o', '@OUTPUT@'],
+      build_by_default : true,
+    )
+    sparse_feedback = executable(
+      'loonggpu_sparse_feedback', 'tests/test_sparse_feedback.c',
+      dependencies : sparse_loader, c_args : ['-UNDEBUG'],
+    )
+    test(
+      'loonggpu_sparse_feedback', prog_python,
+      args : [sparse_runner, sparse_feedback, sparse_feedback_spv],
+      depends : [loonggpu_dev_icd, libvulkan_loonggpu],
+      suite : 'loonggpu-sparse', env : sparse_env, is_parallel : false, timeout : 45,
+    )
+  endif
+endif

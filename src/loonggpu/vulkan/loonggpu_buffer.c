@@ -104,6 +104,24 @@ loonggpu_CreateBuffer(VkDevice _device,
    buffer->usage = vk_buffer_usage_flags(pCreateInfo);
    buffer->external_types = external ? external->handleTypes : 0;
 
+   if (pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
+      bool addressable = device->vk.enabled_features.bufferDeviceAddress &&
+                         (buffer->usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+      VkResult result = loonggpu_sparse_create(device, buffer->size, addressable,
+         pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT,
+         &buffer->va, &buffer->va_token, &buffer->gpu_va, &buffer->memory);
+      if (result != VK_SUCCESS) {
+         loonggpu_DestroyBuffer(_device, loonggpu_buffer_to_handle(buffer), pAllocator);
+         return result;
+      }
+      buffer->sparse = true;
+      if (addressable) {
+         buffer->has_device_address = true;
+         mtx_lock(&device->address_buffers_lock);
+         list_addtail(&buffer->address_buffer_link, &device->address_buffers);
+         mtx_unlock(&device->address_buffers_lock);
+      }
+   }
    *pBuffer = loonggpu_buffer_to_handle(buffer);
 
    return VK_SUCCESS;
@@ -128,6 +146,8 @@ loonggpu_DestroyBuffer(VkDevice _device, VkBuffer _buffer,
    if (buffer->va_token)
       loonggpu_winsys_va_free_token(device->core->ws, buffer->va,
                                      buffer->size, buffer->va_token);
+   if (buffer->sparse)
+      loonggpu_sparse_destroy(device, buffer->memory);
    vk_object_base_finish(&buffer->base);
    vk_free2(&device->vk.alloc, pAllocator, buffer);
 }
@@ -162,7 +182,8 @@ loonggpu_GetBufferMemoryRequirements(VkDevice _device, VkBuffer _buffer,
 {
    VK_FROM_HANDLE(loonggpu_device, device, _device);
    VK_FROM_HANDLE(loonggpu_buffer, buffer, _buffer);
-   buffer_memory_requirements(device, buffer->size, pMemoryRequirements);
+   buffer_memory_requirements(device, buffer->sparse ? buffer->memory->vk.size : buffer->size,
+                              pMemoryRequirements);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -176,7 +197,10 @@ loonggpu_GetDeviceBufferMemoryRequirements(VkDevice _device,
    if (!create || !pMemoryRequirements)
       return;
 
-   buffer_memory_requirements2(device, create->size, pMemoryRequirements);
+   uint64_t size = create->size;
+   if (create->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)
+      size = ALIGN_POT(size, buffer_alignment(device));
+   buffer_memory_requirements2(device, size, pMemoryRequirements);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -186,7 +210,8 @@ loonggpu_GetBufferMemoryRequirements2(VkDevice _device,
 {
    VK_FROM_HANDLE(loonggpu_device, device, _device);
    VK_FROM_HANDLE(loonggpu_buffer, buffer, pInfo->buffer);
-   buffer_memory_requirements2(device, buffer->size, pMemoryRequirements);
+   buffer_memory_requirements2(device, buffer->sparse ? buffer->memory->vk.size : buffer->size,
+                              pMemoryRequirements);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -201,6 +226,10 @@ loonggpu_BindBufferMemory(VkDevice _device, VkBuffer _buffer,
    VkResult result = vk_device_check_status(&device->vk);
    if (result != VK_SUCCESS)
       return loonggpu_memory_api_result(result);
+
+   if (buffer->sparse)
+      return vk_errorf(device, VK_ERROR_INITIALIZATION_FAILED,
+                       "sparse buffers require vkQueueBindSparse");
 
    if (buffer->memory) {
       /* Binding twice would leak the earlier VA allocation and leave the

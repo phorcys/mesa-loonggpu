@@ -61,6 +61,7 @@ struct loonggpu_physical_device {
    struct wsi_device wsi;
    int render_fd;
    struct loonggpu_drm_info info;
+   const struct loonggpu_sparse_backend *sparse;
    VkQueueFamilyProperties queue_family;
    /* VK_KHR_display: the connectors enumerated once and kept alive for as long
     * as the application holds the handles. */
@@ -106,6 +107,7 @@ struct loonggpu_layout_key {
 };
 
 struct loonggpu_sampler_record {
+   uint32_t sparse_state;
    uint32_t words[4];
    uint32_t max_taps;
    bool same_filter;
@@ -115,7 +117,7 @@ struct loonggpu_sampler_record {
 struct loonggpu_descriptor_set_layout {
    struct vk_descriptor_set_layout vk;
    BITSET_WORD *immutable_mask;
-   uint32_t slot_count;
+   uint32_t slot_count, sparse_slots;
    uint32_t inline_bytes, inline_bindings;
    bool variable_count;
    struct loonggpu_sampler_record *immutable_samplers;
@@ -139,6 +141,8 @@ VK_DEFINE_HANDLE_CASTS(loonggpu_pipeline_layout, vk.base, VkPipelineLayout,
  * before a partially bound set is submitted. */
 struct loonggpu_descriptor_buffer {
    uint64_t va, token, size;
+   uint64_t residency_va, residency_token, residency_gpu_va;
+   uint32_t residency_bytes, texel_bytes;
 };
 
 struct loonggpu_descriptor_write {
@@ -1266,8 +1270,29 @@ enum loonggpu_memory_type {
 #define LOONGGPU_MEMORY_TYPE_BITS ((1u << LOONGGPU_MEMORY_TYPE_COUNT) - 1)
 #define LOONGGPU_MAX_BUFFER_SIZE (1ull << 30)
 
+#define LOONGGPU_SPARSE_BUDGET (4ull << 30)
+
+struct loonggpu_sparse;
+struct loonggpu_sparse_backend {
+   uint64_t budget;
+   VkSampleCountFlags samples;
+   VkPhysicalDeviceSparseProperties properties;
+   bool software_feedback;
+   VkResult (*hole)(struct loonggpu_device *, struct loonggpu_sparse *,
+                    struct drm_loonggpu_vm_bind_op *);
+   bool (*format)(VkFormat, VkImageType, VkSampleCountFlagBits, VkImageTiling,
+                  VkSparseImageFormatProperties *);
+};
+const struct loonggpu_sparse_backend *
+loonggpu_sparse_backend_select(int fd, const struct loonggpu_drm_info *info);
+bool loonggpu_sparse_format(VkFormat format, VkImageType type,
+                            VkSampleCountFlagBits samples, VkImageTiling tiling,
+                            VkSparseImageFormatProperties *props);
 struct loonggpu_device_memory {
    struct vk_device_memory vk;
+   /* Non-NULL only for an internal virtual allocation. */
+   struct loonggpu_sparse *sparse;
+   struct loonggpu_vk_bo *residency;
    struct list_head bound_images;
    struct loonggpu_bo *bo;
    uint64_t memory_report_id;
@@ -1292,6 +1317,7 @@ struct loonggpu_buffer {
    struct vk_object_base base;
    struct list_head address_buffer_link;
    bool has_device_address;
+   bool sparse;
    uint64_t capture_address;
    uint64_t size;
    VkBufferUsageFlags usage;
@@ -1342,8 +1368,9 @@ VK_DEFINE_HANDLE_CASTS(loonggpu_buffer_view, base, VkBufferView, VK_OBJECT_TYPE_
 #define LOONGGPU_MAX_IMAGE_RESOURCE_SIZE (1ull << 31)
 #define LOONGGPU_IMAGE_3D_VIEW_FLAGS \
    (VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT | VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT)
+#define LOONGGPU_IMAGE_SPARSE_FLAGS (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT | VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)
 #define LOONGGPU_IMAGE_CREATE_FLAGS \
-   (VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | \
+   (LOONGGPU_IMAGE_SPARSE_FLAGS | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | \
     VK_IMAGE_CREATE_ALIAS_BIT | LOONGGPU_IMAGE_3D_VIEW_FLAGS | \
     VK_IMAGE_CREATE_EXTENDED_USAGE_BIT | VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT)
 
@@ -1355,6 +1382,7 @@ struct loonggpu_image_level {
 
 bool loonggpu_multiplanar_format(VkFormat format);
 bool loonggpu_plane_alias(VkFormat format, VkImageCreateFlags2KHR flags);
+bool loonggpu_multiplanar_transfer_array(VkImageTiling tiling, VkImageUsageFlags2KHR usage);
 bool loonggpu_multiplanar_usage(VkFormat format, VkImageType type, VkImageTiling tiling,
                                 VkImageCreateFlags2KHR flags, VkImageUsageFlags2KHR usage,
                                 const VkImageFormatListCreateInfo *list);
@@ -1406,6 +1434,7 @@ struct loonggpu_image {
     * 256 bytes.  Colour images keep tile2 = false. */
    bool tile2;
    bool packed_color;
+   VkSparseImageMemoryRequirements sparse_req;
    /* Rows in the allocation: ALIGN_POT(height, 4) for a tile-2 image. */
    uint32_t alloc_height;
    /* Bytes of the single subresource: what a whole-image clear has to fill. */
@@ -1612,11 +1641,24 @@ struct loonggpu_device {
    simple_mtx_t descriptor_lock;
    mtx_t address_buffers_lock;
    struct list_head address_buffers;
+   const struct loonggpu_sparse_backend *sparse_backend;
+   simple_mtx_t sparse_lock;
+   uint64_t sparse_bytes;
+   struct loonggpu_bo *sparse_holes;
    simple_mtx_t depth_clear_lock;
    VkPipelineLayout depth_clear_layout;
    struct loonggpu_depth_clear_pipeline depth_clear_pipelines[LOONGGPU_DEPTH_CLEAR_PIPELINES];
    uint32_t depth_clear_pipeline_count;
 };
+
+VkResult loonggpu_sparse_create(struct loonggpu_device *device, uint64_t size,
+                                bool addressable, bool residency, uint64_t *va,
+                                uint64_t *token, uint64_t *gpu_va,
+                                struct loonggpu_device_memory **memory);
+void loonggpu_sparse_destroy(struct loonggpu_device *device,
+                             struct loonggpu_device_memory *memory);
+VkResult loonggpu_sparse_submit(struct loonggpu_device *device,
+                                const struct vk_queue_submit *submit);
 
 VK_DEFINE_HANDLE_CASTS(loonggpu_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
 

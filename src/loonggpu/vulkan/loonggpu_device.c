@@ -194,6 +194,11 @@ loonggpu_submit_add_set_payloads(struct loonggpu_winsys *ws, struct loonggpu_des
             if (size == UINT64_MAX)
                size = 0;
          }
+         if (buffer->residency_token &&
+             !loonggpu_submit_add_view_range_token(views, buffer->residency_va,
+                buffer->residency_token, 0, 0, LOONGGPU_RESOURCE_ACCESS_READ,
+                write->partially_bound || write->update_unused))
+            return false;
          if (!loonggpu_submit_add_view_range_token(views, buffer->va, buffer->token,
                                                    offset, size, access, write->partially_bound || write->update_unused))
             return false;
@@ -207,6 +212,9 @@ loonggpu_submit_add_set_payloads(struct loonggpu_winsys *ws, struct loonggpu_des
       uint32_t access = LOONGGPU_RESOURCE_ACCESS_READ;
       if (write->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
          access |= LOONGGPU_RESOURCE_ACCESS_WRITE;
+      if (image->memory && image->memory->residency &&
+          !loonggpu_submit_add_bo(ws, views, image->memory->residency, LOONGGPU_RESOURCE_ACCESS_READ))
+         return false;
       uint64_t token = image->va_token ? image->va_token : loonggpu_winsys_va_token(ws, image->va);
       if (!loonggpu_submit_add_view_range_token(views, image->va, token, 0, 0,
                                                 access, write->partially_bound || write->update_unused)) {
@@ -484,6 +492,8 @@ loonggpu_CreateDevice(VkPhysicalDevice physicalDevice,
       goto fail_alloc;
    }
    simple_mtx_init(&device->descriptor_lock, mtx_plain);
+   device->sparse_backend = pdev->sparse;
+   simple_mtx_init(&device->sparse_lock, mtx_plain);
    simple_mtx_init(&device->depth_clear_lock, mtx_plain);
    list_inithead(&device->address_buffers);
    result = vk_device_init(&device->vk, &pdev->vk, &dispatch_table,
@@ -558,7 +568,10 @@ fail_ws:
    vk_device_finish(&device->vk);
    loonggpu_winsys_release_shared(ws, capture_replay);
 fail_address_buffers:
+   if (device->sparse_holes)
+      loonggpu_winsys_bo_destroy(device->core->ws, device->sparse_holes);
    loonggpu_depth_clear_finish(device);
+   simple_mtx_destroy(&device->sparse_lock);
    simple_mtx_destroy(&device->descriptor_lock);
    mtx_destroy(&device->address_buffers_lock);
 fail_alloc:
@@ -607,6 +620,7 @@ loonggpu_DestroyDevice(VkDevice _device,
    loonggpu_vk_device_destroy(device->core);
    const bool capture_replay = device->vk.enabled_features.bufferDeviceAddressCaptureReplay;
    vk_device_finish(&device->vk);
+   simple_mtx_destroy(&device->sparse_lock);
    simple_mtx_destroy(&device->descriptor_lock);
    mtx_destroy(&device->address_buffers_lock);
    loonggpu_winsys_release_shared(ws, capture_replay);
@@ -4003,7 +4017,7 @@ loonggpu_queue_submit(struct vk_queue *vk, struct vk_queue_submit *submit)
               (unsigned long long)queue->serial_point);
    if (loonggpu_device_is_lost(device))
       LOONGGPU_SUBMIT_RETURN(VK_ERROR_DEVICE_LOST);
-   if (vk_queue_submit_has_bind(submit) || submit->is_protected)
+   if (submit->is_protected)
       LOONGGPU_SUBMIT_RETURN(VK_ERROR_FEATURE_NOT_PRESENT);
    if ((uint64_t)submit->wait_count + 1 > SIZE_MAX / sizeof(*inputs))
       LOONGGPU_SUBMIT_RETURN(VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -4027,6 +4041,21 @@ loonggpu_queue_submit(struct vk_queue *vk, struct vk_queue_submit *submit)
          LOONGGPU_SUBMIT_RETURN(VK_ERROR_FEATURE_NOT_PRESENT);
    }
    loonggpu_vk_device_reap(device->core);
+   if (vk_queue_submit_has_bind(submit)) {
+      /* The queue worker can wait for future points without blocking the
+       * submitting thread. No VM or resource lock is held across waits. */
+      result = loonggpu_queue_wait_cpu(queue, submit);
+      if (result == VK_SUCCESS)
+         result = loonggpu_sparse_submit(device, submit);
+      /* A synchronous bind has completed all GPUVA, CPU alias and feedback
+       * updates here. The worker orders subsequent submits and QueueWaitIdle
+       * drains it. Only a fence or semaphore needs a new tail job. */
+      if (result == VK_SUCCESS && submit->signal_count) {
+         cpu_effects = true;
+         result = loonggpu_queue_signal(queue, inputs, 0, signals, submit->signal_count);
+      }
+      LOONGGPU_SUBMIT_RETURN(result);
+   }
    result = loonggpu_transfer_batch_prepare(device->core, queue, submit, &batch);
    if (result != VK_SUCCESS)
       LOONGGPU_SUBMIT_RETURN(result);
@@ -4070,35 +4099,6 @@ loonggpu_queue_submit(struct vk_queue *vk, struct vk_queue_submit *submit)
 }
 
 
-/*
- * Sparse resources are not advertised (sparseBinding is VK_FALSE), so every
- * image reports zero sparse memory requirements.  The 1.3 form reports the
- * same answer for an image described by VkDeviceImageMemoryRequirements.
- */
-VKAPI_ATTR void VKAPI_CALL
-loonggpu_GetImageSparseMemoryRequirements2(VkDevice _device,
-   const VkImageSparseMemoryRequirementsInfo2 *pInfo,
-   uint32_t *pSparseMemoryRequirementCount,
-   VkSparseImageMemoryRequirements2 *pSparseMemoryRequirements)
-{
-   (void)_device;
-   (void)pInfo;
-   (void)pSparseMemoryRequirements;
-   *pSparseMemoryRequirementCount = 0;
-}
-
-VKAPI_ATTR void VKAPI_CALL
-loonggpu_GetDeviceImageSparseMemoryRequirements(VkDevice _device,
-   const VkDeviceImageMemoryRequirements *pInfo,
-   uint32_t *pSparseMemoryRequirementCount,
-   VkSparseImageMemoryRequirements2 *pSparseMemoryRequirements)
-{
-   (void)_device;
-   (void)pInfo;
-   (void)pSparseMemoryRequirements;
-   *pSparseMemoryRequirementCount = 0;
-}
-
 VKAPI_ATTR uint64_t VKAPI_CALL
 loonggpu_GetBufferOpaqueCaptureAddress(VkDevice _device,
                                        const VkBufferDeviceAddressInfo *pInfo)
@@ -4135,8 +4135,8 @@ loonggpu_QueueWaitIdle(VkQueue queue)
    if (result != VK_SUCCESS || !q->last_submit)
       return result;
 
-   /* Every accepted submit ends in a join on the queue serial. Its managed
-    * job retains the exact result even after the timeline advances. */
+   /* The worker has completed any synchronous binds without signals. The
+    * last GPU join retains the result even after the timeline advances. */
    int status;
    int ret;
    do {

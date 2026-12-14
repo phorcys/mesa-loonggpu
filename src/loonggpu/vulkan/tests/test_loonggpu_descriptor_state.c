@@ -1145,10 +1145,10 @@ static void descriptor_nir(unsigned base)
          int si = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
          assert(ti >= 0 && si >= 0);
          if (kind == 0)
-            assert(nir_src_as_uint(tex->src[ti].src) == (3u << 25) + (base + 5) * 64);
+            assert(nir_src_as_uint(tex->src[ti].src) == (3u << LCO_ABI_VK_DESCRIPTOR_SET_SHIFT) + (base + 5) * 64);
          else
             assert(!nir_src_is_const(tex->src[ti].src));
-         assert(nir_src_as_uint(tex->src[si].src) == (3u << 25) + (bindings[1].slot + 1) * 64);
+         assert(nir_src_as_uint(tex->src[si].src) == (3u << LCO_ABI_VK_DESCRIPTOR_SET_SHIFT) + (bindings[1].slot + 1) * 64);
          assert(nir_tex_instr_src_index(tex, nir_tex_src_texture_deref) < 0);
       }
       ralloc_free(b.shader);
@@ -1170,7 +1170,7 @@ static void descriptor_nir(unsigned base)
       assert(loonggpu_shader_lower_descriptors(b.shader, &layout) == (kind == 0 || kind == 2));
       if (!kind) {
          const nir_const_value *value = nir_src_as_const_value(store->src[0]);
-         assert(value && value[0].u32 == (3u << 25) + (bindings[0].slot + 1) * 64);
+         assert(value && value[0].u32 == (3u << LCO_ABI_VK_DESCRIPTOR_SET_SHIFT) + (bindings[0].slot + 1) * 64);
          assert(value[1].u32 == 0);
       } else if (kind == 2) {
          assert(!nir_src_is_const(store->src[0]));
@@ -1396,7 +1396,11 @@ compute_cache_target(struct draw_fixture *f, const VkComputePipelineCreateInfo *
    for (unsigned i = 0; i < ARRAY_SIZE(profile) + 2; ++i) {
       const bool valid = i == ARRAY_SIZE(profile) + 1;
       memcpy(target, profile, sizeof(profile));
-      if (i < ARRAY_SIZE(profile))
+      if (i == 3) {
+         /* Force a v1 payload behind a current key and cache UUID. */
+         const uint32_t old_abi = 1;
+         memcpy(target + offsetof(struct lco_target_id, abi_version), &old_abi, sizeof(old_abi));
+      } else if (i < ARRAY_SIZE(profile))
          target[i * sizeof(uint32_t)] ^= 1;
       else if (!valid)
          memset(target, 0, sizeof(profile));

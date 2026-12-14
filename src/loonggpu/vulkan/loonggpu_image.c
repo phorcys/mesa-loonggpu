@@ -555,6 +555,17 @@ loonggpu_image_layout_layer(struct loonggpu_device *device,
          };
       offset += size * u_minify(base_depth, i);
    }
+   /* A layer containing individually bindable rows must never share
+    * its last page with the first row of the following layer. Small
+    * layers live together in a single opaque tail. */
+   if (array && device->sparse_backend && (vk_image_create_flags(info) & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)) {
+      VkSparseImageFormatProperties props;
+      if (device->sparse_backend->format(info->format, info->imageType, info->samples,
+                                 info->tiling, &props) &&
+          !(info->extent.width % props.imageGranularity.width) &&
+          !(info->extent.height % props.imageGranularity.height))
+         offset = ALIGN_POT(offset, image_alignment(device));
+   }
    return offset;
 }
 
@@ -627,7 +638,8 @@ image_layout_size(struct loonggpu_device *device, const VkImageCreateInfo *creat
    uint64_t level_size = linear_image_level_bytes(create->format, pitch, height);
    uint64_t stride = 0;
    uint64_t size;
-   if (create->mipLevels > 1 || create->arrayLayers > 1 ||
+   if ((vk_image_create_flags(create) & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) ||
+       create->mipLevels > 1 || create->arrayLayers > 1 ||
        create->imageType == VK_IMAGE_TYPE_3D || create->samples == VK_SAMPLE_COUNT_4_BIT) {
       stride = loonggpu_image_layout_layer(device, create, packed_color, levels);
       if (!stride)
@@ -699,6 +711,7 @@ loonggpu_multiplanar_usage(VkFormat format, VkImageType type, VkImageTiling tili
    const VkImageCreateFlags2KHR extended = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
                                            VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
    const VkImageCreateFlags2KHR allowed = extended | VK_IMAGE_CREATE_DISJOINT_BIT |
+                                          LOONGGPU_IMAGE_SPARSE_FLAGS |
                                           VK_IMAGE_CREATE_ALIAS_BIT;
    VkImageUsageFlags2KHR supported = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                      VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -798,6 +811,13 @@ plane_shadow_format(const VkImageCreateInfo *create, VkFormat plane)
 
 /* Each plane is a single color surface. A packed 10- or 12-bit component
  * occupies its full 16-bit container when transferred. */
+bool
+loonggpu_multiplanar_transfer_array(VkImageTiling tiling, VkImageUsageFlags2KHR usage)
+{
+   return tiling == VK_IMAGE_TILING_OPTIMAL &&
+          !(usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT));
+}
+
 static VkDeviceSize
 multiplanar_layout(struct loonggpu_device *device, const VkImageCreateInfo *create,
                    struct loonggpu_plane_layout layouts[3])
@@ -834,6 +854,14 @@ multiplanar_layout(struct loonggpu_device *device, const VkImageCreateInfo *crea
          .shadow_format = plane_shadow_format(create, plane.format),
          .allocation_size = ALIGN_POT(pitch * plane.extent.height, image_alignment(device)),
       };
+      if (create->arrayLayers > 1) {
+         struct loonggpu_image_level level;
+         layout->raw.arrayPitch = loonggpu_image_layout_layer(device, &plane, false, &level);
+         layout->raw.rowPitch = level.row_pitch;
+         layout->raw.size = level.size;
+         layout->allocation_size = ALIGN_POT(layout->raw.arrayPitch * create->arrayLayers,
+                                             image_alignment(device));
+      }
       if (layout->shadow_format != VK_FORMAT_UNDEFINED) {
          layout->shadow_offset = layout->allocation_size;
          layout->shadow_pitch = ALIGN_POT((uint64_t)plane.extent.width * 4, 64);
@@ -843,6 +871,106 @@ multiplanar_layout(struct loonggpu_device *device, const VkImageCreateInfo *crea
       size += layout->allocation_size;
    }
    return size;
+}
+
+/* LG200 tile-2 stores four rows of Morton tiles together. Exactly one
+ * page of adjacent tiles is independently replaceable, even with padding
+ * at the end of a tile row. A square 64 KiB region would share pages with
+ * its neighbours. Layout and residency policy are separate capabilities. */
+bool
+loonggpu_sparse_format(VkFormat format, VkImageType type, VkSampleCountFlagBits samples,
+                       VkImageTiling tiling, VkSparseImageFormatProperties *props)
+{
+   uint32_t bytes;
+   if (tiling != VK_IMAGE_TILING_OPTIMAL ||
+       (type != VK_IMAGE_TYPE_2D && type != VK_IMAGE_TYPE_3D) ||
+       (samples != VK_SAMPLE_COUNT_1_BIT &&
+        (samples != VK_SAMPLE_COUNT_4_BIT || type != VK_IMAGE_TYPE_2D)) ||
+       loonggpu_multiplanar_format(format) || loonggpu_format_is_block_decoded(format) ||
+       !image_backing_block_size(format, false, &bytes) || !util_is_power_of_two_nonzero(bytes))
+      return false;
+   if (props)
+      *props = (VkSparseImageFormatProperties) {
+         .aspectMask = vk_format_aspects(format),
+         .imageGranularity = {16384 / (4 * bytes * samples), 4, 1},
+         .flags = VK_SPARSE_IMAGE_FORMAT_NONSTANDARD_BLOCK_SIZE_BIT |
+                  VK_SPARSE_IMAGE_FORMAT_ALIGNED_MIP_SIZE_BIT,
+      };
+   return true;
+}
+
+static void
+sparse_image_requirements(struct loonggpu_device *device, struct loonggpu_image *image)
+{
+   VkSparseImageMemoryRequirements *req = &image->sparse_req;
+   device->sparse_backend->format(image->vk.format, image->vk.image_type, image->vk.samples,
+                          image->vk.tiling, &req->formatProperties);
+   VkExtent3D block = req->formatProperties.imageGranularity;
+   /* residencyAlignedMipSize puts the first incomplete band or block
+    * and all smaller levels in the opaque tail, possibly starting at LOD 0. */
+   uint32_t lod = 0;
+   while (lod < image->vk.mip_levels &&
+          !(u_minify(image->vk.extent.width, lod) % block.width) &&
+          !(u_minify(image->vk.extent.height, lod) % block.height))
+      lod++;
+   req->imageMipTailFirstLod = lod;
+   if (lod == image->vk.mip_levels)
+      return;
+   req->imageMipTailOffset = image->levels[lod].offset;
+   if (image->vk.array_layers == 1 || !(image->layer_stride % 16384)) {
+      req->imageMipTailStride = image->vk.array_layers == 1 ?
+         image->allocation_size : image->layer_stride;
+      req->imageMipTailSize = req->imageMipTailStride - req->imageMipTailOffset;
+   } else {
+      /* Packed array layers may share a leaf page with the next layer.
+       * Keep the shared range indivisible until a page-aligned hardware
+       * array pitch is available. */
+      req->formatProperties.flags |= VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT;
+      req->imageMipTailFirstLod = 0;
+      req->imageMipTailOffset = 0;
+      req->imageMipTailSize = image->allocation_size;
+   }
+}
+
+static VkResult
+reserve_sparse_image(struct loonggpu_device *device, struct loonggpu_image *image,
+                     const VkAllocationCallbacks *alloc)
+{
+   if (!(image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT))
+      return VK_SUCCESS;
+   if (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)
+      sparse_image_requirements(device, image);
+   VkResult result = loonggpu_sparse_create(device, image->allocation_size, false,
+      image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT,
+      &image->va, &image->va_token, &image->gpu_va, &image->memory);
+   if (result != VK_SUCCESS) {
+      loonggpu_DestroyImage(loonggpu_device_to_handle(device),
+                            loonggpu_image_to_handle(image), alloc);
+      return result;
+   }
+   if (image->memory->residency) {
+      uint32_t *header = image->memory->residency->map;
+      STATIC_ASSERT(LOONGGPU_MAX_IMAGE_MIP_LEVELS * 16 <= LOONGGPU_RESIDENCY_HEADER);
+      for (unsigned l = 0; l < image->vk.mip_levels; l++) {
+         header[l * 4 + 0] = image->levels[l].offset;
+         header[l * 4 + 1] = image->levels[l].row_pitch * image->vk.samples;
+         header[l * 4 + 2] = loonggpu_image_slice_offset(image, l, 1);
+         header[l * 4 + 3] = util_logbase2(4096 / image->sparse_req.formatProperties.imageGranularity.width);
+      }
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(image->planes) && image->planes[i]; i++) {
+      struct loonggpu_image *plane = image->planes[i];
+      plane->memory = image->memory;
+      plane->offset = image->plane_offsets[i];
+      plane->va = image->va;
+      plane->va_token = image->va_token;
+      plane->gpu_va = image->gpu_va + plane->offset;
+      if (plane->packed_view_shadow)
+         plane->packed_view_shadow->gpu_va = plane->gpu_va + plane->packed_view_shadow->offset;
+   }
+   if (image->packed_view_shadow)
+      image->packed_view_shadow->gpu_va = image->gpu_va + image->packed_view_shadow->offset;
+   return VK_SUCCESS;
 }
 
 static VkResult
@@ -855,7 +983,9 @@ create_multiplanar_image(struct loonggpu_device *device, const VkImageCreateInfo
       vk_find_struct_const(create->pNext, EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
    if (!loonggpu_multiplanar_usage(create->format, create->imageType, create->tiling,
                                    vk_image_create_flags(create), vk_image_usage_flags(create), list) ||
-       create->mipLevels != 1 || create->arrayLayers != 1 || create->extent.depth != 1 ||
+       create->mipLevels != 1 || !create->arrayLayers || create->extent.depth != 1 ||
+       (create->arrayLayers > 1 && (create->arrayLayers > LOONGGPU_MAX_COLOR_ARRAY_LAYERS ||
+        !loonggpu_multiplanar_transfer_array(create->tiling, vk_image_usage_flags(create)))) ||
        !create->extent.width || !create->extent.height || create->extent.width > 4096 ||
        create->extent.height > 4096 || create->samples != VK_SAMPLE_COUNT_1_BIT ||
        (external && external->handleTypes))
@@ -887,6 +1017,10 @@ create_multiplanar_image(struct loonggpu_device *device, const VkImageCreateInfo
       }
       plane->row_pitch = layout->raw.rowPitch;
       plane->level_bytes = layout->raw.size;
+      plane->layer_stride = layout->raw.arrayPitch;
+      plane->levels[0] = (struct loonggpu_image_level){
+         .row_pitch = plane->row_pitch, .size = plane->level_bytes,
+      };
       plane->allocation_size = layout->allocation_size;
       plane->alloc_height = layout->create.extent.height;
       if (layout->shadow_format != VK_FORMAT_UNDEFINED) {
@@ -902,6 +1036,9 @@ create_multiplanar_image(struct loonggpu_device *device, const VkImageCreateInfo
          plane->packed_view_shadow = shadow;
       }
    }
+   VkResult result = reserve_sparse_image(device, image, alloc);
+   if (result != VK_SUCCESS)
+      return result;
    *out = loonggpu_image_to_handle(image);
    return VK_SUCCESS;
 
@@ -982,6 +1119,10 @@ loonggpu_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
       *pImage = loonggpu_image_to_handle(image);
       return VK_SUCCESS;
    }
+   if ((flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) &&
+       (!device->sparse_backend || !device->sparse_backend->format(pCreateInfo->format, pCreateInfo->imageType,
+                               pCreateInfo->samples, pCreateInfo->tiling, NULL)))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
    const VkImageUsageFlags2KHR usage =
       loonggpu_image_backing_usage(loonggpu_image_combined_usage(
          pCreateInfo->format, vk_image_usage_flags(pCreateInfo), pCreateInfo->pNext));
@@ -1139,6 +1280,9 @@ loonggpu_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
    }
 
    list_inithead(&image->views);
+   VkResult result = reserve_sparse_image(device, image, pAllocator);
+   if (result != VK_SUCCESS)
+      return result;
    *pImage = loonggpu_image_to_handle(image);
 
    return VK_SUCCESS;
@@ -1182,6 +1326,8 @@ loonggpu_DestroyImage(VkDevice _device, VkImage _image,
       loonggpu_GetImageMemoryRequirements(_device, _image, &requirements);
       loonggpu_winsys_va_free_token(device->core->ws, image->va,
                                      requirements.size, image->va_token);
+      if (image->memory && image->memory->sparse)
+         loonggpu_sparse_destroy(device, image->memory);
    }
    if (image->packed_view_shadow)
       vk_image_destroy(&device->vk, pAllocator, &image->packed_view_shadow->vk);
@@ -1311,12 +1457,13 @@ loonggpu_GetDeviceImageSubresourceLayout(VkDevice _device,
        loonggpu_plane_alias(create->format, vk_image_create_flags(create))) {
       struct loonggpu_plane_layout layouts[3];
       const unsigned plane = vk_format_get_plane_count(create->format) == 1 ? 0 : image_plane_index(sub.aspectMask);
-      if (sub.mipLevel || sub.arrayLayer || plane >= vk_format_get_plane_count(create->format))
+      if (sub.mipLevel || sub.arrayLayer >= create->arrayLayers || plane >= vk_format_get_plane_count(create->format))
          return;
       multiplanar_layout(device, create, layouts);
       pLayout->subresourceLayout = layouts[plane].raw;
       if (vk_image_create_flags(create) & VK_IMAGE_CREATE_DISJOINT_BIT)
          pLayout->subresourceLayout.offset = 0;
+      pLayout->subresourceLayout.offset += sub.arrayLayer * layouts[plane].raw.arrayPitch;
       return;
    }
    if (sub.aspectMask != linear_image_aspect(create->format) ||
@@ -1326,7 +1473,8 @@ loonggpu_GetDeviceImageSubresourceLayout(VkDevice _device,
    VkSubresourceLayout *layout = &pLayout->subresourceLayout;
    VkFormat shadow_format;
    const bool packed_color = image_create_info_uses_packed_color(create, &shadow_format);
-   if (create->mipLevels > 1 || create->arrayLayers > 1 ||
+   if ((vk_image_create_flags(create) & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) ||
+       create->mipLevels > 1 || create->arrayLayers > 1 ||
        create->imageType == VK_IMAGE_TYPE_3D || create->samples == VK_SAMPLE_COUNT_4_BIT) {
       struct loonggpu_image_level levels[LOONGGPU_MAX_IMAGE_MIP_LEVELS];
       const uint64_t stride = loonggpu_image_layout_layer(device, create, packed_color, levels);
@@ -1361,6 +1509,10 @@ bind_image_memory(VkDevice _device, struct loonggpu_image *image, VkImage owner,
    VkResult result = vk_device_check_status(&device->vk);
    if (result != VK_SUCCESS)
       return loonggpu_memory_api_result(result);
+
+   if (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)
+      return vk_errorf(device, VK_ERROR_INITIALIZATION_FAILED,
+                       "sparse images require vkQueueBindSparse");
 
    if (image->va_token) {
       /* Binding twice would leak the earlier VA allocation and leave the
@@ -2065,10 +2217,12 @@ loonggpu_GetImageSubresourceLayout(VkDevice _device, VkImage _image,
    if (image && image->planes[0] && pSubresource) {
       const unsigned i = image_plane_index(pSubresource->aspectMask);
       if (i >= ARRAY_SIZE(image->planes) || !image->planes[i] ||
-          pSubresource->mipLevel || pSubresource->arrayLayer)
+          pSubresource->mipLevel || pSubresource->arrayLayer >= image->vk.array_layers)
          return;
       const struct loonggpu_image *plane = image->planes[i];
       pLayout->offset = image->vk.create_flags & VK_IMAGE_CREATE_DISJOINT_BIT ? 0 : image->plane_offsets[i];
+      pLayout->arrayPitch = plane->layer_stride;
+      pLayout->offset += pSubresource->arrayLayer * plane->layer_stride;
       pLayout->rowPitch = plane->row_pitch;
       pLayout->size = plane->level_bytes;
       return;
@@ -2101,4 +2255,54 @@ loonggpu_GetImageSubresourceLayout(VkDevice _device, VkImage _image,
       pLayout->rowPitch = image->row_pitch;
       pLayout->size = image->level_bytes;
    }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+loonggpu_GetImageSparseMemoryRequirements2(VkDevice _device,
+   const VkImageSparseMemoryRequirementsInfo2 *info, uint32_t *count,
+   VkSparseImageMemoryRequirements2 *out)
+{
+   VK_FROM_HANDLE(loonggpu_image, image, info ? info->image : VK_NULL_HANDLE);
+   if (!image || !(image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)) {
+      *count = 0;
+      return;
+   }
+   if (out && !*count)
+      return;
+   if (out)
+      out->memoryRequirements = image->sparse_req;
+   *count = 1;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+loonggpu_GetDeviceImageSparseMemoryRequirements(VkDevice _device,
+   const VkDeviceImageMemoryRequirements *info, uint32_t *count,
+   VkSparseImageMemoryRequirements2 *out)
+{
+   VK_FROM_HANDLE(loonggpu_device, device, _device);
+   const VkImageCreateInfo *ci = info ? info->pCreateInfo : NULL;
+   if (!ci || !(vk_image_create_flags(ci) & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) ||
+       !device->sparse_backend || !device->sparse_backend->format(ci->format, ci->imageType, ci->samples, ci->tiling, NULL)) {
+      *count = 0;
+      return;
+   }
+   if (out && !*count)
+      return;
+   if (out) {
+      struct loonggpu_image image = {.vk = {
+         .format = ci->format, .image_type = ci->imageType, .extent = ci->extent,
+         .tiling = ci->tiling, .mip_levels = ci->mipLevels,
+         .array_layers = ci->arrayLayers, .samples = ci->samples,
+      }};
+      VkFormat shadow;
+      bool packed = image_create_info_uses_packed_color(ci, &shadow);
+      image.allocation_size = image_layout_size(device, ci, packed, &image);
+      if (shadow != VK_FORMAT_UNDEFINED) {
+         const VkImageCreateInfo extra = packed_view_shadow_info(ci, shadow);
+         image.allocation_size += image_layout_size(device, &extra, false, NULL);
+      }
+      sparse_image_requirements(device, &image);
+      out->memoryRequirements = image.sparse_req;
+   }
+   *count = 1;
 }

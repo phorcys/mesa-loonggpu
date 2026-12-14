@@ -22,6 +22,7 @@
 
 #include "loonggpu_winsys_private.h"
 #include "loonggpu_spec.h"
+#include "lco_abi.h"
 
 #include "util/disk_cache.h"
 #include "util/macros.h"
@@ -744,7 +745,8 @@ void loonggpu_winsys_destroy(struct loonggpu_winsys *ws)
 	for (bo = ws->bos; bo; bo = next) {
 		next = bo->next;
 		loonggpu_bo_unmap_final(bo);
-		loonggpu_drm_gem_close(ws->fd, bo->handle);
+		if (!bo->sparse)
+			loonggpu_drm_gem_close(ws->fd, bo->handle);
 		free(bo);
 	}
 
@@ -809,7 +811,9 @@ loonggpu_winsys_uuid(uint8_t out[16], const char *label,
 			const uint64_t target[] = {
 				info->chip_id, info->core_gen, info->command_abi, info->shader_abi,
 			};
+			const uint32_t lco_profile[] = LCO_LG200_TARGET_INIT;
 			_mesa_blake3_update(&hash, target, sizeof(target));
+			_mesa_blake3_update(&hash, lco_profile, sizeof(lco_profile));
 		}
 		_mesa_blake3_update(&hash, PACKAGE_VERSION, sizeof(PACKAGE_VERSION) - 1);
 		/* LCO is statically linked into the driver module. */
@@ -1260,7 +1264,7 @@ static int loonggpu_winsys_bo_finish_locked(struct loonggpu_winsys *ws,
 	loonggpu_bo_unmap_final(bo);
 	/* Keep the object and its retiring marker if the final GEM close fails;
 	 * losing the handle would make later VM teardown unable to account for it. */
-	ret = loonggpu_drm_gem_close(ws->fd, bo->handle);
+	ret = bo->sparse ? 0 : loonggpu_drm_gem_close(ws->fd, bo->handle);
 	if (ret) {
 		loonggpu_winsys_error_locked(ws, ret);
 		return ret;
@@ -1922,6 +1926,11 @@ static int loonggpu_winsys_va_release_locked(struct loonggpu_winsys *ws,
 {
 	if (va->references || va->busy || (va->bo && va->bo->retiring))
 		return 0;
+	/* A VA-only reservation never submitted to VM_BIND has nothing to
+	 * unmap. Retire it now so probing large memory requirements cannot
+	 * exhaust VA faster than the worker drains empty unmaps. */
+	if (va->bo && va->bo->sparse && !va->bo->sparse_bound)
+		va->unmapped = true;
 	if (va->bo && !va->unmapped) {
 		va->busy = true;
 		va->retirement.va = va;
@@ -2745,6 +2754,40 @@ uint64_t loonggpu_winsys_gpu_va(struct loonggpu_winsys *ws, uint64_t va)
 	 * and descriptors; VM_BIND/EXEC take client VAs and the kernel adds the
 	 * base itself. */
 	return ws->va_gpu_base + va;
+}
+
+/* Give a sparse reservation the same capture, CPU lease and delayed UNMAP
+ * lifetime as ordinary VAs. VM_BIND holds the actual backing GEM references.
+ * The CPU reservation is populated with aliases of the same GEM pages. */
+struct loonggpu_bo *
+loonggpu_winsys_sparse_create(struct loonggpu_winsys *ws, uint64_t addr, uint64_t token)
+{
+	struct loonggpu_bo *bo = calloc(1, sizeof(*bo));
+	if (!bo)
+		return NULL;
+
+	pthread_mutex_lock(&ws->lock);
+	for (struct loonggpu_va *va = ws->vas; va; va = va->next) {
+		if (va->addr != addr || va->token != token)
+			continue;
+		if (ws->error || va->bo || va->busy || va->release_requested)
+			break;
+		void *map = mmap(NULL, va->range, PROT_NONE,
+		                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+		if (map == MAP_FAILED)
+			break;
+		*bo = (struct loonggpu_bo) {
+			.ws = ws, .size = va->range, .sparse = true,
+			.map = map, .references = 1, .next = ws->bos,
+		};
+		ws->bos = bo;
+		va->bo = bo;
+		pthread_mutex_unlock(&ws->lock);
+		return bo;
+	}
+	pthread_mutex_unlock(&ws->lock);
+	free(bo);
+	return NULL;
 }
 
 uint64_t loonggpu_winsys_va_size(const struct loonggpu_winsys *ws)

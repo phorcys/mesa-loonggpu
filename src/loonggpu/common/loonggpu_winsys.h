@@ -100,11 +100,16 @@ struct loonggpu_bo {
 	 * explicit external synchronization is supplied by the caller, CPU access
 	 * cannot claim those users are idle. */
 	bool external_users;
+	/* A logical VA with multiple GEM backings. Never pass it to GEM ioctls. */
+	bool sparse;
+	bool sparse_bound;
 	bool retiring;
 	int retire_error;
 	struct loonggpu_retirement retirement;
 };
 
+struct loonggpu_bo *loonggpu_winsys_sparse_create(struct loonggpu_winsys *ws,
+                                                 uint64_t va, uint64_t token);
 struct loonggpu_winsys *loonggpu_winsys_create(int fd);
 /* Logical Vulkan devices on the same render node share a process address space. */
 struct loonggpu_winsys *loonggpu_winsys_acquire_shared(int fd, bool capture_replay);

@@ -508,7 +508,7 @@ lco_explicit_implicit_gradients(nir_builder *b, nir_instr *instr, void *data)
    return true;
 }
 
-static nir_def *
+nir_def *
 lco_gradient_lod(nir_builder *b, nir_def *size, nir_def *dx, nir_def *dy)
 {
    nir_def *scale = nir_i2f32(b, nir_trim_vector(b, size, dx->num_components));
@@ -817,7 +817,7 @@ lco_vulkan_sampler_state(nir_builder *b, nir_def *handle)
    return nir_channel(b, metadata, 1);
 }
 
-static nir_def *
+nir_def *
 lco_anisotropic_lod(nir_builder *b, nir_def *dx, nir_def *dy, nir_def *scale,
                     nir_def *max_taps, nir_def **axis, nir_def **count)
 {

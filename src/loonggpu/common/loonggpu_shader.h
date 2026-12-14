@@ -30,6 +30,10 @@
 #define LOONGGPU_MAX_POINT_SIZE 64.0f
 /* Software component mask following the hardware image descriptor. */
 #define LOONGGPU_TEXTURE_MASK_OFFSET 0x20
+/* Four words per level: byte base, row pitch, slice pitch, log2 bytes/texel.
+ * One nonresidency dword per GPU page follows the fixed-size header. */
+#define LOONGGPU_RESIDENCY_HEADER 256
+#define LOONGGPU_RESIDENCY_PAGE_SHIFT 14
 #define LOONGGPU_TEXTURE_UNORM8 8u
 #define LOONGGPU_STORAGE_IMAGE_EXTENT_OFFSET 0x10
 #define LOONGGPU_STORAGE_IMAGE_SLICE_OFFSET 0x20
@@ -53,6 +57,8 @@ struct loonggpu_descriptor_binding {
    uint32_t inline_size, inline_offset;
    VkDescriptorBindingFlags flags;
    uint32_t extra_planes;
+   /* Byte offset to the parallel software residency records, or zero. */
+   uint32_t sparse_offset;
    bool immutable_isotropic;
    const struct loonggpu_sampler_conversion *conversions;
 };

@@ -7,6 +7,7 @@
 #define LCO_NIR_INTERNAL_H
 
 #include "lco_compile.h"
+#include "lco_texture_footprint.h"
 
 #include "lco_compiler.h"
 #include "lco_isel.h"
@@ -36,16 +37,6 @@ lco_vulkan_query_lod_footprint(nir_builder *b, const nir_tex_instr *tex,
                               nir_def *size, nir_def *dx, nir_def *dy,
                               nir_def *isotropic);
 
-nir_def *
-lco_cube_project_footprint(nir_builder *b, nir_def *direction, nir_def **face,
-                           nir_def **dx, nir_def **dy);
-
-nir_def *
-lco_cube_unproject(nir_builder *b, nir_def *face, nir_def *a, nir_def *c);
-
-nir_def *
-lco_vulkan_sample_bias(nir_builder *b, nir_def *filters, nir_def *shader_bias);
-
 bool
 lco_vulkan_lower_reduction(nir_builder *b, nir_tex_instr *tex, void *data);
 
@@ -54,9 +45,6 @@ lco_vulkan_lower_sample_lod(nir_builder *b, nir_tex_instr *tex, void *data);
 
 bool
 lco_vulkan_lower_snorm8_volume(nir_builder *b, nir_tex_instr *tex, void *data);
-
-nir_def *
-lco_vulkan_sampler_descriptor(nir_builder *b, nir_def *handle);
 
 bool
 lco_has_narrow_memory_access(nir_shader *nir);

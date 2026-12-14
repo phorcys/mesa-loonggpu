@@ -252,6 +252,7 @@ loonggpu_physical_device_from_fd(struct loonggpu_instance *instance,
 
    pdev->render_fd = fd;
    pdev->info = drm_info;
+   pdev->sparse = loonggpu_sparse_backend_select(fd, info);
    pdev->display_fd = -1;
 
    struct vk_physical_device_dispatch_table dispatch_table;
@@ -267,6 +268,7 @@ loonggpu_physical_device_from_fd(struct loonggpu_instance *instance,
       .deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
       .minMemoryMapAlignment = info->gpu_page_size ? info->gpu_page_size : 4096,
       .bufferImageGranularity = info->gpu_page_size,
+      .sparseAddressSpaceSize = pdev->sparse ? pdev->sparse->budget : 0,
       .maxStorageBufferRange = 1u << 30,
       .maxUniformBufferRange = 65536,
       .minUniformBufferOffsetAlignment = 16,
@@ -418,7 +420,8 @@ loonggpu_physical_device_from_fd(struct loonggpu_instance *instance,
     * currently supports two logical queue workers; the kernel queue limit
     * alone does not describe that frontend capacity. */
    pdev->queue_family = (VkQueueFamilyProperties) {
-      .queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT,
+      .queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT |
+                    (pdev->sparse ? VK_QUEUE_SPARSE_BINDING_BIT : 0),
       .queueCount = MIN2(2u, info->max_queues ? info->max_queues : 1),
       .timestampValidBits = timestamps ? 64 : 0,
       .minImageTransferGranularity = { 1, 1, 1 },
@@ -471,6 +474,12 @@ loonggpu_physical_device_from_fd(struct loonggpu_instance *instance,
       (pdev->queue_family.queueFlags & VK_QUEUE_COMPUTE_BIT) != 0;
 
    struct vk_features features = { 0 };
+   features.sparseBinding = pdev->sparse != NULL;
+   features.sparseResidencyBuffer = pdev->sparse != NULL;
+   features.sparseResidencyImage2D = pdev->sparse != NULL;
+   features.sparseResidencyImage3D = pdev->sparse != NULL;
+   features.sparseResidency4Samples = pdev->sparse && (pdev->sparse->samples & VK_SAMPLE_COUNT_4_BIT);
+   features.sparseResidencyAliased = pdev->sparse != NULL;
    features.memoryMapPlaced = true;
    features.memoryUnmapReserve = true;
    features.fullDrawIndexUint32 = dxvk_compat;
@@ -485,6 +494,7 @@ loonggpu_physical_device_from_fd(struct loonggpu_instance *instance,
    features.samplerAnisotropy = true;
    features.variableMultisampleRate = true;
    features.shaderStorageImageMultisample = true;
+   features.shaderResourceResidency = pdev->sparse != NULL;
    features.shaderResourceMinLod = true;
    features.shaderStorageImageReadWithoutFormat = true;
    features.shaderStorageImageWriteWithoutFormat = true;
@@ -906,6 +916,8 @@ loonggpu_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
    out->limits.maxSamplerAllocationCount = in->maxSamplerAllocationCount;
    out->limits.bufferImageGranularity = in->bufferImageGranularity;
    out->limits.sparseAddressSpaceSize = in->sparseAddressSpaceSize;
+   if (pdev->sparse)
+      out->sparseProperties = pdev->sparse->properties;
    out->limits.maxBoundDescriptorSets = in->maxBoundDescriptorSets;
    out->limits.maxPerStageDescriptorSamplers = in->maxPerStageDescriptorSamplers;
    out->limits.maxPerStageDescriptorUniformBuffers = in->maxPerStageDescriptorUniformBuffers;
@@ -1526,6 +1538,7 @@ loonggpu_GetPhysicalDeviceFeatures2(VkPhysicalDevice physicalDevice,
    pFeatures->features.fragmentStoresAndAtomics = VK_TRUE;
    pFeatures->features.vertexPipelineStoresAndAtomics = VK_TRUE;
    pFeatures->features.shaderImageGatherExtended = VK_TRUE;
+   pFeatures->features.shaderResourceResidency = pdev->vk.supported_features.shaderResourceResidency;
    pFeatures->features.shaderResourceMinLod = pdev->vk.supported_features.shaderResourceMinLod;
    pFeatures->features.shaderStorageImageReadWithoutFormat = pdev->vk.supported_features.shaderStorageImageReadWithoutFormat;
    pFeatures->features.shaderStorageImageWriteWithoutFormat = pdev->vk.supported_features.shaderStorageImageWriteWithoutFormat;
@@ -1543,6 +1556,12 @@ loonggpu_GetPhysicalDeviceFeatures2(VkPhysicalDevice physicalDevice,
    pFeatures->features.shaderCullDistance = VK_TRUE;
    pFeatures->features.fillModeNonSolid = VK_TRUE;
    pFeatures->features.robustBufferAccess = VK_TRUE;
+   pFeatures->features.sparseResidencyImage2D = pdev->vk.supported_features.sparseResidencyImage2D;
+   pFeatures->features.sparseResidencyImage3D = pdev->vk.supported_features.sparseResidencyImage3D;
+   pFeatures->features.sparseResidency4Samples = pdev->vk.supported_features.sparseResidency4Samples;
+   pFeatures->features.sparseBinding = pdev->vk.supported_features.sparseBinding;
+   pFeatures->features.sparseResidencyBuffer = pdev->vk.supported_features.sparseResidencyBuffer;
+   pFeatures->features.sparseResidencyAliased = pdev->vk.supported_features.sparseResidencyAliased;
 
    vk_foreach_struct(ext, pFeatures->pNext) {
       const struct vk_features *f = &pdev->vk.supported_features;
@@ -2451,6 +2470,14 @@ loonggpu_GetPhysicalDeviceImageFormatProperties2(
    const bool cube = pImageFormatInfo->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
    VkImageFormatProperties *out = &pImageFormatProperties->imageFormatProperties;
    memset(out, 0, sizeof(*out));
+   VK_FROM_HANDLE(loonggpu_physical_device, sparse_phys, physicalDevice);
+   if ((pImageFormatInfo->flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
+       (!sparse_phys || !sparse_phys->sparse))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   if ((pImageFormatInfo->flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) &&
+       (!sparse_phys || !sparse_phys->sparse || !sparse_phys->sparse->format(pImageFormatInfo->format, pImageFormatInfo->type,
+                               VK_SAMPLE_COUNT_1_BIT, pImageFormatInfo->tiling, NULL)))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
    const VkPhysicalDeviceExternalImageFormatInfo *external =
       vk_find_struct_const(pImageFormatInfo->pNext, PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
    VkExternalImageFormatProperties *external_props =
@@ -2466,7 +2493,9 @@ loonggpu_GetPhysicalDeviceImageFormatProperties2(
                                       usage, list) || (external && external->handleType))
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
       *out = (VkImageFormatProperties){
-         .maxExtent = {4096, 4096, 1}, .maxMipLevels = 1, .maxArrayLayers = 1,
+         .maxExtent = {4096, 4096, 1}, .maxMipLevels = 1,
+         .maxArrayLayers = loonggpu_multiplanar_transfer_array(pImageFormatInfo->tiling, usage) ?
+                           LOONGGPU_MAX_COLOR_ARRAY_LAYERS : 1,
          .sampleCounts = VK_SAMPLE_COUNT_1_BIT, .maxResourceSize = LOONGGPU_MAX_IMAGE_RESOURCE_SIZE,
       };
       VkSamplerYcbcrConversionImageFormatProperties *conversion =
@@ -2548,14 +2577,21 @@ loonggpu_GetPhysicalDeviceSparseImageFormatProperties(
    VkImageTiling tiling, uint32_t *pPropertyCount,
    VkSparseImageFormatProperties *pProperties)
 {
-   (void)physicalDevice;
-   (void)format;
-   (void)type;
-   (void)samples;
-   (void)usage;
-   (void)tiling;
-   (void)pProperties;
-   *pPropertyCount = 0;
+   VkSparseImageFormatProperties sparse;
+   VkImageFormatProperties props;
+   VK_FROM_HANDLE(loonggpu_physical_device, pdev, physicalDevice);
+   if (!pdev || !pdev->sparse || !pdev->sparse->format(format, type, samples, tiling, &sparse) ||
+       loonggpu_GetPhysicalDeviceImageFormatProperties(physicalDevice, format, type, tiling,
+          usage, VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT,
+          &props) != VK_SUCCESS || !(props.sampleCounts & samples)) {
+      *pPropertyCount = 0;
+      return;
+   }
+   if (pProperties && !*pPropertyCount)
+      return;
+   if (pProperties)
+      *pProperties = sparse;
+   *pPropertyCount = 1;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -2564,10 +2600,9 @@ loonggpu_GetPhysicalDeviceSparseImageFormatProperties2(
    const VkPhysicalDeviceSparseImageFormatInfo2 *pFormatInfo,
    uint32_t *pPropertyCount, VkSparseImageFormatProperties2 *pProperties)
 {
-   (void)physicalDevice;
-   (void)pFormatInfo;
-   (void)pProperties;
-   *pPropertyCount = 0;
+   loonggpu_GetPhysicalDeviceSparseImageFormatProperties(physicalDevice, pFormatInfo->format,
+      pFormatInfo->type, pFormatInfo->samples, pFormatInfo->usage, pFormatInfo->tiling,
+      pPropertyCount, pProperties ? &pProperties->properties : NULL);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL

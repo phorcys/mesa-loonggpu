@@ -3166,6 +3166,9 @@ static int
 loonggpu_transfer_access_compare(const void *a, const void *b)
 {
    const struct loonggpu_transfer_access *x = a, *y = b;
+   /* Virtual reservations have no GEM handle. Order them consistently too. */
+   if (x->bo->handle == y->bo->handle)
+      return ((uintptr_t)x->bo > (uintptr_t)y->bo) - ((uintptr_t)x->bo < (uintptr_t)y->bo);
    return (x->bo->handle > y->bo->handle) - (x->bo->handle < y->bo->handle);
 }
 

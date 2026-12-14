@@ -9,6 +9,7 @@
 #include "lco_abi.h"
 #include "lco_compile.h"
 #include "lco_gather.h"
+#include "lco_texture_footprint.h"
 #include "loonggpu_format.h"
 #include "loonggpu_shader.h"
 
@@ -126,6 +127,325 @@ deref_handle(nir_builder *b, nir_deref_instr *deref,
    return descriptor_handle(b, var->data.descriptor_set, binding, index);
 }
 
+/* The data instruction remains a regular LG200 load. A separate buffer
+ * carries one code per virtual page. Keep the lookup inside the branch:
+ * a fully bound resource has no residency buffer at all. */
+static nir_def *
+sparse_code(nir_builder *b, struct descriptor_context *ctx, nir_deref_instr *deref,
+            bool non_uniform, enum glsl_sampler_dim dim, nir_def *coord,
+            nir_def *lod)
+{
+   nir_variable *var = nir_deref_instr_get_variable(deref);
+   nir_def *handle = deref_handle(b, deref, ctx->layout, non_uniform);
+   const struct loonggpu_descriptor_binding *binding = var ?
+      descriptor_binding(ctx->layout, var->data.descriptor_set, var->data.binding) : NULL;
+   nir_def *zero = nir_imm_int(b, 0);
+   if (!handle || !binding || !binding->sparse_offset) {
+      ctx->failed = true;
+      return zero;
+   }
+   handle = nir_iadd_imm(b, handle, binding->sparse_offset);
+   enum gl_access_qualifier access = ACCESS_NON_WRITEABLE |
+                                     (non_uniform ? ACCESS_NON_UNIFORM : 0);
+   nir_def *levels = nir_get_ssbo_size(b, 32, nir_iadd_imm(b, handle, 48), .access = access);
+   levels = nir_iand_imm(b, levels, 255);
+   nir_push_if(b, nir_ine_imm(b, levels, 0));
+   nir_def *base = nir_get_ssbo_size(b, 32, nir_iadd_imm(b, handle, 16), .access = access);
+   nir_def *stride = nir_get_ssbo_size(b, 32, nir_iadd_imm(b, handle, 32), .access = access);
+   nir_def *x = nir_channel(b, coord, 0);
+   nir_def *offset;
+   if (dim == GLSL_SAMPLER_DIM_BUF) {
+      offset = nir_iadd(b, base, nir_imul(b, x, stride));
+   } else {
+      nir_def *level = nir_iadd(b, nir_iand_imm(b, base, 255), nir_umin(b, lod, nir_iadd_imm(b, levels, -1)));
+      nir_def *layout = nir_load_ssbo(b, 4, 32, handle, nir_ishl_imm(b, level, 4),
+                                      .align_mul = 16, .access = access);
+      nir_def *y = coord->num_components > 1 ? nir_channel(b, coord, 1) : zero;
+      nir_def *z = coord->num_components >= 3 ? nir_channel(b, coord, 2) : zero;
+      offset = nir_iadd(b, nir_channel(b, layout, 0),
+                        nir_imul(b, nir_iadd(b, z, stride), nir_channel(b, layout, 2)));
+      /* A Morton microtile never straddles two pages. */
+      offset = nir_iadd(b, offset, nir_imul(b, nir_iand_imm(b, y, ~3u),
+                                            nir_channel(b, layout, 1)));
+      offset = nir_iadd(b, offset, nir_ishl(b, nir_iand_imm(b, x, ~3u),
+                                            nir_iadd_imm(b, nir_channel(b, layout, 3), 2)));
+   }
+   nir_def *page = nir_ushr_imm(b, offset, LOONGGPU_RESIDENCY_PAGE_SHIFT);
+   nir_def *address = nir_iadd_imm(b, nir_ishl_imm(b, page, 2), LOONGGPU_RESIDENCY_HEADER);
+   nir_def *bytes = nir_get_ssbo_size(b, 32, handle, .access = access);
+   address = nir_umin(b, address, nir_iadd_imm(b, bytes, -4));
+   nir_def *code = nir_load_ssbo(b, 1, 32, handle, address, .align_mul = 4, .access = access);
+   nir_pop_if(b, NULL);
+   return nir_if_phi(b, code, zero);
+}
+
+static void
+append_sparse_code(nir_builder *b, nir_def *def, nir_def *code)
+{
+   nir_def *components[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < def->num_components; i++)
+      components[i] = nir_channel(b, def, i);
+   components[def->num_components] = nir_u2uN(b, code, def->bit_size);
+   nir_def_rewrite_uses_after(def, nir_vec(b, components, def->num_components + 1));
+}
+
+static bool
+lower_sparse_image(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_is_sparse_texels_resident:
+      nir_def_replace(&intr->def, nir_b2bN(b, nir_ieq_imm(b, intr->src[0].ssa, 0),
+                                          intr->def.bit_size));
+      return true;
+   case nir_intrinsic_sparse_residency_code_and:
+      nir_def_replace(&intr->def, nir_ior(b, intr->src[0].ssa, intr->src[1].ssa));
+      return true;
+   case nir_intrinsic_image_deref_sparse_load:
+      break;
+   default:
+      return false;
+   }
+   intr->intrinsic = nir_intrinsic_image_deref_load;
+   intr->num_components = --intr->def.num_components;
+   b->cursor = nir_before_instr(&intr->instr);
+   enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+   bool layered = nir_intrinsic_image_array(intr) || dim == GLSL_SAMPLER_DIM_3D ||
+                  dim == GLSL_SAMPLER_DIM_CUBE;
+   nir_def *coord = nir_trim_vector(b, intr->src[1].ssa, layered ? 3 : 2);
+   nir_def *code = sparse_code(b, data, nir_src_as_deref(intr->src[0]),
+                               nir_intrinsic_access(intr) & ACCESS_NON_UNIFORM,
+                               dim, coord, nir_imm_int(b, 0));
+   b->cursor = nir_after_instr(&intr->instr);
+   append_sparse_code(b, &intr->def, code);
+   return true;
+}
+
+/* Evaluate the same sampler LOD, wrap and filtering footprint as the
+ * data access. Loop over the contributing taps to keep shader size bounded
+ * for trilinear volume sampling. The residency test only reads page flags. */
+static nir_def *
+sparse_sample_code(nir_builder *b, struct descriptor_context *ctx, nir_tex_instr *tex,
+                   nir_deref_instr *deref, nir_def *pos, nir_def *layer)
+{
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *handle = deref_handle(b, deref, ctx->layout, tex->texture_non_uniform);
+   int si = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+   nir_deref_instr *sd = si >= 0 ? nir_src_as_deref(tex->src[si].src) : deref;
+   nir_variable *sv = nir_deref_instr_get_variable(sd);
+   nir_def *sh = deref_handle(b, sd, ctx->layout, tex->sampler_non_uniform);
+   const struct loonggpu_descriptor_binding *sb = sv ?
+      descriptor_binding(ctx->layout, sv->data.descriptor_set, sv->data.binding) : NULL;
+   if (!handle || !sh || !sb || !sb->sparse_offset) {
+      ctx->failed = true;
+      return zero;
+   }
+   nir_def *state = nir_get_ssbo_size(b, 32, nir_iadd_imm(b, sh, sb->sparse_offset + 16),
+      .access = ACCESS_NON_WRITEABLE | (tex->sampler_non_uniform ? ACCESS_NON_UNIFORM : 0));
+   state = nir_ushr_imm(b, state, 8);
+   bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
+   bool gather = tex->op == nir_texop_tg4;
+   unsigned dims = cube ? 2 : pos->num_components;
+   nir_def *size = nir_txs(b, .texture_handle = handle, .lod = zero,
+                           .dim = tex->sampler_dim, .is_array = tex->is_array);
+   nir_def_as_tex(size)->texture_non_uniform = tex->texture_non_uniform;
+   if (layer) {
+      layer = nir_f2i32(b, nir_fround_even(b, nir_f2f32(b, layer)));
+      layer = nir_imin(b, nir_imax_imm(b, layer, 0), nir_iadd_imm(b, nir_channel(b, size, dims), -1));
+   }
+   size = nir_trim_vector(b, size, dims);
+   pos = nir_f2f32(b, pos);
+   nir_def *projector = nir_get_tex_src(tex, nir_tex_src_projector);
+   if (projector)
+      pos = nir_fdiv(b, pos, nir_f2f32(b, projector));
+   nir_def *lod = nir_get_tex_src(tex, nir_tex_src_lod);
+   nir_def *dx = nir_get_tex_src(tex, nir_tex_src_ddx);
+   nir_def *dy = nir_get_tex_src(tex, nir_tex_src_ddy);
+   if (!lod && !dx && !gather && nir_shader_supports_implicit_lod(b->shader)) {
+      dx = nir_ddx(b, pos);
+      dy = nir_ddy(b, pos);
+   }
+   if (cube) {
+      nir_def *face;
+      if (!dx)
+         dx = dy = nir_imm_zero(b, 3, 32);
+      pos = lco_cube_project_footprint(b, pos, &face, &dx, &dy);
+      layer = layer ? nir_iadd(b, nir_imul_imm(b, layer, 6), face) : face;
+   }
+   nir_def *first = zero, *last = zero;
+   nir_def *axis = NULL, *samples = NULL;
+   nir_def *linear = nir_imm_true(b);
+   if (!gather) {
+      nir_def *desc = lco_vulkan_sampler_descriptor(b, sh);
+      nir_def_as_tex(desc)->sampler_non_uniform = tex->sampler_non_uniform;
+      nir_def *bounds = nir_channel(b, desc, 1);
+      nir_def *filters = nir_channel(b, desc, 2);
+      bool aniso = ctx->layout->sampler_anisotropy && !sb->immutable_isotropic &&
+                   dx && !lod && tex->dest_type == nir_type_float32 &&
+                   (!tex->is_shadow || tex->is_new_style_shadow);
+      lod = lod ? nir_f2f32(b, lod) : dx ? lco_gradient_lod(b, size, dx, dy) : nir_imm_float(b, 0);
+      if (aniso) {
+         nir_def *limit = nir_umax_imm(b, nir_ubfe_imm(b, state, 13, 5), 1);
+         nir_def *anisotropic = lco_anisotropic_lod(b, dx, dy, nir_i2f32(b, size),
+                                                   limit, &axis, &samples);
+         lod = nir_bcsel(b, nir_ugt_imm(b, limit, 1), anisotropic, lod);
+      }
+      lod = nir_fadd(b, lod, lco_vulkan_sample_bias(b, filters, nir_get_tex_src(tex, nir_tex_src_bias)));
+      nir_def *lo = nir_fmul_imm(b, nir_u2f32(b, nir_ubfe_imm(b, bounds, 0, 12)), 1.0f / 256);
+      nir_def *hi = nir_fmul_imm(b, nir_u2f32(b, nir_ubfe_imm(b, bounds, 12, 12)), 1.0f / 256);
+      nir_def *min_lod = nir_get_tex_src(tex, nir_tex_src_min_lod);
+      if (min_lod)
+         lo = nir_fmax(b, lo, min_lod);
+      lod = nir_fclamp(b, lod, lo, hi);
+      linear = nir_test_mask(b, nir_bcsel(b, nir_fge(b, nir_imm_float(b, 0), lod),
+                                         nir_ushr_imm(b, state, 10), nir_ushr_imm(b, state, 9)), 1);
+      nir_def *mip = nir_test_mask(b, state, 1 << 11);
+      nir_def *nearest = nir_f2i32(b, nir_fadd_imm(b, nir_fceil(b, nir_fadd_imm(b, lod, 0.5f)), -1));
+      first = nir_bcsel(b, mip, nir_f2i32(b, nir_ffloor(b, lod)), nearest);
+      last = nir_bcsel(b, mip, nir_f2i32(b, nir_fceil(b, lod)), nearest);
+      nir_def *levels = nir_build_tex(b, nir_texop_query_levels, .texture_handle = handle,
+         .dim = tex->sampler_dim, .is_array = tex->is_array, .dest_type = nir_type_int32);
+      nir_def_as_tex(levels)->texture_non_uniform = tex->texture_non_uniform;
+      nir_def *max_level = nir_imax_imm(b, nir_iadd_imm(b, levels, -1), 0);
+      first = nir_imin(b, max_level, first);
+      last = nir_imin(b, max_level, last);
+   }
+   nir_variable *sum = nir_local_variable_create(b->impl, glsl_uint_type(), "missing");
+   nir_variable *index = nir_local_variable_create(b->impl, glsl_uint_type(), "tap");
+   nir_store_var(b, sum, zero, 1);
+   nir_store_var(b, index, zero, 1);
+   nir_def *taps = nir_bcsel(b, linear, nir_imm_int(b, 1 << dims), nir_imm_int(b, 1));
+   nir_def *count = nir_bcsel(b, nir_ieq(b, first, last), taps, nir_iadd(b, taps, taps));
+   nir_def *per_sample = count;
+   if (samples)
+      count = nir_imul(b, count, nir_f2u32(b, samples));
+   nir_loop *loop = nir_push_loop(b);
+   loop->control = nir_loop_control_dont_unroll;
+   nir_def *i = nir_load_var(b, index);
+   nir_def *local = nir_iand(b, i, nir_iadd_imm(b, per_sample, -1));
+   if (samples) {
+      /* per_sample is a power of two. Follow the same major-axis walk
+       * as lco_lower_anisotropic_sample, including its tap centers. */
+      nir_def *sample = nir_ushr(b, i, nir_ufind_msb(b, per_sample));
+      nir_def *at = nir_fadd_imm(b, nir_fdiv(b,
+         nir_fadd_imm(b, nir_u2f32(b, sample), 0.5f), samples), -0.5f);
+      pos = nir_fadd(b, pos, nir_fmul(b, at, axis));
+   }
+   nir_def *level = nir_bcsel(b, nir_ult(b, local, taps), first, last);
+   nir_def *extent = nir_imax_imm(b, nir_ishr(b, size, level), 1);
+   nir_def *p = nir_bcsel(b, nir_test_mask(b, state, 1 << 12), pos,
+                          nir_fmul(b, pos, nir_i2f32(b, extent)));
+   p = nir_bcsel(b, linear, nir_fadd_imm(b, p, -0.5f), p);
+   nir_def *tap = nir_f2i32(b, nir_ffloor(b, p));
+   nir_def *offset = nir_get_tex_src(tex, nir_tex_src_offset);
+   if (offset)
+      tap = nir_iadd(b, tap, nir_i2i32(b, offset));
+   if (gather) {
+      nir_def *delta = nir_imm_ivec2(b, tex->tg4_offsets[0][0], tex->tg4_offsets[0][1]);
+      for (unsigned t = 1; t < 4; t++)
+         delta = nir_bcsel(b, nir_ieq_imm(b, i, t),
+                           nir_imm_ivec2(b, tex->tg4_offsets[t][0], tex->tg4_offsets[t][1]), delta);
+      tap = nir_iadd(b, tap, delta);
+   } else {
+      nir_def *delta[3];
+      for (unsigned axis = 0; axis < dims; axis++) {
+         nir_def *high = nir_test_mask(b, i, 1 << axis);
+         nir_def *weight = nir_fneu_imm(b, nir_ffract(b, nir_channel(b, p, axis)), 0.0f);
+         delta[axis] = nir_b2i32(b, nir_iand(b, linear, nir_iand(b, high, weight)));
+      }
+      tap = nir_iadd(b, tap, nir_vec(b, delta, dims));
+   }
+   nir_def *border = nir_imm_false(b);
+   nir_def *unwrapped = tap;
+   nir_def *wrapped[3];
+   for (unsigned axis = 0; axis < dims; axis++) {
+      nir_def *mode = cube ? nir_imm_int(b, 2) : nir_ubfe_imm(b, state, axis * 3, 3);
+      nir_def *n = nir_channel(b, extent, axis);
+      nir_def *v = nir_channel(b, tap, axis);
+      nir_def *edge = nir_iadd_imm(b, n, -1);
+      nir_def *mirror = nir_ior(b, nir_ieq_imm(b, mode, 1), nir_ieq_imm(b, mode, 4));
+      border = nir_ior(b, border, nir_iand(b, nir_ieq_imm(b, mode, 3), nir_uge(b, v, n)));
+      nir_def *m = nir_bcsel(b, nir_ilt_imm(b, v, 0), nir_inot(b, v), v);
+      nir_def *t = nir_bcsel(b, mirror, m, v);
+      nir_def *period = nir_bcsel(b, mirror, nir_iadd(b, n, n), n);
+      nir_def *r = nir_imod(b, t, period);
+      r = nir_bcsel(b, nir_ige(b, r, n), nir_isub(b, period, nir_iadd_imm(b, r, 1)), r);
+      wrapped[axis] = nir_bcsel(b, nir_ult_imm(b, mode, 2), r,
+                                 nir_imin(b, nir_imax_imm(b, t, 0), edge));
+   }
+   tap = nir_vec(b, wrapped, dims);
+   if (cube) {
+      /* For seamless filtering a footprint crossing an edge continues
+       * onto the adjacent face. Map each center back through the cube. */
+      nir_def *face = nir_umod_imm(b, layer, 6);
+      nir_def *uv = nir_fadd_imm(b, nir_fmul_imm(b, nir_fdiv(b,
+         nir_fadd_imm(b, nir_i2f32(b, unwrapped), 0.5f), nir_i2f32(b, extent)), 2), -1);
+      nir_def *dir = lco_cube_unproject(b, face, nir_channel(b, uv, 0), nir_channel(b, uv, 1));
+      nir_def *next, *gx = nir_imm_zero(b, 3, 32), *gy = gx;
+      uv = lco_cube_project_footprint(b, dir, &next, &gx, &gy);
+      nir_def *edge = nir_iand(b, nir_inot(b, nir_test_mask(b, state, 1 << 18)),
+                               nir_bany(b, nir_uge(b, unwrapped, extent)));
+      nir_def *xy = nir_f2i32(b, nir_fmul(b, uv, nir_i2f32(b, extent)));
+      tap = nir_bcsel(b, edge, nir_imin(b, nir_imax_imm(b, xy, 0), nir_iadd_imm(b, extent, -1)), tap);
+      layer = nir_bcsel(b, edge, nir_iadd(b, nir_isub(b, layer, face), next), layer);
+   }
+   if (layer)
+      tap = nir_vector_insert_imm(b, nir_pad_vector(b, tap, dims + 1), layer, dims);
+   nir_def *code = sparse_code(b, ctx, deref, tex->texture_non_uniform, tex->sampler_dim, tap, level);
+   nir_def *missing = nir_ior(b, nir_load_var(b, sum), nir_bcsel(b, border, zero, code));
+   nir_store_var(b, sum, missing, 1);
+   i = nir_iadd_imm(b, i, 1);
+   nir_store_var(b, index, i, 1);
+   nir_push_if(b, nir_uge(b, i, count));
+   nir_jump(b, nir_jump_break);
+   nir_pop_if(b, NULL);
+   nir_pop_loop(b, NULL);
+   return nir_load_var(b, sum);
+}
+
+static bool
+lower_sparse_texture(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   if (!tex->is_sparse)
+      return false;
+   struct descriptor_context *ctx = data;
+   int ti = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   if (ti < 0 || ci < 0) {
+      ctx->failed = true;
+      return false;
+   }
+   nir_deref_instr *deref = nir_src_as_deref(tex->src[ti].src);
+   tex->is_sparse = false;
+   tex->def.num_components--;
+   b->cursor = nir_before_instr(&tex->instr);
+   int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+   int oi = nir_tex_instr_src_index(tex, nir_tex_src_offset);
+   nir_def *coord = tex->src[ci].src.ssa;
+   nir_def *lod = li >= 0 ? tex->src[li].src.ssa : nir_imm_int(b, 0);
+   const bool fetch = tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms;
+   unsigned dims = coord->num_components - tex->is_array;
+   nir_def *pos = nir_trim_vector(b, coord, dims);
+   nir_def *layer = tex->is_array ? nir_channel(b, coord, dims) : NULL;
+   nir_def *code;
+   if (fetch) {
+      coord = nir_i2i32(b, coord);
+      if (oi >= 0) {
+         pos = nir_iadd(b, nir_i2i32(b, pos), nir_i2i32(b, tex->src[oi].src.ssa));
+         coord = layer ? nir_vector_insert_imm(b, coord, nir_channel(b, pos, 0), 0) : pos;
+         if (layer && dims > 1)
+            coord = nir_vector_insert_imm(b, coord, nir_channel(b, pos, 1), 1);
+      }
+      code = sparse_code(b, ctx, deref, tex->texture_non_uniform,
+                         tex->sampler_dim, coord, nir_u2u32(b, lod));
+   } else {
+      code = sparse_sample_code(b, ctx, tex, deref, pos, layer);
+   }
+   b->cursor = nir_after_instr(&tex->instr);
+   append_sparse_code(b, &tex->def, code);
+   return true;
+}
+
 static bool
 lower_texture(nir_builder *b, nir_tex_instr *tex, void *data)
 {
@@ -151,6 +471,33 @@ lower_texture(nir_builder *b, nir_tex_instr *tex, void *data)
    if ((texture >= 0 && !texture_handle) || (sampler >= 0 && !sampler_handle)) {
       ctx->failed = true;
       return false;
+   }
+   if (texture >= 0 && tex->is_array && tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
+       !nir_tex_instr_is_query(tex)) {
+      nir_variable *var = nir_deref_instr_get_variable(texture_deref);
+      const struct loonggpu_descriptor_binding *binding =
+         descriptor_binding(ctx->layout, var->data.descriptor_set, var->data.binding);
+      if (binding->sparse_offset) {
+         nir_def *meta = nir_get_ssbo_size(b, 32,
+            nir_iadd_imm(b, texture_handle, binding->sparse_offset + 48),
+            .access = ACCESS_NON_WRITEABLE | (tex->texture_non_uniform ? ACCESS_NON_UNIFORM : 0));
+         nir_def *first = nir_ushr_imm(b, meta, 8);
+         int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+         nir_def *coord = tex->src[ci].src.ssa;
+         nir_def *layer = nir_channel(b, coord, 2);
+         nir_def *index = tex->op == nir_texop_txf ? nir_i2i32(b, layer) :
+            nir_f2i32(b, nir_fround_even(b, nir_f2f32(b, layer)));
+         nir_def *size = nir_txs(b, .dim = GLSL_SAMPLER_DIM_2D, .is_array = true,
+                                 .texture_handle = texture_handle, .lod = nir_imm_int(b, 0));
+         nir_def_as_tex(size)->texture_non_uniform = tex->texture_non_uniform;
+         index = nir_imin(b, nir_imax_imm(b, index, 0), nir_iadd_imm(b, nir_channel(b, size, 2), -1));
+         nir_def *split = nir_ine_imm(b, first, 0);
+         nir_def *delta = nir_imul_imm(b, nir_iadd(b, first, index), LCO_ABI_VK_DESCRIPTOR_SLOT_SIZE);
+         texture_handle = nir_iadd(b, texture_handle, nir_bcsel(b, split, delta, nir_imm_int(b, 0)));
+         tex->texture_non_uniform = true;
+         nir_def *adjusted = nir_bcsel(b, split, nir_imm_zero(b, 1, layer->bit_size), layer);
+         nir_src_rewrite(&tex->src[ci].src, nir_vector_insert_imm(b, coord, adjusted, 2));
+      }
    }
    const int plane = nir_tex_instr_src_index(tex, nir_tex_src_plane);
    if (plane >= 0) {
@@ -816,6 +1163,8 @@ loonggpu_shader_lower_descriptors(nir_shader *nir, const struct loonggpu_shader_
    NIR_PASS(_, nir, nir_opt_constant_folding);
    if (nir->info.stage == MESA_SHADER_FRAGMENT)
       NIR_PASS(_, nir, nir_lower_input_attachments, &(nir_input_attachment_options){0});
+   nir_shader_intrinsics_pass(nir, lower_sparse_image, nir_metadata_none, &ctx);
+   nir_shader_tex_pass(nir, lower_sparse_texture, nir_metadata_none, &ctx);
    nir_shader_intrinsics_pass(nir, lower_storage_image, nir_metadata_none, &ctx);
    nir_shader_tex_pass(nir, lower_texture, nir_metadata_control_flow, &ctx);
    const nir_lower_non_uniform_access_options textures = {

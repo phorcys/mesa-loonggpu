@@ -20,7 +20,10 @@ struct lco_target_id {
    uint32_t abi_version;
 };
 
-#define LCO_LG200_TARGET_INIT { 200, 0, 1, 1 }
+/* LCO binary ABI v2 widens Vulkan descriptor offsets from 25 to 26
+ * bits and carries sparse feedback metadata. DRM SHADER_ABI identifies
+ * the hardware launch contract, independent of these userspace handles. */
+#define LCO_LG200_TARGET_INIT { 200, 0, 1, 2 }
 
 static inline bool
 lco_target_is_lg200(struct lco_target_id id)
@@ -53,10 +56,10 @@ lco_vulkan_sample_slot(unsigned sample)
 #define LCO_ABI_CONST_ROOT_LO 4
 #define LCO_ABI_VS_CONST_ROOT_LO LCO_ABI_CONST_ROOT_LO
 #define LCO_ABI_FS_RESOURCE_ROOT_LO 6
-/* LoongVK descriptor handles use bits 0..24 for a byte offset within a set
- * and bits 25..26 for its index. The driver publishes four 16-byte pointer
+/* LoongVK descriptor handles use bits 0..25 for a byte offset within a set
+ * and bits 26..27 for its index. The driver publishes four 16-byte pointer
  * records at the resource root. */
-#define LCO_ABI_VK_DESCRIPTOR_SET_SHIFT 25
+#define LCO_ABI_VK_DESCRIPTOR_SET_SHIFT 26
 #define LCO_ABI_VK_DESCRIPTOR_SET_MASK 0x3u
 #define LCO_ABI_VK_DESCRIPTOR_OFFSET_MASK ((1u << LCO_ABI_VK_DESCRIPTOR_SET_SHIFT) - 1u)
 /* Bytes per descriptor slot, matching the driver's LOONG_DESCRIPTOR_SLOT_SIZE. */

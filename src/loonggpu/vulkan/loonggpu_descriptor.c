@@ -20,6 +20,7 @@
 
 #include "loonggpu_entrypoints.h"
 #include "loong_descriptor.h"
+#include "lg200_cmd_pack.h"
 #include "loonggpu_format.h"
 
 #include "vk_alloc.h"
@@ -30,13 +31,18 @@ _Static_assert(LOONGGPU_TEXTURE_MASK_OFFSET == LCO_ABI_VK_IMAGE_METADATA_OFFSET,
                "image metadata must follow the hardware descriptor");
 _Static_assert(LOONGGPU_DESCRIPTOR_SETS == LCO_ABI_VK_DESCRIPTOR_SET_MASK + 1u,
                "bound descriptor sets must match the shader handle index");
-_Static_assert(LOONGGPU_UPDATE_AFTER_BIND_SLOTS * LOONG_DESCRIPTOR_SLOT_SIZE - 1 <= LCO_ABI_VK_DESCRIPTOR_OFFSET_MASK,
+_Static_assert(2 * LOONGGPU_UPDATE_AFTER_BIND_SLOTS * LOONG_DESCRIPTOR_SLOT_SIZE - 1 <= LCO_ABI_VK_DESCRIPTOR_OFFSET_MASK,
                "descriptor table must fit the compiler handle window");
 
 static bool
 loonggpu_sampler_record_init(struct loonggpu_sampler_record *record,
                              struct loonggpu_sampler *sampler)
 {
+   const VkSamplerCreateInfo *info = &sampler->info;
+   record->sparse_state = info->addressModeU | info->addressModeV << 3 |
+                          info->addressModeW << 6 | info->minFilter << 9 |
+                          info->magFilter << 10 | info->mipmapMode << 11 |
+                          info->unnormalizedCoordinates << 12;
    record->non_seamless_cube = sampler->info.flags & VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT;
    record->same_filter = sampler->info.minFilter == sampler->info.magFilter;
    record->max_taps = sampler->info.anisotropyEnable ?
@@ -245,6 +251,23 @@ loonggpu_CreateDescriptorSetLayout(VkDevice _device,
          conversions += b->count;
    }
    layout->slot_count = next_slot;
+   if (device->vk.enabled_features.shaderResourceResidency ||
+       device->vk.enabled_features.sparseResidencyImage2D) {
+      /* Keep the normal descriptor ABI unchanged. Only the submission
+       * snapshot needs room for software residency descriptors. */
+      for (unsigned i = 0; i < layout->binding_count; i++) {
+         struct loonggpu_descriptor_binding *b = &layout->bindings[i];
+         if (!b->count || (b->type != VK_DESCRIPTOR_TYPE_SAMPLER &&
+             b->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+             b->type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && b->type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+             b->type != VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER &&
+             b->type != VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER))
+            continue;
+         b->sparse_offset = (next_slot + layout->sparse_slots - b->slot) * LOONG_DESCRIPTOR_SLOT_SIZE;
+         layout->sparse_slots += b->count * (1 + b->extra_planes);
+      }
+      _mesa_blake3_update(&hash, &layout->sparse_slots, sizeof(layout->sparse_slots));
+   }
    _mesa_blake3_final(&hash, layout->vk.blake3);
 
    *pSetLayout = loonggpu_descriptor_set_layout_to_handle(layout);
@@ -356,6 +379,15 @@ loonggpu_descriptor_pool_init_null_page(struct loonggpu_device *device,
    return VK_SUCCESS;
 }
 
+/* Uniform and storage texel buffers share the same buffer-view slots.
+ * Account both directions together on allocation and release. */
+static VkDescriptorType
+pool_bucket(VkDescriptorType type)
+{
+   return type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ?
+          VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : type;
+}
+
 static VkResult
 loonggpu_create_descriptor_pool(VkDevice _device,
                               const VkDescriptorPoolCreateInfo *pCreateInfo,
@@ -393,7 +425,7 @@ loonggpu_create_descriptor_pool(VkDevice _device,
          error = VK_ERROR_FEATURE_NOT_PRESENT;
          goto err_pool;
       }
-      pool->capacity[size->type] += size->descriptorCount;
+      pool->capacity[pool_bucket(size->type)] += size->descriptorCount;
    }
 
    if (pool->max_sets && !(pool->flags & VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT)) {
@@ -497,8 +529,8 @@ loonggpu_descriptor_set_free(struct loonggpu_device *device,
    for (uint32_t i = 0; i < set->layout->binding_count; i++) {
       const struct loonggpu_descriptor_binding *b = &set->layout->bindings[i];
       if (set->writes[i].count && !b->inline_size) {
-         assert(pool->used[b->type] >= set->writes[i].count);
-         pool->used[b->type] -= set->writes[i].count * (1 + b->extra_planes);
+         assert(pool->used[pool_bucket(b->type)] >= set->writes[i].count);
+         pool->used[pool_bucket(b->type)] -= set->writes[i].count * (1 + b->extra_planes);
       }
    }
    pool->inline_bytes_available += set->inline_bytes;
@@ -596,7 +628,7 @@ loonggpu_AllocateDescriptorSets(VkDevice _device,
          } else if (count) {
             if (count > binding->count)
                return vk_error(device, VK_ERROR_OUT_OF_POOL_MEMORY);
-            required[binding->type] += count * (1 + binding->extra_planes);
+            required[pool_bucket(binding->type)] += count * (1 + binding->extra_planes);
          }
       }
    }
@@ -666,7 +698,7 @@ loonggpu_AllocateDescriptorSets(VkDevice _device,
          VK_MULTIALLOC_DECL(&ma, uint64_t, offsets, set->slot_count);
          VK_MULTIALLOC_DECL(&ma, uint64_t, ranges, set->slot_count);
          if (pool->flags & VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT)
-            vk_multialloc_add(&ma, &set->table, uint8_t, loonggpu_descriptor_set_table_bytes(set));
+            vk_multialloc_add(&ma, &set->table, uint8_t, set->slot_count * LOONG_DESCRIPTOR_SLOT_SIZE);
          if (!vk_multialloc_zalloc(&ma, &pool->alloc, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT)) {
             vk_object_base_finish(&set->base);
             vk_free(&pool->alloc, set);
@@ -718,7 +750,7 @@ loonggpu_AllocateDescriptorSets(VkDevice _device,
       set->table_slot = next_slot++;
       if (pool->table_map) {
          set->table = (uint8_t *)pool->table_map + (size_t)set->table_slot * pool->table_stride;
-         memset(set->table, 0, loonggpu_descriptor_set_table_bytes(set));
+         memset(set->table, 0, set->slot_count * LOONG_DESCRIPTOR_SLOT_SIZE);
       }
 
       simple_mtx_lock(&device->descriptor_lock);
@@ -730,7 +762,7 @@ loonggpu_AllocateDescriptorSets(VkDevice _device,
       pool->inline_bindings_available -= layout->inline_bindings;
       for (uint32_t b = 0; b < layout->binding_count; b++)
          if (set->writes[b].count && !layout->bindings[b].inline_size)
-            pool->used[layout->bindings[b].type] += set->writes[b].count * (1 + layout->bindings[b].extra_planes);
+            pool->used[pool_bucket(layout->bindings[b].type)] += set->writes[b].count * (1 + layout->bindings[b].extra_planes);
       pDescriptorSets[i] = loonggpu_descriptor_set_to_handle(set);
       if (set->inline_bytes) {
          /* The submission snapshots a UBO descriptor for each binding and
@@ -1021,6 +1053,15 @@ loonggpu_write_descriptors(struct loonggpu_descriptor_set *set,
          state->element_buffers[loc->element] = (struct loonggpu_descriptor_buffer){
             .va = buffer->va, .token = buffer->va_token, .size = buffer->size,
          };
+      if (value.size && texel_type && buffer->sparse && buffer->memory->residency) {
+         struct loonggpu_vk_bo *map = buffer->memory->residency;
+         struct loonggpu_descriptor_buffer *element = &state->element_buffers[loc->element];
+         element->residency_va = map->va;
+         element->residency_token = loonggpu_winsys_va_token(map->bo->ws, map->va);
+         element->residency_gpu_va = map->gpu_va;
+         element->residency_bytes = map->size;
+         element->texel_bytes = uniform_texel ? value.stride : storage_stride;
+      }
       state->element_offsets[loc->element] = value.size ? info.offset : 0;
       state->element_ranges[loc->element] = value.size ? range : 0;
    }
@@ -1432,10 +1473,33 @@ loonggpu_descriptor_state_valid(const struct loonggpu_descriptor_state *state, u
       set->serial == state->serials[index] && set->pool == pool;
 }
 
+/* LG200 computes the array stride from the mip chain. Sparse array
+ * layers can require extra padding to make level 0 independently bindable.
+ * For those arrays the snapshot contains a descriptor per view layer. */
+static unsigned
+sparse_layer_count(const struct loonggpu_descriptor_image_write *record)
+{
+   const struct loonggpu_image_view *view = record->view;
+   if (!view || !view->image ||
+       (record->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+        record->type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) ||
+       view->vk.view_type != VK_IMAGE_VIEW_TYPE_2D_ARRAY ||
+       !(view->image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT))
+      return 0;
+   const struct loonggpu_image *image = view->image;
+   const struct loonggpu_image_level *last = &image->levels[image->vk.mip_levels - 1];
+   return last->offset + last->size != image->layer_stride ? view->vk.layer_count : 0;
+}
+
 uint32_t
 loonggpu_descriptor_set_table_bytes(const struct loonggpu_descriptor_set *set)
 {
-   return set->slot_count * LOONG_DESCRIPTOR_SLOT_SIZE;
+   if (!set->layout || !set->layout->sparse_slots)
+      return set->slot_count * LOONG_DESCRIPTOR_SLOT_SIZE;
+   uint64_t slots = set->layout->slot_count + set->layout->sparse_slots;
+   for (unsigned i = 0; i < set->slot_count; i++)
+      slots += sparse_layer_count(&set->image_writes[i]);
+   return MIN2(slots * LOONG_DESCRIPTOR_SLOT_SIZE, LCO_ABI_VK_DESCRIPTOR_OFFSET_MASK + 1u);
 }
 
 uint32_t
@@ -1473,13 +1537,71 @@ loonggpu_descriptor_pack_set(const struct loonggpu_descriptor_state *state, uint
                              struct loonggpu_fixed_border_state *fixed, uint32_t view_index)
 {
    const struct loonggpu_descriptor_set *set = state->sets[s];
-   memcpy(dst, set->table, loonggpu_descriptor_set_table_bytes(set));
+   const uint32_t bytes = set->slot_count * LOONG_DESCRIPTOR_SLOT_SIZE;
+   memcpy(dst, set->table, bytes);
+   memset(dst + bytes, 0, loonggpu_descriptor_set_table_bytes(set) - bytes);
    if (fixed) {
       STATIC_ASSERT(LOONGGPU_TRACKED_SLOTS_PER_SET * LOONGGPU_DESCRIPTOR_SETS == 64);
       fixed->unsampled = state->unsampled_slots >> (LOONGGPU_TRACKED_SLOTS_PER_SET * s);
    }
    if (!loonggpu_descriptor_pack_images(set, dst, uses_border_table, fixed, view_index))
       return false;
+   if (set->layout && set->layout->sparse_slots) {
+      unsigned next_layer = set->layout->slot_count + set->layout->sparse_slots;
+      for (unsigned b = 0; b < set->write_count; b++) {
+         const struct loonggpu_descriptor_binding *binding = &set->layout->bindings[b];
+         if (!binding->sparse_offset)
+            continue;
+         const struct loonggpu_descriptor_write *write = &set->writes[b];
+         for (unsigned e = 0; e < write->count; e++) {
+            unsigned slot = binding->slot + e * (1 + binding->extra_planes);
+            uint32_t *record = (uint32_t *)(dst + slot * LOONG_DESCRIPTOR_SLOT_SIZE +
+                                             binding->sparse_offset);
+            const struct loonggpu_descriptor_buffer *element = &write->element_buffers[e];
+            const struct loonggpu_image_view *view = set->image_writes[slot].view;
+            if (view && view->image && view->image->memory && view->image->memory->residency) {
+               const struct loonggpu_vk_bo *map = view->image->memory->residency;
+               if (!loong_pack_null_buffer_descriptor(record, map->gpu_va, map->size))
+                  return false;
+               record[6] = view->vk.base_mip_level;
+               record[10] = view->vk.base_array_layer;
+               record[14] = view->vk.level_count;
+            } else if (element->residency_bytes) {
+               if (!loong_pack_null_buffer_descriptor(record, element->residency_gpu_va,
+                                                       element->residency_bytes))
+                  return false;
+               record[6] = write->element_offsets[e];
+               record[10] = element->texel_bytes;
+               record[14] = 1;
+            }
+            if (binding->type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+                binding->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+               record[6] |= (set->image_writes[slot].sampler.sparse_state << 8) |
+                            (set->image_writes[slot].sampler.max_taps << 21) |
+                            ((uint32_t)set->image_writes[slot].sampler.non_seamless_cube << 26);
+            unsigned layers = sparse_layer_count(&set->image_writes[slot]);
+            if (layers) {
+               if (next_layer + layers > (LCO_ABI_VK_DESCRIPTOR_OFFSET_MASK + 1) /
+                                           LOONG_DESCRIPTOR_SLOT_SIZE)
+                  return false;
+               record[14] |= (next_layer - slot) << 8;
+               const uint8_t *src = dst + slot * LOONG_DESCRIPTOR_SLOT_SIZE;
+               struct LG200_IMAGE_DESCRIPTOR desc;
+               if (!LG200_IMAGE_DESCRIPTOR_unpack((const uint32_t *)src, &desc))
+                  return false;
+               desc.base_array = desc.last_array = 0;
+               for (unsigned l = 0; l < layers; l++) {
+                  uint8_t *target = dst + next_layer++ * LOONG_DESCRIPTOR_SLOT_SIZE;
+                  memcpy(target, src, LOONG_DESCRIPTOR_SLOT_SIZE);
+                  desc.base_address = view->image->gpu_va +
+                     (view->vk.base_array_layer + l) * view->image->layer_stride;
+                  if (!LG200_IMAGE_DESCRIPTOR_pack((uint32_t *)target, &desc))
+                     return false;
+               }
+            }
+         }
+      }
+   }
    uint32_t offset_index = 0;
    for (uint32_t b = 0; b < set->write_count; b++) {
       const struct loonggpu_descriptor_write *write = &set->writes[b];
