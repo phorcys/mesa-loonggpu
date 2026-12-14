@@ -156,6 +156,7 @@ loonggpu_compute_cache_serialize(struct vk_pipeline_cache_object *object,
    for (unsigned i = 0; i < 3; i++)
       blob_write_uint32(blob, s->local_size[i]);
    blob_write_uint32(blob, s->api_workgroup_invocations);
+   blob_write_uint64(blob, s->sampled_slots);
    blob_write_bytes(blob, s->code, s->code_size);
    return true;
 }
@@ -183,12 +184,13 @@ loonggpu_compute_cache_deserialize(struct vk_pipeline_cache *cache,
    for (unsigned i = 0; i < 3; i++)
       cached->shader.local_size[i] = blob_read_uint32(blob);
    cached->shader.api_workgroup_invocations = blob_read_uint32(blob);
+   cached->shader.sampled_slots = blob_read_uint64(blob);
    const void *code = blob_read_bytes(blob, code_size);
    if (!lco_target_is_lg200(cached->shader.target) ||
        blob->overrun || blob->current != blob->end || !code_size ||
        code_size % (2 * sizeof(uint32_t)) ||
        !cached->shader.api_workgroup_invocations ||
-       cached->shader.api_workgroup_invocations > LOONGGPU_MAX_COMPUTE_WORKGROUP_INVOCATIONS_512 ||
+       cached->shader.api_workgroup_invocations > LOONGGPU_MAX_LOGICAL_INVOCATIONS ||
        key_size != sizeof(cached->key)) {
       free(cached);
       return NULL;
@@ -272,7 +274,7 @@ loonggpu_compute_pipeline_key(blake3_hash key, const uint32_t *spirv,
    struct mesa_blake3 hash;
 
    _mesa_blake3_init(&hash);
-   const uint32_t policy[] = {7, robust_buffer_access, robust_image_access,
+   const uint32_t policy[] = {8, robust_buffer_access, robust_image_access,
                               descriptors->sampler_minmax, descriptors->sampler_anisotropy,
                               descriptors->non_seamless_cube, descriptors->lower_wide_workgroups};
    _mesa_blake3_update(&hash, policy, sizeof(policy));
@@ -484,6 +486,7 @@ loonggpu_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
       pipeline->layout_key = layout_key;
       memcpy(pipeline->local_size, cached->shader.local_size, sizeof(pipeline->local_size));
       pipeline->api_workgroup_invocations = cached->shader.api_workgroup_invocations;
+      pipeline->sampled_slots = cached->shader.sampled_slots;
       pipeline->program = cached_object;
       pipeline->compute = cached->program;
       if (feedback) {
@@ -1044,6 +1047,12 @@ loonggpu_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache
 
       pipeline->topology = ci->pInputAssemblyState ?
          ci->pInputAssemblyState->topology : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+      /* Patch lists need a tessellation evaluation stage before the
+       * passthrough GS can determine its input primitive. */
+      if (pipeline->topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST) {
+         result = vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
+         goto fail;
+      }
       pipeline->primitive_restart = ci->pInputAssemblyState &&
          ci->pInputAssemblyState->primitiveRestartEnable;
       pipeline->line_width = 1.0f;
@@ -1385,6 +1394,11 @@ loonggpu_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache
          else if (stage->stage == VK_SHADER_STAGE_FRAGMENT_BIT &&
                   !pipeline->rasterizer_discard)
             fragment_stage = stage;
+         else if (stage->stage & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
+                                  VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)) {
+            result = vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
+            goto fail;
+         }
       }
 
       if (geometry_stage && !device->vk.enabled_features.geometryShader) {

@@ -603,6 +603,7 @@ loonggpu_record_dispatch(struct loonggpu_cmd_buffer *buffer,
       .indirect_offset = offset,
    };
    memcpy(record->dispatch.local_size, pipeline->local_size, sizeof(record->dispatch.local_size));
+   record->dispatch.descriptors.unsampled_slots = ~pipeline->sampled_slots;
    if (count)
       memcpy(record->dispatch.group_count, count, sizeof(record->dispatch.group_count));
    if (base && (base[0] || base[1] || base[2])) {

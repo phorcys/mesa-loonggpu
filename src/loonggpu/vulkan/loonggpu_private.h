@@ -407,6 +407,7 @@ struct loonggpu_pipeline {
    uint32_t subpass;
    uint32_t local_size[3];
    uint32_t api_workgroup_invocations;
+   uint64_t sampled_slots;
    uint32_t push_constant_size;
 };
 
@@ -439,6 +440,7 @@ VK_DEFINE_HANDLE_CASTS(loonggpu_event, base, VkEvent, VK_OBJECT_TYPE_EVENT)
 #define LOONGGPU_GRAPHICS_TABLE_OFFSET (LOONGGPU_DESCRIPTOR_SETS * LCO_ABI_VK_DESCRIPTOR_POINTER_STRIDE)
 
 struct loonggpu_descriptor_state {
+   uint64_t unsampled_slots;
    /* Disturbed slots retain the disturbing layout identity even when their
     * descriptors are undefined. Pipeline binds do not modify this state. */
    struct loonggpu_layout_key layouts[LOONGGPU_DESCRIPTOR_SETS];
@@ -1311,7 +1313,7 @@ loonggpu_buffer_cpu_begin(struct loonggpu_device *device,
                           struct loonggpu_cpu_lease **lease);
 
 #define LOONGGPU_TEXEL_BUFFER_OFFSET_ALIGNMENT 16
-#define LOONGGPU_MAX_TEXEL_BUFFER_ELEMENTS 65536
+#define LOONGGPU_MAX_TEXEL_BUFFER_ELEMENTS BITFIELD_MASK(LOONGGPU_TEXEL_BUFFER_OFFSET_SHIFT)
 
 bool loonggpu_texel_buffer_format(VkFormat format,
                                   struct loong_buffer_descriptor *descriptor);

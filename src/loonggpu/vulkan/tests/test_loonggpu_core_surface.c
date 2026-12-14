@@ -55,6 +55,20 @@ int main(void)
    assert(loonggpu_CreateBufferView(dev, &info, NULL, &view) == VK_SUCCESS && view);
    loonggpu_DestroyBufferView(dev, view, NULL);
 
+   /* The high bits of a storage view's count word encode prefix and format. */
+   VkBufferCreateInfo storage = buffer_info;
+   storage.usage = VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
+   storage.size = ((VkDeviceSize)LOONGGPU_MAX_TEXEL_BUFFER_ELEMENTS + 1) * 4;
+   VkBufferViewCreateInfo large = info;
+   assert(loonggpu_CreateBuffer(dev, &storage, NULL, &large.buffer) == VK_SUCCESS);
+   large.format = VK_FORMAT_B8G8R8A8_UNORM;
+   large.range = storage.size - 4;
+   assert(loonggpu_CreateBufferView(dev, &large, NULL, &view) == VK_SUCCESS && view);
+   loonggpu_DestroyBufferView(dev, view, NULL);
+   large.range = storage.size;
+   assert(loonggpu_CreateBufferView(dev, &large, NULL, &view) != VK_SUCCESS && !view);
+   loonggpu_DestroyBuffer(dev, large.buffer, NULL);
+
    /* Creation is validated, not clamped, and never returns half an object. */
    info.range = UINT64_MAX - 1;
    view = (VkBufferView)(uintptr_t)1;

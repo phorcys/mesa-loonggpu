@@ -231,7 +231,7 @@ loonggpu_physical_device_from_fd(struct loonggpu_instance *instance,
                        "failed to query the render node: %s", strerror(-ret));
    const struct loonggpu_drm_info *info = &drm_info;
    const uint32_t max_invocations = info->features & DRM_LOONGGPU_FEATURE_COMPUTE_QUEUE
-      ? LOONGGPU_MAX_COMPUTE_WORKGROUP_INVOCATIONS_512
+      ? LOONGGPU_MAX_LOGICAL_INVOCATIONS
       : loonggpu_compute_max_invocations(info->features);
    const bool timestamps = info->features & DRM_LOONGGPU_FEATURE_GPU_TIMESTAMP;
    if (!(info->features & DRM_LOONGGPU_FEATURE_TIMELINE_SYNCS))

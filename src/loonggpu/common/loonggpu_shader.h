@@ -23,6 +23,9 @@
 #include "lco_error.h"
 
 #define LOONGGPU_DESCRIPTOR_SLOTS 1024
+/* One 64-bit compute sampling mask covers four sets. Higher slots are
+ * always treated as sampled when checking fixed border colours. */
+#define LOONGGPU_TRACKED_SLOTS_PER_SET 16
 #define LOONGGPU_UPDATE_AFTER_BIND_SLOTS 500000u
 #define LOONGGPU_MAX_POINT_SIZE 64.0f
 /* Software component mask following the hardware image descriptor. */
@@ -99,6 +102,7 @@ struct loonggpu_shader_binary {
 	uint32_t shared_size;
 	uint32_t local_size[3];
 	uint32_t api_workgroup_invocations;
+	uint64_t sampled_slots;
 	bool dual_source_color, storage_depth_export;
 	bool rounded_blend_alpha;
 	bool broadcast_flat_outputs;
@@ -237,6 +241,7 @@ struct loonggpu_compute_shader {
 	uint32_t shared_size;
 	uint32_t local_size[3];
 	uint32_t api_workgroup_invocations;
+	uint64_t sampled_slots;
 };
 
 /*

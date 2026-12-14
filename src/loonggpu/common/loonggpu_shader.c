@@ -92,6 +92,34 @@ loonggpu_spirv_to_nir(mesa_shader_stage stage, const uint32_t *spirv,
 	return nir;
 }
 
+static uint64_t
+loonggpu_compute_sampled_slots(nir_shader *nir)
+{
+	uint64_t mask = 0;
+	STATIC_ASSERT((LCO_ABI_VK_DESCRIPTOR_SET_MASK + 1) * LOONGGPU_TRACKED_SLOTS_PER_SET == 64);
+	nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+		nir_foreach_instr(instr, block) {
+			if (instr->type != nir_instr_type_tex)
+				continue;
+			nir_tex_instr *tex = nir_instr_as_tex(instr);
+			if (!nir_tex_instr_need_sampler(tex) || tex->op == nir_texop_sampler_descriptor_amd)
+				continue;
+			nir_def *handle = nir_get_tex_src(tex, nir_tex_src_texture_handle);
+			if (!handle || !nir_def_is_const(handle))
+				return UINT64_MAX;
+			uint32_t address = nir_src_as_uint(nir_src_for_ssa(handle));
+			unsigned set = address >> LCO_ABI_VK_DESCRIPTOR_SET_SHIFT;
+			unsigned slot = (address & LCO_ABI_VK_DESCRIPTOR_OFFSET_MASK) /
+				LCO_ABI_VK_DESCRIPTOR_SLOT_SIZE;
+			if (set > LCO_ABI_VK_DESCRIPTOR_SET_MASK)
+				return UINT64_MAX;
+			if (slot < LOONGGPU_TRACKED_SLOTS_PER_SET)
+				mask |= BITFIELD64_BIT(set * LOONGGPU_TRACKED_SLOTS_PER_SET + slot);
+		}
+	}
+	return mask;
+}
+
 struct loonggpu_compile_result
 loonggpu_shader_compile(mesa_shader_stage stage, const uint32_t *spirv,
 			size_t word_count, const char *entrypoint,
@@ -179,6 +207,7 @@ compile:
 		/* Check the API shape before flattening it for CPIPE. */
 		if (nir->info.workgroup_size_variable ||
 		    !loonggpu_compute_launch_valid(local_size, nir->info.shared_size,
+						 layout ? LOONGGPU_MAX_LOGICAL_INVOCATIONS :
 						 LOONGGPU_MAX_COMPUTE_WORKGROUP_INVOCATIONS_512)) {
 			ralloc_free(nir);
 			return invalid;
@@ -194,8 +223,10 @@ compile:
 			 nir_address_format_32bit_offset);
 		const uint32_t invocations = local_size[0] * local_size[1] * local_size[2];
 		api_workgroup_invocations = invocations;
-		if (layout && layout->lower_wide_workgroups &&
-		    invocations > LOONGGPU_MAX_COMPUTE_WORKGROUP_INVOCATIONS) {
+		const unsigned limit = layout && layout->lower_wide_workgroups ?
+			LOONGGPU_MAX_COMPUTE_WORKGROUP_INVOCATIONS :
+			LOONGGPU_MAX_COMPUTE_WORKGROUP_INVOCATIONS_512;
+		if (invocations > limit) {
 			NIR_PASS(_, nir, nir_lower_system_values);
 			if (nir->info.derivative_group == DERIVATIVE_GROUP_QUADS) {
 				/* Lay out derivative quads in the original workgroup. */
@@ -206,8 +237,9 @@ compile:
 				NIR_PASS(_, nir, nir_lower_compute_system_values, &quad);
 			}
 			NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+			const uint32_t passes = DIV_ROUND_UP(invocations, limit);
 			const uint32_t physical_size =
-				ALIGN_POT(DIV_ROUND_UP(invocations, 2), LCO_ABI_WAVE_SIZE);
+				ALIGN_POT(DIV_ROUND_UP(invocations, passes), LCO_ABI_WAVE_SIZE);
 			NIR_PASS(_, nir, nir_lower_workgroup_size, physical_size);
 			loonggpu_keep_workgroup_loops(&nir_shader_get_entrypoint(nir)->body);
 			NIR_PASS(_, nir, nir_lower_vars_to_ssa);
@@ -223,6 +255,8 @@ compile:
 	}
 
 	compiled = loonggpu_compile_nir(nir, &options, out);
+	if (compiled.status == LCO_SUCCESS && stage == MESA_SHADER_COMPUTE)
+		out->sampled_slots = loonggpu_compute_sampled_slots(nir);
 	ralloc_free(nir);
 	if (compiled.status == LCO_SUCCESS) {
 		out->api_workgroup_invocations = api_workgroup_invocations;
@@ -272,6 +306,7 @@ loonggpu_compute_shader_compile(const uint32_t *spirv, size_t word_count,
 	shader->shared_size = binary.shared_size;
 	shader->scratch_size = binary.info.scratch_size;
 	shader->api_workgroup_invocations = binary.api_workgroup_invocations;
+	shader->sampled_slots = binary.sampled_slots;
 	shader->local_size[0] = binary.local_size[0];
 	shader->local_size[1] = binary.local_size[1];
 	shader->local_size[2] = binary.local_size[2];

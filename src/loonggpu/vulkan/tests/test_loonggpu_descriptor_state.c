@@ -994,6 +994,11 @@ static void sampler_arrays(bool border)
          VkFormat format = f.color.vk.format;
          f.color.vk.format = VK_FORMAT_R8G8B8A8_SNORM;
          assert(!loonggpu_descriptor_state_pack(&state, table, sizeof(table), NULL));
+         state.unsampled_slots = BITFIELD64_RANGE(1, 3);
+         assert(loonggpu_descriptor_state_pack(&state, table, sizeof(table), NULL));
+         state.unsampled_slots = BITFIELD64_BIT(1);
+         assert(!loonggpu_descriptor_state_pack(&state, table, sizeof(table), NULL));
+         state.unsampled_slots = 0;
          bool uses_table = false;
          assert(loonggpu_descriptor_state_pack_graphics(&state, table, sizeof(table), &uses_table, 0));
          assert(uses_table);
@@ -1849,6 +1854,7 @@ static void compute_workgroup_shape(const struct loonggpu_shader_layout *layout)
    } sizes[] = {
       {256, 256}, {257, 160}, {288, 160}, {289, 160},
       {320, 160}, {321, 192}, {511, 256}, {512, 256},
+      {513, 192}, {552, 192}, {972, 256}, {1024, 256},
    };
    local_size[1] = local_size[2] = 1;
    for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++) {
@@ -1877,8 +1883,18 @@ static void compute_workgroup_shape(const struct loonggpu_shader_layout *layout)
                                   "main", NULL, false, false, &lowered,
                                   &shader).status == LCO_ERROR_INVALID_IR);
 
-   local_size[0] = 171;
-   local_size[2] = 3;
+   lowered.lower_wide_workgroups = false;
+   local_size[0] = 16;
+   local_size[2] = 64;
+   assert(loonggpu_shader_compile(MESA_SHADER_COMPUTE, spirv, ARRAY_SIZE(spirv),
+                                  "main", NULL, false, false, &lowered,
+                                  &shader).status == LCO_SUCCESS);
+   assert(shader.local_size[0] == 512 && shader.local_size[1] == 1 &&
+          shader.local_size[2] == 1 && shader.api_workgroup_invocations == 1024);
+   free(shader.code);
+
+   local_size[0] = 205;
+   local_size[2] = 5;
    assert(loonggpu_shader_compile(MESA_SHADER_COMPUTE, spirv, ARRAY_SIZE(spirv),
                                   "main", NULL, false, false, &lowered,
                                   &shader).status == LCO_ERROR_INVALID_IR);
@@ -1985,6 +2001,11 @@ static void descriptor_compilation(const char *retry_shader, const char *rgb_sha
       .pVertexInputState = &vi, .pInputAssemblyState = &assembly, .pViewportState = &viewport,
       .pRasterizationState = &raster, .pMultisampleState = &ms, .pColorBlendState = &blend};
    f.runtime.device->vk.enabled_features.dynamicRendering = true;
+   assembly.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+   assert(loonggpu_CreateGraphicsPipelines(f.dev, VK_NULL_HANDLE, 1, &graphics, NULL, &pipeline) ==
+          VK_ERROR_FEATURE_NOT_PRESENT);
+   assert(pipeline == VK_NULL_HANDLE);
+   assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
    assert(loonggpu_CreateGraphicsPipelines(f.dev, VK_NULL_HANDLE, 1, &graphics, NULL, &pipeline) == VK_SUCCESS);
    loonggpu_DestroyPipeline(f.dev, pipeline, NULL);
    graphics_batch_oom(&f, &graphics);

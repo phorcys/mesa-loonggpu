@@ -1212,6 +1212,7 @@ loonggpu_pack_storage_image(const struct loonggpu_image_view *view, uint8_t *slo
 /* An independent sampler can select an image in a different descriptor set.
  * Keep these flags across the complete dispatch snapshot. */
 struct loonggpu_fixed_border_state {
+   uint16_t unsampled;
    bool opaque;
    bool separate_opaque;
    bool incompatible_image;
@@ -1362,7 +1363,9 @@ loonggpu_descriptor_pack_images(const struct loonggpu_descriptor_set *set,
 sampler:;
       const bool combined = record->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
       bool fixed_opaque = true;
-      if (fixed && (combined || record->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)) {
+      const bool sampled = !fixed || slot_index >= LOONGGPU_TRACKED_SLOTS_PER_SET ||
+                           !(fixed->unsampled & BITFIELD_BIT(slot_index));
+      if (fixed && sampled && (combined || record->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)) {
          fixed_opaque = loonggpu_fixed_opaque_format((const uint32_t *)slot);
          fixed->incompatible_image |= !fixed_opaque;
       }
@@ -1471,6 +1474,10 @@ loonggpu_descriptor_pack_set(const struct loonggpu_descriptor_state *state, uint
 {
    const struct loonggpu_descriptor_set *set = state->sets[s];
    memcpy(dst, set->table, loonggpu_descriptor_set_table_bytes(set));
+   if (fixed) {
+      STATIC_ASSERT(LOONGGPU_TRACKED_SLOTS_PER_SET * LOONGGPU_DESCRIPTOR_SETS == 64);
+      fixed->unsampled = state->unsampled_slots >> (LOONGGPU_TRACKED_SLOTS_PER_SET * s);
+   }
    if (!loonggpu_descriptor_pack_images(set, dst, uses_border_table, fixed, view_index))
       return false;
    uint32_t offset_index = 0;
