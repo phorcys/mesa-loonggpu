@@ -17,7 +17,7 @@ static struct loong_winsys *make_adapter_at(uint64_t base)
    registration_error = admission_error = 0;
    inline_complete = false;
    bind_accepted_hook = NULL;
-   query_features = DRM_LOONGGPU_FEATURE_TIMELINE_SYNCS;
+   query_features = DRM_LOONGGPU_FEATURE_TIMELINE_SYNCS | DRM_LOONGGPU_FEATURE_VM_BIND;
    query_gpu_base = base;
    int fd = open("/dev/null", O_RDONLY);
    assert(fd >= 0);

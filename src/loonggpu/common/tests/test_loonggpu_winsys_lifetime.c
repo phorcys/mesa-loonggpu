@@ -18,7 +18,11 @@ void loonggpu_submit_destroy(struct loonggpu_submit *submit) { assert(!submit); 
 #endif
 
 static unsigned maps, unmaps, closes, waits, next_id = 100;
-static uint64_t query_features, query_gpu_base;
+static uint64_t query_features = DRM_LOONGGPU_FEATURE_TIMELINE_SYNCS |
+                                 DRM_LOONGGPU_FEATURE_VM_BIND;
+static uint64_t query_gpu_base;
+static uint64_t query_family = DRM_LOONGGPU_FAMILY_LG200;
+static uint32_t query_va_bits = 40, query_page_size = 16384;
 static int bind_error, wait_error;
 static int query_error, vm_create_error;
 static int (*gem_mmap_hook)(uint64_t size, int prot, void **map);
@@ -42,7 +46,8 @@ int loonggpu_drm_query(int fd, struct loonggpu_drm_info *info)
 {
    assert(fd >= 0);
    if (query_error) return query_error;
-   *info = (struct loonggpu_drm_info){.gpu_page_size = 16384, .features = query_features};
+   *info = (struct loonggpu_drm_info){.family = query_family, .va_bits = query_va_bits,
+      .gpu_page_size = query_page_size, .features = query_features};
    return 0;
 }
 int loonggpu_drm_query_param(int fd, uint64_t param, uint64_t *value)
@@ -239,6 +244,9 @@ static struct loonggpu_winsys *make_ws(void)
    struct loonggpu_winsys *ws = loonggpu_winsys_create(fd);
    close(fd);
    assert(ws);
+   /* Exercise the legacy binary-sync helpers after device admission.
+    * Native cases opt back into timeline descriptors explicitly. */
+   ws->info.features &= ~DRM_LOONGGPU_FEATURE_TIMELINE_SYNCS;
    maps = unmaps = closes = waits = 0;
    last_bind_flags = 0;
    legacy_binds = 0;
@@ -873,6 +881,17 @@ static void creation_errors(void)
       }
    }
    query_error = vm_create_error = 0;
+   const uint64_t required = query_features;
+   for (unsigned i = 0; i < 5; i++) {
+      query_family = i == 0 ? UINT64_MAX : DRM_LOONGGPU_FAMILY_LG200;
+      query_va_bits = i == 1 ? 48 : 40;
+      query_page_size = i == 2 ? 4096 : 16384;
+      query_features = i == 3 ? DRM_LOONGGPU_FEATURE_VM_BIND :
+                       i == 4 ? DRM_LOONGGPU_FEATURE_TIMELINE_SYNCS : required;
+      assert(!loonggpu_winsys_create(fd) && errno == EOPNOTSUPP);
+      assert(vm_creates == creates && vm_destroys == destroys);
+   }
+   query_features = required;
    close(fd);
    errno = EDOM;
    assert(!loonggpu_winsys_create(-1) && errno == EBADF);

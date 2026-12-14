@@ -234,7 +234,7 @@ loonggpu_physical_device_from_fd(struct loonggpu_instance *instance,
       ? LOONGGPU_MAX_LOGICAL_INVOCATIONS
       : loonggpu_compute_max_invocations(info->features);
    const bool timestamps = info->features & DRM_LOONGGPU_FEATURE_GPU_TIMESTAMP;
-   if (!(info->features & DRM_LOONGGPU_FEATURE_TIMELINE_SYNCS))
+   if (!loonggpu_winsys_supports_device(info))
       return VK_ERROR_INCOMPATIBLE_DRIVER;
 
    struct loonggpu_physical_device *pdev =

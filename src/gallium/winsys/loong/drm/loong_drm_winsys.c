@@ -688,10 +688,6 @@ struct loong_winsys *loong_drm_winsys_create(int fd)
    struct loonggpu_winsys *common = loonggpu_winsys_create(fd);
    if (!common) return NULL;
    const struct loonggpu_drm_info *info = loonggpu_winsys_info(common);
-   if (!(info->features & DRM_LOONGGPU_FEATURE_TIMELINE_SYNCS) ||
-       !info->gpu_page_size || (info->gpu_page_size & (info->gpu_page_size - 1))) {
-      loonggpu_winsys_destroy(common); errno = EOPNOTSUPP; return NULL;
-   }
    struct loong_drm_winsys *ws = calloc(1, sizeof(*ws));
    if (!ws) { loonggpu_winsys_destroy(common); return NULL; }
    int ret = pthread_mutex_init(&ws->lock, NULL);

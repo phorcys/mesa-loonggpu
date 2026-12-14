@@ -17,6 +17,19 @@
 #include "drm-uapi/loonggpu_drm.h"
 #include "loonggpu_ioctl.h"
 
+/* Both frontends emit LG200 descriptors and 40-bit addresses. Check
+ * compatibility at enumeration and again before allocating a VM.
+ */
+static inline bool
+loonggpu_winsys_supports_device(const struct loonggpu_drm_info *info)
+{
+	const uint64_t required = DRM_LOONGGPU_FEATURE_VM_BIND |
+				  DRM_LOONGGPU_FEATURE_TIMELINE_SYNCS;
+	return info->family == DRM_LOONGGPU_FAMILY_LG200 &&
+	       info->va_bits == 40 && info->gpu_page_size == 16384 &&
+	       (info->features & required) == required;
+}
+
 struct loonggpu_winsys;
 struct loonggpu_job;
 struct loonggpu_cpu_lease;

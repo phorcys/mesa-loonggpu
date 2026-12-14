@@ -373,6 +373,11 @@ struct loonggpu_winsys *loonggpu_winsys_create(int fd)
 		goto err_close;
 	}
 
+	if (!loonggpu_winsys_supports_device(&ws->info)) {
+		error = EOPNOTSUPP;
+		goto err_close;
+	}
+
 	ret = loonggpu_drm_vm_create(ws->fd, 0, &ws->vm_id, &ws->va_gpu_base,
 				    &ws->va_size);
 	if (ret) {

@@ -45,6 +45,9 @@ extern "C" {
 /* Device query                                                        */
 /* ------------------------------------------------------------------ */
 
+/* Stable values returned by DRM_LOONGGPU_PARAM_FAMILY. */
+#define DRM_LOONGGPU_FAMILY_LG200 1U
+
 enum drm_loonggpu_device_param {
 	DRM_LOONGGPU_PARAM_FAMILY = 0x01,
 	DRM_LOONGGPU_PARAM_NUM_CU,
