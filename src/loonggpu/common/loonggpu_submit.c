@@ -3,6 +3,7 @@
 #include "loonggpu_winsys_private.h"
 #include <errno.h>
 #include <poll.h>
+#include <stdio.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -650,7 +651,23 @@ static int winsys_submit(struct loonggpu_winsys *ws, uint32_t queue,
       if (ret)
          break;
    }
-   if (ret) goto destroy_sync;
+   if (ret) {
+      if (getenv("LOONGGPU_DEBUG")) {
+         /* Only the failing call still owns these arrays. Limit output
+          * even for large submissions and never retain client pointers.
+          */
+         fprintf(stderr, "loonggpu: pid=%d vm=%u queue=%u EXEC error=%d ibs=%u ranges=%u\n",
+                 getpid(), loonggpu_winsys_vm(ws), queue, ret, ib_count, exec_range_count);
+         for (uint32_t i = 0; i < ib_count && i < 4; i++)
+            fprintf(stderr, "loonggpu: pid=%d ib[%u]=%#llx dw=%u\n", getpid(), i,
+                    (unsigned long long)ibs[i].addr, ibs[i].size_dw);
+         for (uint32_t i = 0; i < exec_range_count && i < 8; i++)
+            fprintf(stderr, "loonggpu: pid=%d range[%u]=%#llx+%#llx\n", getpid(), i,
+                    (unsigned long long)exec_ranges[i].addr,
+                    (unsigned long long)exec_ranges[i].range);
+      }
+      goto destroy_sync;
+   }
    /* Keep the private completion handle alive until publication has finished;
     * only enqueue makes it visible to the observer/reaper. No accepted EXEC
     * may take the pre-admission failure path, even if publication fails. */

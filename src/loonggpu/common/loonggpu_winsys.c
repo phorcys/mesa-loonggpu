@@ -550,11 +550,11 @@ static void loonggpu_winsys_vm_failure_record(struct loonggpu_winsys *ws,
 
 	if (getenv("LOONGGPU_DEBUG")) {
 		if (failure->query_error)
-			fprintf(stderr, "loonggpu: VM %u query error %d\n",
-				ws->vm_id, failure->query_error);
+			fprintf(stderr, "loonggpu: pid=%d VM %u query error %d\n",
+				getpid(), ws->vm_id, failure->query_error);
 		else
-			fprintf(stderr, "loonggpu: VM %u state %u reason %d error %d op %" PRIu64 "\n",
-				ws->vm_id, failure->state, failure->reason,
+			fprintf(stderr, "loonggpu: pid=%d VM %u state %u reason %d error %d op %" PRIu64 "\n",
+				getpid(), ws->vm_id, failure->state, failure->reason,
 				failure->last_error, failure->last_op_id);
 	}
 }

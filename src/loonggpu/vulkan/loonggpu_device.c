@@ -32,6 +32,7 @@
 #include "util/u_debug.h"
 
 #include <stdio.h>
+#include <unistd.h>
 #include <sys/stat.h>
 
 /* Temporary capture metadata only; common owns accepted BO/VA references. */
@@ -3607,6 +3608,9 @@ loonggpu_queue_commands(struct loonggpu_queue *queue, struct vk_queue_submit *su
          result = loonggpu_queue_compute(queue, submit, &node->dispatch, inputs, wait_count,
                                          (statistics.mask & VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT) ?
                                          &statistics.compute_invocations : NULL);
+         if (result != VK_SUCCESS && getenv("LOONGGPU_DEBUG") && node->dispatch.pipeline)
+            fprintf(stderr, "loonggpu: pid=%d dispatch failed (%d) entry=%#llx\n",
+                    getpid(), result, (unsigned long long)node->dispatch.pipeline->entry);
          if (result != VK_SUCCESS)
             return result;
          node = node->next;
@@ -3871,6 +3875,11 @@ loonggpu_queue_commands(struct loonggpu_queue *queue, struct vk_queue_submit *su
          result = loonggpu_queue_draws(queue, submit, cmd, record, count, inputs, wait_count,
                                        query.counting ? query.pool : NULL, query_begin,
                                        end ? (int32_t)query.index : -1, &statistics);
+         if (result != VK_SUCCESS && getenv("LOONGGPU_DEBUG")) {
+            for (uint32_t i = 0; i < count && i < 8; i++)
+               fprintf(stderr, "loonggpu: pid=%d draw %u failed batch (%d) pipeline=%p\n",
+                       getpid(), node->draw_index + i, result, (void *)record[i].pipeline);
+         }
          if (result == VK_SUCCESS && refresh_images)
             result = loonggpu_queue_refresh_image_views(queue, submit, &record->descriptors, record);
          if (result != VK_SUCCESS)
